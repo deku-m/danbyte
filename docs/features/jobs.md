@@ -39,7 +39,8 @@ systemctl --user start danbyte-workers
 | **Failed** | Raised an error. Open it to read the traceback. |
 | **Deferred** / **Scheduled** | Waiting on another job or a future time (only shown when present). |
 
-You can also narrow by **queue** (`default`, `high`, `low`). Each row shows the
+You can also narrow by **queue** (`default`, `high`, `low`, and `discovery` for
+[Discovery](discovery-settings.md#queue-and-timer) runs). Each row shows the
 job's function, queue, the worker handling it, when it was enqueued, and how long
 it ran. Click any row to open its detail.
 
@@ -48,9 +49,14 @@ it ran. Click any row to open its detail.
 Not all background work goes through the queue. Much of Danbyte's routine
 activity runs on a **timer** as a self-contained oneshot - the check engine
 dispatch, config-drift dispatch, the Outpost driver, subnet discovery, interface
-utilisation, alert maintenance, certificate expiry, the daily **email
+utilisation, the [scheduled SNMP polls](snmp-discovery.md#scheduled-polling)
+(which queue one poll job per due device), the
+[Oxidized node sync](oxidized.md#automatic-sync) (one job per due connection),
+alert maintenance, certificate expiry, the daily **email
 digest**, the backup schedule tick, scheduled scripts, the search-index
-rebuild, and the various cleanup/prune jobs. These never appear in the RQ queue, so the **Scheduled
+rebuild, the [end-of-life data](end-of-life-data.md) refresh, the
+[package inventory](discovery-settings.md#queue-and-timer) beat, and the various
+cleanup/prune jobs. These never appear in the RQ queue, so the **Scheduled
 tasks** section surfaces them directly.
 
 Each task shows its **cadence** (e.g. *every minute*, *daily 07:00*), the
@@ -112,6 +118,14 @@ Two actions are available to anyone with `jobs.manage`:
   after fixing whatever it depended on).
 - **Cancel** - remove a **queued**, deferred, scheduled, or running job from the
   queue and delete it.
+
+Tick rows in the **Queue** tab to do either for many jobs at once. **Requeue**
+puts the failed ones back and **Cancel** - after a confirmation - removes
+them; the toast says how many went through and why the rest did not (a job
+that is not failed is not requeued, one that has expired is not found).
+`POST /api/jobs/bulk-requeue/` and `POST /api/jobs/bulk-cancel/` take
+`{ids}`, at most 500 per call, and answer `{done, skipped: [{id, reason}]}`.
+Jobs have no export: they are queue entries, not records.
 
 !!! tip "Clearing orphaned jobs"
     A job enqueued by code or an integration that no longer exists can't be read

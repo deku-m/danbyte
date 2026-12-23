@@ -3,21 +3,25 @@ import type { Edge, Node } from "@xyflow/react"
 import type { TopologyGraph, TopologyLinkOverride } from "@/lib/api"
 import { readableText } from "@/lib/color"
 import { endTextWidth } from "@/lib/diagram/geometry"
-import { measureText } from "@/lib/diagram/measure"
+import { fit as fitWidth, measureText } from "@/lib/diagram/measure"
 import type { Measure } from "@/lib/diagram/measure"
 import { LABEL } from "@/lib/diagram/theme"
 import { classifyEdges, orientHubToLeaf } from "../edge-semantics"
+import { dependencyEdgeParts } from "../dependency-edge"
 import type { BundleMember, EdgeClass } from "../edge-semantics"
 import {
   bundleStroke,
   edgeLook,
   edgeStroke,
   flowEdgeStyle,
+  isSiteCircuit,
 } from "../edge-style"
 import type { EdgeColorMode, EdgeSem } from "../edge-style"
 import { sharedLag } from "../lag-bundles"
 import type { EdgeLag } from "../lag-bundles"
-import { GROUP_H, GROUP_W } from "../group-size"
+import { groupSize } from "../group-size"
+import { devicePortMode, portTexts } from "../port-names"
+import type { PortNameMode } from "../port-names"
 import type { BandExits } from "../view-positions"
 import { layoutNodes } from "../layout"
 import type { SizeOf } from "../layout"
@@ -46,6 +50,7 @@ import {
   chassisStrip,
   innerSides,
   memberFrames,
+  stripLeast,
   stripUpright,
   vcOf,
 } from "./chassis"
@@ -78,14 +83,18 @@ import {
 } from "./link-labels"
 import type { LabelToken, LinkLabelSet } from "./link-labels"
 import { ELBOW_RADIUS, leaves, portStub, routeThrough } from "./link-geometry"
+import { bandOfCards, lineResolver } from "./line-source"
+import type { LineResolver, ResolvedLine } from "./line-source"
 import {
+  withCaptionRows,
   captionCap,
   PHOTO,
   photoFace,
   photoLod,
   photoShown,
+  roleBadge,
 } from "./photo-anchors"
-import type { PhotoFace, PhotoShown } from "./photo-anchors"
+import type { PhotoFace, PhotoShown, RoleBadge } from "./photo-anchors"
 import { packLoose } from "./pack"
 import { settleGrown } from "./placement"
 import { endRun, planEdges } from "./plan"
@@ -150,6 +159,12 @@ export interface DiagramOptions {
   /** The view's line type; `links` overrides it per device pair. */
   line: LineType
   links?: Record<string, TopologyLinkOverride>
+  /** Device id → its own line (`state.nodes[id].line`): a link with no
+   * line of its own takes its ends' (line-source.ts). */
+  nodeLines?: Readonly<Record<string, LineType>>
+  /** Band id → its line: a link takes it from the row an end's card
+   * stands in (by `positions` and `rows`), after the devices'. */
+  bandLines?: Readonly<Record<string, LineType>>
   colorMode: EdgeColorMode
   direction?: "LR" | "TB"
   roleOrder?: string[]
@@ -161,6 +176,9 @@ export interface DiagramOptions {
   /** The Labels setting: which of subnets, end addresses and port names
    * the links carry (all three when absent). */
   labels?: readonly LabelToken[]
+  /** What a port prints by - name (absent), label or description (#541);
+   * a device's own `port_name` wins. */
+  portName?: PortNameMode
   /** Saved arrangement: node id → centre. */
   positions?: Record<string, [number, number]>
   /** A trace map: each card's place along the traced run (trace-run.ts).
@@ -190,9 +208,6 @@ export interface DiagramOptions {
    * kind the topology API sends - sized as `group-size.ts` says. */
   sizeOf?: SizeOf
 }
-
-/** A node the Diagram does not size itself, without the node registry. */
-const plainSize: SizeOf = () => ({ width: GROUP_W, height: GROUP_H })
 
 /** What a drag needs to re-anchor the links without a new layout. */
 export interface DiagramModel {
@@ -237,12 +252,18 @@ export interface DiagramModel {
   /** Per row, the x spans of its title strip that lines, cards and labels
    * take, as last planned: where its title chip may not go. */
   titles?: Map<string, [number, number][]>
+  /** Node id → port name → the text it prints (#541), cut to
+   * `PORT_TEXT_MAX_W`: only the ports that print something other than
+   * their name. */
+  portText?: Map<string, Map<string, string>>
 }
 
 /** A virtual chassis drawn as a stack, as the anchoring sees it: its
  * members placed round its frame's centre (chassis.ts). */
 export interface ChassisModel {
   vc: { id: string; name: string }
+  /** A cluster's frame (#517); absent for a virtual chassis. */
+  kind?: "cluster"
   orient: ChassisOrient
   /** The side its name strip runs along. */
   side: Side
@@ -254,6 +275,8 @@ export interface ChassisModel {
   /** Cables between two of its members: not drawn - the frame stands for
    * them. */
   inner: number
+  /** Its name strip's least length: the whole name (`stripLeast`). */
+  least?: number
 }
 
 /** A photo node as the anchoring sees it. */
@@ -268,6 +291,9 @@ export interface PhotoModel {
   /** Its status pill shows whatever the monitoring says: the lines never
    * take the pill's room. */
   statusPill?: true
+  /** Its role as a badge after the name (`roleBadge`); a role line in
+   * its card lines is then not in `lines`. */
+  badge?: RoleBadge
 }
 
 /** A breakout cable as the anchoring sees it. */
@@ -368,15 +394,22 @@ function cablesOf(
 const swapLag = (lag: EdgeLag | null | undefined): EdgeLag | null =>
   lag ? { a: lag.b, b: lag.a } : null
 
+/** A link's `lineFrom` when an end's device or band chose its line. */
+function lineFromOf(r: ResolvedLine): Pick<DiagramEdgeData, "lineFrom"> {
+  return r.from.kind === "device" || r.from.kind === "band"
+    ? { lineFrom: r.from }
+    : {}
+}
+
 /** The base edge for one classified payload edge; anchors come later. */
 function diagramEdge(
   c: EdgeClass,
   keyOf: (id: string) => string,
-  opts: DiagramOptions
+  opts: DiagramOptions,
+  lines: LineResolver
 ): Edge<DiagramEdgeData> {
   const ends = { id: c.id, source: c.source, target: c.target }
   const pk = pairKey(keyOf(c.source), keyOf(c.target))
-  const lineOf = () => opts.links?.[pk]?.line ?? opts.line
   const base = (sem: EdgeSem, line: LineType) => ({
     sem,
     pairKey: pk,
@@ -386,6 +419,12 @@ function diagramEdge(
     labels: {},
     ...(line === "cyclical" ? { arcAsk: arcAsk(opts, pk) } : {}),
   })
+  // Wiring takes its line by line-source.ts's order (once per edge);
+  // LLDP, BGP and the rest keep their fixed straight line.
+  const wired = (sem: EdgeSem) => {
+    const r = lines(c.source, c.target, keyOf(c.source), keyOf(c.target), pk)
+    return { ...base(sem, r.line), ...lineFromOf(r) }
+  }
   switch (c.sem) {
     case "bgp":
       // A session, not wiring: the centre-to-centre overlay line.
@@ -394,6 +433,13 @@ function diagramEdge(
         type: "overlay",
         data: { ...base("bgp", "straight"), bgp: c.raw },
         ...flowEdgeStyle(edgeLook("bgp")),
+      }
+    case "dependency":
+      // A device dependency (#450): the overlay line, arrow downstream.
+      return {
+        ...ends,
+        ...dependencyEdgeParts(c.raw),
+        data: { ...base("dependency", "straight"), dependency: c.raw },
       }
     case "ghost": {
       const ep = c.raw?.pairs?.[0]
@@ -436,11 +482,35 @@ function diagramEdge(
     case "cable": {
       // One cable, however many port pairs it carries: never a count.
       const r = c.raw
+      // A circuit to a provider network (#466): one line from the card's
+      // side to the network's, named by its circuit id. The network card
+      // has no ports, so its line anchors as a Simple one in either mode.
+      // A circuit between two sites' devices is the same line between the
+      // two cards, dashed: a provider's service, not a cable.
+      if (r?.circuit)
+        return {
+          ...ends,
+          type: "link",
+          label: r.circuit.cid,
+          data: {
+            ...wired("cable"),
+            raw: r,
+            simple: true,
+            labels: { mid: [r.circuit.cid] },
+          },
+          ...flowEdgeStyle(
+            edgeLook("cable", {
+              stroke: edgeStroke(r, opts.colorMode),
+              via: !!r.via?.length,
+              circuit: isSiteCircuit(r),
+            })
+          ),
+        }
       return {
         ...ends,
         type: "link",
         animated: r?.marked,
-        data: { ...base("cable", lineOf()), raw: r },
+        data: { ...wired("cable"), raw: r },
         ...flowEdgeStyle(
           edgeLook("cable", {
             stroke: edgeStroke(r, opts.colorMode),
@@ -458,7 +528,7 @@ function diagramEdge(
         type: "link",
         animated: marked,
         data: {
-          ...base("lagbundle", lineOf()),
+          ...wired("lagbundle"),
           cables: c.cables,
           lag: c.lag,
           labels: { mid: bundleLabel(distinctCables(c.cables), c.lag) },
@@ -477,7 +547,7 @@ function diagramEdge(
         ...ends,
         type: "link",
         data: {
-          ...base("bundle", lineOf()),
+          ...wired("bundle"),
           cables: c.cables,
           ...(lag ? { lag } : {}),
           labels: { mid: bundleLabel(distinctCables(c.cables), lag) },
@@ -622,7 +692,8 @@ function fanParts(
   keyOf: (id: string) => string,
   mode: DiagramMode,
   opts: DiagramOptions,
-  measure: Measure
+  measure: Measure,
+  lines: LineResolver
 ): {
   node: Node
   edges: Edge<DiagramEdgeData>[]
@@ -641,8 +712,11 @@ function fanParts(
     })
   )
   const far = [...new Set(f.legs.map((l) => l.node))]
-  const lineTo = (node: string): LineType =>
-    opts.links?.[pairKey(keyOf(f.trunk.node), keyOf(node))]?.line ?? opts.line
+  const lineTo = (node: string) => {
+    const [a, b] = [keyOf(f.trunk.node), keyOf(node)]
+    const r = lines(f.trunk.node, node, a, b, pairKey(a, b))
+    return { line: r.line, ...lineFromOf(r) }
+  }
   // A tunnel map's hub needs no name on its trunk: the map is the one
   // tunnel, and its outside address goes there.
   const chip = raw.tunnel ? [] : fanChip(raw)
@@ -672,11 +746,14 @@ function fanParts(
     legs.map((l) => l.pairs),
     tokens
   )
-  const common = (pk: string, line: LineType) => ({
+  const common = (
+    pk: string,
+    line: Pick<DiagramEdgeData, "line" | "lineFrom">
+  ) => ({
     sem: "cable" as const,
     raw,
     pairKey: pk,
-    line,
+    ...line,
     a: [],
     b: [],
     cableId: f.cable,
@@ -688,7 +765,9 @@ function fanParts(
     type: "link",
     animated: raw.marked,
     data: {
-      ...common(pairKey(keyOf(f.trunk.node), keyOf(far[0])), "straight"),
+      ...common(pairKey(keyOf(f.trunk.node), keyOf(far[0])), {
+        line: "straight",
+      }),
       fan: { role: "trunk", junction: f.id },
       labels: foldLabels(chip.length ? { mid: chip } : {}, sets.trunk, tokens),
     },
@@ -812,7 +891,8 @@ function meshParts(
   keyOf: (id: string) => string,
   mode: DiagramMode,
   opts: DiagramOptions,
-  measure: Measure
+  measure: Measure,
+  lines: LineResolver
 ): {
   nodes: Node[]
   edges: Edge<DiagramEdgeData>[]
@@ -899,6 +979,9 @@ function meshParts(
   ] as const)
     legsOf(terms).forEach((l, i) => {
       const key = pairKey(keyOf(l.node), keyOf(others[0]))
+      // The A side is the source end, as for any other link.
+      const [s, t] = end === "a" ? [l.node, others[0]] : [others[0], l.node]
+      const r = lines(s, t, keyOf(s), keyOf(t), key)
       const id = `${m.id}:${end}${i}`
       edges.push({
         id,
@@ -907,7 +990,8 @@ function meshParts(
         type: "link",
         animated: raw.marked,
         data: {
-          ...common(key, opts.links?.[key]?.line ?? opts.line),
+          ...common(key, r.line),
+          ...lineFromOf(r),
           fan: {
             role: "leg",
             junction,
@@ -1350,22 +1434,24 @@ function nextShown(
 function photoBox(p: PhotoModel, color?: string | null): CardBox {
   const fill = normalizeHex(color)
   const top = p.face.imgH + PHOTO.CAPTION_GAP
+  const title = {
+    text: p.name,
+    size: CARD.TITLE_SIZE,
+    weight: CARD.TITLE_WEIGHT,
+    x: 0,
+    y: top + CARD.TITLE_LH,
+    top,
+    lh: CARD.TITLE_LH,
+    anchor: "start" as const,
+    w: 0,
+  }
   return {
     w: p.face.w,
     h: p.face.h,
     fill,
     ink: fill ? readableText(fill) : null,
-    title: {
-      text: p.name,
-      size: CARD.TITLE_SIZE,
-      weight: CARD.TITLE_WEIGHT,
-      x: 0,
-      y: top + CARD.TITLE_LH,
-      top,
-      lh: CARD.TITLE_LH,
-      anchor: "start",
-      w: 0,
-    },
+    title,
+    titleRows: [title],
     lines: [],
     pill: null,
     stacked: false,
@@ -1406,7 +1492,8 @@ function photosShown(
         model.measure,
         lod,
         p.lines,
-        p.statusPill
+        p.statusPill,
+        p.badge?.text
       )
     )
   return out
@@ -1616,7 +1703,13 @@ function chassisSize(
 ): Size | null {
   const sizes = ch.members.map(sizeOf)
   if (sizes.some((b) => !b)) return null
-  const g = chassisGeometry(ch.orient, sizes as Size[], ch.gaps, ch.side)
+  const g = chassisGeometry(
+    ch.orient,
+    sizes as Size[],
+    ch.gaps,
+    ch.side,
+    ch.least
+  )
   return { w: g.w, h: g.h }
 }
 
@@ -1641,10 +1734,16 @@ function placeChassis(
         return at ? [rectAt(at, sizes[i]!)] : []
       })
       if (!rects.length) continue
-      const f = chassisFrame(ch.side, rects)
+      const f = chassisFrame(ch.side, rects, ch.least)
       c = { x: f.x + f.w / 2, y: f.y + f.h / 2 }
     }
-    const g = chassisGeometry(ch.orient, sizes as Size[], ch.gaps, ch.side)
+    const g = chassisGeometry(
+      ch.orient,
+      sizes as Size[],
+      ch.gaps,
+      ch.side,
+      ch.least
+    )
     ch.members.forEach((m, i) =>
       centres.set(m, { x: c.x + g.offsets[i].x, y: c.y + g.offsets[i].y })
     )
@@ -1696,15 +1795,19 @@ function anchorAll(
   const pass = (mode: DiagramMode, pinned?: Anchors["sides"]) => {
     const all = withJ(junctions)
     const allow = sideRules(model, all, frames)
-    return anchorLinks(all, withJunctionDirs(links, junctions, rects), mode, {
-      ...(pinned ? { sides: repin(pinned, model, arcs) } : {}),
-      ...(allow ? { allow } : {}),
-      blockers: solid,
-      ...(mode === "detailed" && model.roomy ? { roomy: model.roomy } : {}),
-      ...(photos ? { photos } : {}),
-      ...(caps ? { caps } : {}),
-      ...(model.nearExits ? { nearExits: true } : {}),
-    })
+    return withPortText(
+      anchorLinks(all, withJunctionDirs(links, junctions, rects), mode, {
+        ...(pinned ? { sides: repin(pinned, model, arcs) } : {}),
+        ...(allow ? { allow } : {}),
+        blockers: solid,
+        ...(mode === "detailed" && model.roomy ? { roomy: model.roomy } : {}),
+        ...(photos ? { photos } : {}),
+        ...(caps ? { caps } : {}),
+        ...(model.nearExits ? { nearExits: true } : {}),
+      }),
+      links,
+      model.portText
+    )
   }
   if (model.mode === "simple") {
     let anchors = pass("simple")
@@ -1782,6 +1885,70 @@ function anchorAll(
     junctions,
     arcs,
   }
+}
+
+/** The widest a port's printed text runs (#541) before it is cut with an
+ * ellipsis: the Hierarchy chip's `max-w-28`. */
+export const PORT_TEXT_MAX_W = 112
+
+/** Node id → port name → printed text for every device on the map whose
+ * ports print something other than their name (#541). */
+export function portTextsOf(
+  graph: TopologyGraph,
+  view: PortNameMode | undefined,
+  measure: Measure
+): Map<string, Map<string, string>> {
+  const out = new Map<string, Map<string, string>>()
+  for (const n of graph.nodes) {
+    if (n.type !== "device") continue
+    const texts = portTexts(
+      n.data.ports,
+      devicePortMode(n.data.port_name, view)
+    )
+    if (!texts.size) continue
+    for (const [port, t] of texts)
+      texts.set(
+        port,
+        fitWidth(t, PORT_TEXT_MAX_W, LABEL.END_SIZE, 400, measure)
+      )
+    out.set(n.id, texts)
+  }
+  return out
+}
+
+/** `anchors` with each named end and nub carrying the text its port prints
+ * (#541) beside its name - the name stays what anchors and nubs are keyed
+ * and matched on. In place; returns `anchors`. */
+function withPortText<T extends Pick<Anchors, "links" | "nubs">>(
+  anchors: T,
+  links: readonly Pick<AnchorLink, "id" | "source" | "target">[],
+  texts: ReadonlyMap<string, ReadonlyMap<string, string>> | undefined
+): T {
+  if (!texts?.size) return anchors
+  const name = (list: readonly Anchor[], node: string) => {
+    const mine = texts.get(node)
+    if (!mine) return
+    for (const a of list) {
+      if (a.k === "junction" || !a.port) continue
+      const t = mine.get(a.port)
+      if (t) a.text = t
+    }
+  }
+  for (const l of links) {
+    const ends = anchors.links.get(l.id)
+    if (!ends) continue
+    name(ends.a, l.source)
+    name(ends.b, l.target)
+  }
+  for (const [node, nubs] of anchors.nubs) {
+    const mine = texts.get(node)
+    if (!mine) continue
+    for (const n of nubs) {
+      const t = n.port ? mine.get(n.port) : undefined
+      if (t) n.text = t
+    }
+  }
+  return anchors
 }
 
 /** The edges with their anchors filled in, and each arc's side. */
@@ -1947,6 +2114,8 @@ const REGROW = 4
 /** What a stack's frame node carries (chassis-node.tsx). */
 export interface ChassisNodeData {
   vc: { id: string; name: string }
+  /** A cluster's frame (#517); absent for a virtual chassis. */
+  kind?: "cluster"
   orient: ChassisOrient
   /** The side its name strip runs along. */
   side: Side
@@ -1954,6 +2123,8 @@ export interface ChassisNodeData {
   members: string[]
   /** Cables between its members, not drawn. */
   inner: number
+  /** Its name strip's least length (`stripLeast`). */
+  least?: number
   [key: string]: unknown
 }
 
@@ -1962,10 +2133,12 @@ export interface ChassisNodeData {
 function chassisNode(id: string, ch: ChassisModel, f: Rect): Node {
   const data: ChassisNodeData = {
     vc: ch.vc,
+    ...(ch.kind ? { kind: ch.kind } : {}),
     orient: ch.orient,
     side: ch.side,
     members: ch.members,
     inner: ch.inner,
+    ...(ch.least ? { least: ch.least } : {}),
   }
   return {
     id,
@@ -1989,7 +2162,8 @@ export function buildDiagram(
   opts: DiagramOptions
 ): DiagramBuild {
   const measure = opts.measure ?? measureText
-  const sizeOf = opts.sizeOf ?? plainSize
+  const sizeOf: SizeOf =
+    opts.sizeOf ?? ((n) => groupSize(n.data, measure))
   const direction = opts.direction ?? "LR"
   const grouped = graph.nodes.some((n) => n.type === "group")
   // A grouped map is always the Simple picture: one line per group pair.
@@ -2012,12 +2186,25 @@ export function buildDiagram(
     }
     const face = type === "card" ? photoFace(n.data) : null
     if (face) {
-      // Drawn as its photo: a fixed box, not a card that grows.
+      // Drawn as its photo: a fixed box, not a card that grows - but tall
+      // enough for its whole name under the image.
       const content = cardContent(n.data, { checkLabels: opts.checkLabels })
+      // A photo has no card fill: its role, when its lines show it, is a
+      // badge after the name.
+      const badge = roleBadge(n.data)
       const p: PhotoModel = {
-        face,
+        face: withCaptionRows(
+          face,
+          content.name,
+          content.pillSlot,
+          measure,
+          badge?.text
+        ),
         name: content.name,
-        lines: content.lines.map((l) => l.text),
+        lines: content.lines
+          .filter((l) => !(badge && l.key === "role"))
+          .map((l) => l.text),
+        ...(badge ? { badge } : {}),
         slot: content.pillSlot,
         ...(content.pill ? { statusPill: true as const } : {}),
       }
@@ -2040,6 +2227,17 @@ export function buildDiagram(
     return node
   })
   const key = (id: string) => keyOf.get(id) ?? deviceKey(id)
+  // Each link's line (line-source.ts): its own, its ends' devices', the
+  // bands their cards stand in (by the saved arrangement), the view's.
+  const lines = lineResolver({
+    view: opts.line,
+    links: opts.links,
+    nodes: grouped ? undefined : opts.nodeLines,
+    bands: opts.bandLines,
+    bandOf: grouped
+      ? undefined
+      : bandOfCards(opts.rows, opts.bandLines, opts.positions),
+  })
 
   // Virtual chassis drawn as stacks (chassis.ts): each a frame whose
   // members stand round its centre - not on a grouped map or a trace.
@@ -2060,11 +2258,13 @@ export function buildDiagram(
     if (members.length < 2 && !placedVcs.has(spec.vc.id)) continue
     chassis.set(spec.id, {
       vc: spec.vc,
+      ...(spec.kind ? { kind: spec.kind } : {}),
       orient: spec.orient,
       side: spec.side,
       members,
       gaps: [],
       inner: 0,
+      least: stripLeast(spec.vc.name, measure),
     })
     leadOf.set(
       spec.id,
@@ -2084,8 +2284,10 @@ export function buildDiagram(
     ...fans.flatMap((f) => f.edges),
     ...meshes.flatMap((m) => m.edges),
   ])
-  const parts = fans.map((f) => fanParts(f, key, mode, opts, measure))
-  const meshed = meshes.map((m) => meshParts(m, key, mode, opts, measure))
+  const parts = fans.map((f) => fanParts(f, key, mode, opts, measure, lines))
+  const meshed = meshes.map((m) =>
+    meshParts(m, key, mode, opts, measure, lines)
+  )
 
   const { edges: oriented, flipped } = orientHubToLeaf(
     classifyEdges(
@@ -2101,7 +2303,7 @@ export function buildDiagram(
               ? "lag"
               : "none",
       }
-    ).map((c) => diagramEdge(c, key, opts)),
+    ).map((c) => diagramEdge(c, key, opts, lines)),
     opts.run
   )
   // Twins - two devices of one role with a neighbour in common, like a
@@ -2454,6 +2656,8 @@ export function buildDiagram(
     measure,
     ...(chassis.size ? { chassis } : {}),
   }
+  const texts = portTextsOf(graph, opts.portName, measure)
+  if (texts.size) model.portText = texts
 
   if (opts.rows?.length) {
     model.rows = opts.rows.map((r) => ({ ...r }))

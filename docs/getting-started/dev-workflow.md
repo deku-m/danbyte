@@ -10,7 +10,7 @@ Everyday commands. All driven by the project `Makefile`; under the hood they cal
 
 | Service | Port | Notes |
 |---|---|---|
-| `danbyte-backend` | `:8000` | Django dev server |
+| `danbyte-backend` | `:8000` | Django dev server; waits up to 2 minutes for Postgres first (`manage.py wait_for_db`), so it comes up after a reboot |
 | `danbyte-workers` | - | RQ worker (default + high + low queues) |
 | `danbyte-fastlane` | - | The fast lane - sub-minute checks (`make fastlane-logs`) |
 | `danbyte-mockups` | `:8080` | Static design mockup server (`design/`) |
@@ -65,6 +65,57 @@ reverse-proxy location, a volume, a package), add an `UpgradeNote` to
 body, the snippet to paste, the docs anchor, and the platforms it applies
 to. Admins see it after upgrading until they mark it done - see
 [Upgrading → After an upgrade](upgrading.md#after-an-upgrade).
+
+## Cutting a release
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`:
+
+```text
+test (tests.yml) ─┬─ bundle ─ smoke ─ publish   GitHub Release + offline bundle
+                  └─ images (container.yml)      ghcr.io images
+```
+
+`tests.yml` is the one test gate: the backend suite, migrations and
+`makemigrations --check`, the OpenAPI schema, and the frontend build,
+typecheck and unit tests. Nothing publishes unless it passes, and it runs once
+per tag. A manual run of the *Container images* workflow runs `tests.yml`
+itself before it builds. `ci.yml` runs the same `tests.yml` on every pull
+request and every push to `main` or a `dev/**` branch, so a failing test shows
+up when the change lands, not on release day.
+
+The backend suite runs as twelve parallel shard jobs, each
+`manage.py test --keepdb --parallel auto --shard K/16` on a copy of one test
+database that the *test-db* job migrated once (applying the migration graph
+takes about ten minutes). The test runner (`danbyte/test_runner.py`) cuts the
+slices from the whole discovered suite at run time, one test module per
+slice, balanced by the measured seconds in `danbyte/test_timings.json`. A new
+test module needs no CI change: it lands in a slice with an estimated weight,
+and the *checks* job's `manage.py test --shard-check 12` fails unless every
+test is in exactly one slice. When the shards drift apart, refresh the
+weights with `make test-timings`, or from a CI run's `test-timings-*`
+artifacts (one JSON of seconds per module per shard; merge them into one
+file).
+
+Locally, `make test-fast` runs the suite across every core
+(`--parallel auto`; `PARALLEL=<n>` caps it, `ARGS=` passes labels or
+`--keepdb`). Each worker gets its own test database and its own cache key
+prefix. The full-table flush after a `TransactionTestCase` runs one at a time
+across workers: a single flush holds about 4,700 of the 6,400 locks a default
+PostgreSQL has, so two at once fail with "out of shared memory".
+
+After the tag, on the branch for the next release, record the release's
+migration state and commit it:
+
+```bash
+.venv/bin/python scripts/upgrade/migration_baseline.py vX.Y.Z
+```
+
+It rewrites `scripts/upgrade/migration_baseline.json`. The test
+`api.tests_upgrade_db_defaults` then requires a `db_default` on every NOT NULL
+column added to an existing table since that release, because the previous
+release's processes keep inserting rows without it while an upgrade runs.
+Use final releases only, not `-devN` tags. Skipping the step is safe but
+stale: the gate keeps comparing with the older release.
 
 ## Docs while you work
 

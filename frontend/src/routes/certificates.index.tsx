@@ -1,6 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
-import type { ColumnDef } from "@tanstack/react-table"
 import { useMemo, useState } from "react"
 
 import { FileUp, Upload } from "lucide-react"
@@ -12,10 +11,12 @@ import { ListPageShell } from "@/components/list-page-shell"
 import { EmptyState } from "@/components/empty-state"
 import { Button } from "@/components/ui/button"
 import { buildCertificateColumns } from "@/components/columns/certificate-columns"
-import { useTableFilters } from "@/components/table-filters"
+import { SafeBulkEditBar } from "@/components/safe-bulk-edit-bar"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { UploadCertificateDialog } from "@/components/monitoring/upload-certificate-dialog"
 import { ImportCertificatesDialog } from "@/components/monitoring/import-certificates-dialog"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/certificates/")({
   component: CertificatesPage,
@@ -33,11 +34,14 @@ export const Route = createFileRoute("/certificates/")({
 })
 
 function CertificatesPage() {
-  const { expiry, self_signed } = Route.useSearch()
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [uploadOpen, setUploadOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
+  const [selected, setSelected] = useState<Certificate[]>([])
   const { canDo } = useMe()
+  const canEdit = canDo("certificate", "change")
+  const canDelete = canDo("certificate", "delete")
+  const selectable = canEdit || canDelete
 
   // Server-side search over subject / issuer / fingerprint. The list arrives
   // ordered by not_after (soonest to expire first), so the default view leads
@@ -57,24 +61,13 @@ function CertificatesPage() {
   // The rail carries the facets the factory declares - expiry urgency, key
   // algorithm and trust (self-signed vs CA-issued). The facet-source columns
   // and the render columns are the same set here.
-  const columns = useMemo<ColumnDef<Certificate>[]>(
-    () => buildCertificateColumns<Certificate>(),
-    []
+  const columns = useMemo(
+    () => buildCertificateColumns<Certificate>({ selection: selectable }),
+    [selectable]
   )
-  // Seed the expiry / trust facets from the URL so a cert-health tile lands on
-  // the pre-filtered list. Facet ids: "expiry" (expired|critical|warning|
-  // healthy) and "self_signed" (self|ca) - see certificate-columns.tsx.
-  const initialEnums = useMemo(() => {
-    const seed: Record<string, string[]> = {}
-    if (
-      expiry &&
-      ["expired", "critical", "warning", "healthy"].includes(expiry)
-    )
-      seed.expiry = [expiry]
-    if (self_signed && ["self", "ca"].includes(self_signed))
-      seed.self_signed = [self_signed]
-    return seed
-  }, [expiry, self_signed])
+  // `?expiry=` / `?self_signed=` (a cert-health tile's link) are the facet
+  // params themselves. Facet ids: "expiry" (expired|critical|warning|healthy)
+  // and "self_signed" (self|ca) - see certificate-columns.tsx.
   const {
     rail,
     filteredRows,
@@ -82,7 +75,7 @@ function CertificatesPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, allRows, initialEnums)
+  } = useUrlTableFilters(columns, allRows)
 
   return (
     <ListPageShell
@@ -130,8 +123,20 @@ function CertificatesPage() {
           columns={wiredColumns}
           flexColumn="issuer"
           tableId="certificates"
+          onSelectedRowsChange={selectable ? setSelected : undefined}
+          selectedRows={selectable ? selected : undefined}
         />
       )}
+      <SafeBulkEditBar
+        selected={selected}
+        endpoint="/api/monitoring/certificates/"
+        noun={["certificate", "certificates"]}
+        invalidate={[["certificates"]]}
+        onCleared={() => setSelected([])}
+        canEdit={canEdit}
+        canDelete={canDelete}
+        ioType="certificate"
+      />
 
       <UploadCertificateDialog open={uploadOpen} onOpenChange={setUploadOpen} />
       <ImportCertificatesDialog

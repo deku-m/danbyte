@@ -4,7 +4,8 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Paginated, type RIR } from "@/lib/api"
+import { type RIR } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
@@ -14,11 +15,12 @@ import { timeAgoColumn } from "@/components/cells/time-ago"
 import { RirDeleteDialog } from "@/components/rir-delete-dialog"
 import { RowActions } from "@/components/row-actions"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/rirs/")({ component: RirsPage })
 
 function RirsPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<RIR | null>(null)
   const { canDo, humanIds } = useMe()
   const canAdd = canDo("rir", "add")
@@ -28,7 +30,7 @@ function RirsPage() {
   const query = useQuery({
     queryKey: ["rirs", q],
     queryFn: () =>
-      api<Paginated<RIR>>(
+      apiAll<RIR>(
         `/api/rirs/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -46,14 +48,16 @@ function RirsPage() {
       title="RIRs"
       count={query.data ? rows.length : undefined}
       search={{ value: q, onChange: setQ, placeholder: "Filter…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/rirs/new">Add RIR</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="rir" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/rirs/new">Add RIR</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

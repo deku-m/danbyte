@@ -226,6 +226,41 @@ class ReadToolTests(_Base):
         self.assertTrue(rows["truncated"])
         self.assertEqual(rows["next_cursor"], 1)
 
+    def test_cursor_reaches_the_next_rows(self):
+        # The list endpoints page by number; the cursor used to go out as an
+        # ignored `offset` and hand back the first rows again (#447).
+        AgentSettings.objects.update_or_create(tenant=self.tenant, defaults={"max_rows": 1})
+        first = self.tool("list", {"type": "device"})
+        second = self.tool("list", {"type": "device", "cursor": first["next_cursor"]})
+        self.assertEqual(second["returned"], 1)
+        self.assertFalse(second["truncated"])
+        self.assertNotEqual(first["rows"][0]["id"], second["rows"][0]["id"])
+
+    def test_lookups_read_past_the_default_page(self):
+        # A by-name lookup reads a page of its own size, not the API's
+        # default page, so a small API_PAGE_SIZE can't hide the row (#447).
+        with self.settings(API_PAGE_SIZE=1):
+            for name in ("aarhus-core-1", "hq-core-1"):
+                one = self.tool("get", {"type": "device", "id": name})
+                self.assertEqual(one["object"]["name"], name)
+            rows = self.tool("list", {"type": "device", "filters": {"site": "HQ"}})
+        self.assertEqual([r["name"] for r in rows["rows"]], ["hq-core-1"])
+
+    def test_lists_and_lookups_page_past_the_cap(self):
+        # The tools read in pages the API's cap allows; a lower cap used to
+        # cut a 10,000-row read short without a word (#452).
+        with self.settings(API_PAGE_SIZE=1, API_MAX_PAGE_SIZE=1):
+            rows = self.tool("list", {"type": "device"})
+            self.assertEqual({r["name"] for r in rows["rows"]},
+                             {"aarhus-core-1", "hq-core-1"})
+            self.assertFalse(rows["truncated"])
+            self.assertEqual(rows["total"], 2)
+            for name in ("aarhus-core-1", "hq-core-1"):
+                one = self.tool("get", {"type": "device", "id": name})
+                self.assertEqual(one["object"]["name"], name)
+            rows = self.tool("list", {"type": "device", "filters": {"site": "HQ"}})
+        self.assertEqual([r["name"] for r in rows["rows"]], ["hq-core-1"])
+
     def test_allowed_types_narrows_everything(self):
         AgentSettings.objects.update_or_create(
             tenant=self.tenant, defaults={"allowed_types": ["site"]}
@@ -318,6 +353,27 @@ class ReadToolTests(_Base):
         changes = self.tool("changes", {"type": "device", "id": str(self.device.id),
                                         "since": "24h"})
         self.assertIsInstance(changes["entries"], list)
+
+    def test_changes_leave_contract_cost_out_without_view_cost(self):
+        from api.models import SupportContract
+
+        contract = SupportContract.objects.create(
+            tenant=self.tenant, manufacturer=self.dtype.manufacturer,
+            contract_number="SN-9", cost="100.00", currency="EUR",
+        )
+        contract.cost, contract.description = "250.00", "bumped"
+        contract.save()
+        args = {"type": "supportcontract", "id": str(contract.id)}
+        changes = self.tool("changes", args)
+        self.assertTrue(changes["entries"], changes)
+        # The exact amounts and the field names: a bare "250" can turn up in
+        # an id or a timestamp.
+        text = json.dumps(changes)
+        for leak in ('"250.00"', '"100.00"', '"cost"', '"currency"'):
+            self.assertNotIn(leak, text)
+        self.assertIn("description", text)
+        self.grant(["view_cost"], ["supportcontract"])
+        self.assertIn('"250.00"', json.dumps(self.tool("changes", args)))
 
     def test_search_uses_the_products_own_ranking(self):
         from api.search_index import rebuild

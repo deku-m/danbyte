@@ -2,6 +2,7 @@ import { cardAnchor } from "@/components/settings/settings-card"
 import { Badge } from "@/components/ui/badge"
 import { InfoTip } from "@/components/ui/info-tip"
 import { Switch } from "@/components/ui/switch"
+import { cn } from "@/lib/utils"
 
 /**
  * One switchable thing, as a card.
@@ -29,6 +30,8 @@ export function ToggleCard({
   badges,
   /** Footer control, right-aligned: a link to the connection, an Uninstall. */
   action,
+  /** Extra controls between the description and the footer. */
+  children,
 }: {
   title: string
   info?: React.ReactNode
@@ -41,6 +44,7 @@ export function ToggleCard({
   status?: React.ReactNode
   badges?: React.ReactNode
   action?: React.ReactNode
+  children?: React.ReactNode
 }) {
   return (
     <section
@@ -74,6 +78,8 @@ export function ToggleCard({
 
       <p className="text-xs text-muted-foreground">{description}</p>
 
+      {children}
+
       <div className="mt-auto flex items-center gap-2 pt-1">
         {status ?? (
           <Badge variant={checked ? "success" : "secondary"}>
@@ -88,8 +94,17 @@ export function ToggleCard({
 }
 
 /** The grid the cards flow into. One place, so both sections match. */
-export function ToggleCardGrid({ children }: { children: React.ReactNode }) {
+export function ToggleCardGrid({
+  children,
+  className,
+}: {
+  children: React.ReactNode
+  /** Column overrides, for a grid in a narrower box than a page. */
+  className?: string
+}) {
   return (
-    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{children}</div>
+    <div className={cn("grid gap-3 sm:grid-cols-2 xl:grid-cols-3", className)}>
+      {children}
+    </div>
   )
 }

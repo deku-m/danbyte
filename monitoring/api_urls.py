@@ -19,6 +19,7 @@ from .history_views import (
     timeline_batch_view,
     transitions_view,
 )
+from .iface_live_api import interfaces_live_view
 from .mac_api import (
     device_mac_refresh_view,
     device_macs_view,
@@ -27,6 +28,11 @@ from .mac_api import (
     mac_sightings_view,
 )
 from .maintenance_api import EventImpactViewSet, MaintenanceEventViewSet
+from .root_cause_api import (
+    root_cause_ack_view,
+    root_cause_detail_view,
+    root_causes_view,
+)
 from .sla_api import (
     HolidayCalendarViewSet,
     SlaAgreementViewSet,
@@ -35,6 +41,10 @@ from .sla_api import (
     SlaMemberViewSet,
     sla_status_view,
 )
+from .sla_followup_api import SlaIncidentCauseViewSet, SlaIncidentFollowUpViewSet
+from .sla_schedule_api import SlaReportScheduleViewSet
+from .sla_template_api import SlaTemplateViewSet
+from .snmp_bulk import bulk_mac_refresh_view, bulk_poll_view, bulk_run_view, bulk_sync_view
 from .viewsets import (
     AcmeOrderViewSet,
     AlertRuleViewSet,
@@ -45,6 +55,7 @@ from .viewsets import (
     CertificateViewSet,
     ConnectProtocolViewSet,
     DeviceCredentialViewSet,
+    SharedCredentialViewSet,
     IssuerViewSet,
     SSHHostKeyViewSet,
     CheckAssignmentViewSet,
@@ -144,6 +155,14 @@ router.register(r"sla-check-groups", SlaCheckGroupViewSet, basename="sla-check-g
 router.register(r"sla-members", SlaMemberViewSet, basename="sla-member")
 router.register(r"sla-exclusions", SlaExclusionViewSet, basename="sla-exclusion")
 router.register(r"holiday-calendars", HolidayCalendarViewSet, basename="holiday-calendar")
+router.register(r"sla-templates", SlaTemplateViewSet, basename="sla-template")
+router.register(
+    r"sla-report-schedules", SlaReportScheduleViewSet, basename="sla-report-schedule"
+)
+router.register(r"sla-incident-causes", SlaIncidentCauseViewSet, basename="sla-incident-cause")
+router.register(
+    r"sla-incident-follow-ups", SlaIncidentFollowUpViewSet, basename="sla-incident-follow-up"
+)
 router.register(
     r"maintenance-events", MaintenanceEventViewSet, basename="maintenance-event"
 )
@@ -170,6 +189,9 @@ router.register(r"acme-orders", AcmeOrderViewSet, basename="acmeorder")
 router.register(r"ssh-host-keys", SSHHostKeyViewSet, basename="ssh-host-key")
 router.register(
     r"device-credentials", DeviceCredentialViewSet, basename="device-credential"
+)
+router.register(
+    r"shared-credentials", SharedCredentialViewSet, basename="shared-credential"
 )
 router.register(
     r"connect-protocols", ConnectProtocolViewSet, basename="connect-protocol"
@@ -218,6 +240,8 @@ urlpatterns = [
     path("devices/<uuid:device_id>/macs/", device_macs_view, name="monitoring-device-macs"),
     path("devices/<uuid:device_id>/mac-refresh/", device_mac_refresh_view,
          name="monitoring-device-mac-refresh"),
+    # Live traffic from the stored SNMP samples (site map Utilization).
+    path("interfaces/live/", interfaces_live_view, name="monitoring-interfaces-live"),
     path("interfaces/<uuid:interface_id>/macs/", interface_macs_view,
          name="monitoring-interface-macs"),
     path("mac-sightings/", mac_sightings_view, name="monitoring-mac-sightings"),
@@ -234,6 +258,12 @@ urlpatterns = [
     path("devices/<uuid:device_id>/redfish/", device_redfish_view, name="monitoring-device-redfish"),
     path("devices/<uuid:device_id>/redfish-poll/", device_redfish_poll_view, name="monitoring-device-redfish-poll"),
     path("snmp-drift/", snmp_drift_list_view, name="monitoring-snmp-drift-list"),
+    # Bulk Poll / Refresh MACs / Sync from the SNMP drift page (#419).
+    path("snmp-drift/bulk-poll/", bulk_poll_view, name="monitoring-snmp-bulk-poll"),
+    path("snmp-drift/bulk-mac-refresh/", bulk_mac_refresh_view,
+         name="monitoring-snmp-bulk-mac-refresh"),
+    path("snmp-drift/bulk-sync/", bulk_sync_view, name="monitoring-snmp-bulk-sync"),
+    path("snmp-drift/bulk-runs/<str:run_id>/", bulk_run_view, name="monitoring-snmp-bulk-run"),
     path("topology/ghosts/", snmp_topology_ghosts_view, name="monitoring-topology-ghosts"),
     path("topology/materialize-cable/", materialize_cable_view, name="monitoring-materialize-cable"),
     path("snmp-profile-options/", snmp_profile_options_view, name="monitoring-snmp-profile-options"),
@@ -261,6 +291,11 @@ urlpatterns = [
          name="monitoring-device-flapping-clear"),
     path("alerts/", alerts_view, name="monitoring-alerts"),
     path("alerts/<uuid:alert_id>/ack/", alert_ack_view, name="monitoring-alert-ack"),
+    path("root-causes/", root_causes_view, name="monitoring-root-causes"),
+    path("root-causes/<uuid:incident_id>/", root_cause_detail_view,
+         name="monitoring-root-cause"),
+    path("root-causes/<uuid:incident_id>/ack/", root_cause_ack_view,
+         name="monitoring-root-cause-ack"),
     path("bulk-check-now/", bulk_check_now_view, name="monitoring-bulk-check-now"),
     path("bulk-discover/", bulk_discover_view, name="monitoring-bulk-discover"),
     path("settings/", settings_view, name="monitoring-settings"),

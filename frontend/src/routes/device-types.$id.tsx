@@ -1,11 +1,15 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
+import { rackMountSummary } from "@/lib/rack-mount"
 import { useUrlTab } from "@/lib/use-url-tab"
+import { plainDescription } from "@/lib/description-links"
 import { useQuery } from "@tanstack/react-query"
-import { CopyPlus, Pencil, Trash2 } from "lucide-react"
 import { useCallback, useState } from "react"
 
 import { api, type DeviceType } from "@/lib/api"
 import { PROFILE_LABELS, fmtMm } from "@/lib/din-geometry"
+import { choiceLabel, useDcimChoices } from "@/lib/use-dcim-choices"
+import { formatWatts } from "@/lib/rack-capacity"
+import { CoolingMethodText } from "@/components/cells/cooling-cell"
 import { Button } from "@/components/ui/button"
 import { TagList } from "@/components/cells/tag-list"
 import { Loading } from "@/components/loading"
@@ -19,9 +23,14 @@ import {
 import type { SectionKind } from "@/components/device-type-components-pane"
 import { DeviceTypeFaceplatePane } from "@/components/device-type-faceplate-pane"
 import { DeviceSensorsCard } from "@/components/device-sensors-card"
-import { ExportBundleButton } from "@/components/device-bundle"
+import { useExportBundle } from "@/components/device-bundle"
 import { SyncDevicesButton } from "@/components/device-type-sync-dialog"
 import { DeviceTypeImagePortsPane } from "@/components/device-type-image-ports-pane"
+import {
+  EditButton,
+  DeleteButton,
+  CloneMenuItem,
+} from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ObjectDocuments } from "@/components/object-documents"
 import { SnmpVrfControl } from "@/components/snmp-vrf-control"
@@ -31,13 +40,17 @@ import {
 } from "@/components/locality-badge"
 import { EmbeddedDeviceTable } from "@/components/embedded-device-table"
 import { KvCard, dash, type KvRow } from "@/components/kv-card"
+import { NamedIcon } from "@/components/dynamic-icon"
 import { LifecycleCard } from "@/components/lifecycle-card"
 import { LifecycleBadge } from "@/components/cells/lifecycle-cell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
 import { CustomFieldValues } from "@/components/custom-field-display"
 import { SnmpBindingControl } from "@/components/snmp-binding-control"
-import { useMe } from "@/lib/use-me"
+import { objCan, useMe } from "@/lib/use-me"
+import { VulnerabilityMappingCard } from "@/components/vulnerabilities/mapping-card"
+import { Model3DCard } from "@/components/model-3d-card"
+import { ModelViewerCard } from "@/components/model-viewer-card"
 
 const DEVICE_TYPE_TABS = [
   "overview",
@@ -101,6 +114,12 @@ function Body({ deviceType: d }: { deviceType: DeviceType }) {
     !!d.owning_site && editableSites === "all" && canDo("devicetype", "change")
   const canAddDevice = canDo("device", "add")
   const [deleting, setDeleting] = useState<DeviceType | null>(null)
+  // Everything that makes this model work, as one shareable file.
+  const bundle = useExportBundle({
+    deviceTypeId: d.id,
+    name: d.name,
+    hasPhotos: !!(d.front_image || d.rear_image),
+  })
   const goBack = useCallback(() => nav({ to: "/device-types" }), [nav])
 
   return (
@@ -109,10 +128,13 @@ function Body({ deviceType: d }: { deviceType: DeviceType }) {
       backLabel="Device types"
       title={d.name}
       presence={{ type: "devicetype", id: d.id }}
+      edit={
+        canDo("devicetype", "change") && (
+          <EditButton to="/device-types/$id/edit" params={{ id: d.id }} />
+        )
+      }
       actions={
         <>
-          {/* Everything that makes this model work, as one shareable file. */}
-          <ExportBundleButton deviceTypeId={d.id} name={d.name} />
           {/* Push this model's templates at the fleet built from it (#103),
               instead of opening each device's own sync. */}
           {canDo("device", "change") && (
@@ -122,35 +144,23 @@ function Body({ deviceType: d }: { deviceType: DeviceType }) {
               deviceCount={d.device_count}
             />
           )}
-          {canDo("devicetype", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/device-types/$id/edit" params={{ id: d.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("devicetype", "add") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/device-types/new" search={{ clone: d.id }}>
-                <CopyPlus className="h-3.5 w-3.5" /> Clone
-              </Link>
-            </Button>
-          )}
-          {canDo("devicetype", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(d)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
         </>
+      }
+      exports={bundle.item}
+      more={
+        canDo("devicetype", "add") && (
+          <CloneMenuItem to="/device-types/new" search={{ clone: d.id }} />
+        )
+      }
+      remove={
+        canDo("devicetype", "delete") && (
+          <DeleteButton onClick={() => setDeleting(d)} />
+        )
       }
       hero={
         <DetailHero
           title={d.name}
+          image={d.iso_image}
           badges={
             <>
               <LifecycleBadge state={d.lifecycle_state} />
@@ -164,8 +174,12 @@ function Body({ deviceType: d }: { deviceType: DeviceType }) {
               )}
             </>
           }
-          tags={d.tags.length > 0 && <TagList tags={d.tags} />}
-          description={d.description}
+          tags={
+            d.tags.length > 0 && (
+              <TagList tags={d.tags} listTo="/device-types" />
+            )
+          }
+          description={plainDescription(d.description)}
         />
       }
       tabs={[
@@ -251,6 +265,7 @@ function Body({ deviceType: d }: { deviceType: DeviceType }) {
         onOpenChange={(o) => !o && setDeleting(null)}
         onDeleted={goBack}
       />
+      {bundle.dialog}
     </DetailShell>
   )
 }
@@ -259,6 +274,7 @@ function Body({ deviceType: d }: { deviceType: DeviceType }) {
  * tables. Only the identifying manufacturer/model stay up top. */
 function DeviceTypeOverview({ deviceType: d }: { deviceType: DeviceType }) {
   const { humanIds, canDo } = useMe()
+  const choices = useDcimChoices()
 
   const hardware: KvRow[] = [
     ...(humanIds && d.numid != null
@@ -293,8 +309,48 @@ function DeviceTypeOverview({ deviceType: d }: { deviceType: DeviceType }) {
     },
     { label: "Part number", value: d.part_number || dash },
     {
+      label: "Icon",
+      value: d.icon ? (
+        <span className="inline-flex items-center gap-1.5">
+          <NamedIcon name={d.icon} className="size-4" />
+          <span className="font-mono text-[13px]">{d.icon}</span>
+        </span>
+      ) : (
+        dash
+      ),
+    },
+    {
       label: "Rack units",
       value: <span className="num">{d.u_height}U</span>,
+    },
+    {
+      label: "Rack mounting",
+      value: rackMountSummary(d.rack_mount),
+    },
+    {
+      label: "Airflow",
+      value: d.airflow ? choiceLabel(choices.airflow, d.airflow) : dash,
+    },
+    {
+      // A blank method reads as air for the type's devices (#434).
+      label: "Cooling",
+      value: (
+        <span className="inline-flex items-center gap-2">
+          <CoolingMethodText value={d.cooling_method || "air"} />
+          {!d.cooling_method && (
+            <span className="text-[11px] text-muted-foreground">(default)</span>
+          )}
+        </span>
+      ),
+    },
+    {
+      label: "Heat output",
+      value:
+        d.heat_output_w != null ? (
+          <span className="num">{formatWatts(d.heat_output_w)}</span>
+        ) : (
+          dash
+        ),
     },
   ]
 
@@ -358,6 +414,7 @@ function DeviceTypeOverview({ deviceType: d }: { deviceType: DeviceType }) {
       label: "SNMP profile",
       value: (
         <SnmpBindingControl
+          aria-label="SNMP profile"
           scope="device_type"
           objectId={d.id}
           canEdit={canDo("devicetype", "change")}
@@ -392,9 +449,63 @@ function DeviceTypeOverview({ deviceType: d }: { deviceType: DeviceType }) {
         )}
       </div>
       <div className="grid gap-6">
+        {d.model_3d ? (
+          <ModelViewerCard
+            source={{
+              model: {
+                url: d.model_3d,
+                fit: d.model_3d_fit ?? "auto",
+                up: d.model_3d_up ?? "y",
+                front: d.model_3d_front ?? "+z",
+              },
+              sizeMm: d,
+              templatePorts: d.model_ports ?? null,
+            }}
+          />
+        ) : (
+          d.model_3d_generated && (
+            <ModelViewerCard
+              sourceLabel="Generated"
+              source={{
+                model: {
+                  url: d.model_3d_generated.url,
+                  fit: "native",
+                  up: "y",
+                  front: "-z",
+                },
+                templatePorts: d.model_3d_generated.model_ports,
+              }}
+            />
+          )
+        )}
         <KvCard title="Usage" rows={usage} />
         <KvCard title="Monitoring" rows={monitoring} />
         <LifecycleCard item={d} />
+        <VulnerabilityMappingCard
+          subject="device_type"
+          object={{ id: d.id, name: d.model || d.name }}
+          canEdit={objCan(d, "change", canDo("devicetype", "change"))}
+        />
+        <Model3DCard
+          kind="device-types"
+          id={d.id}
+          own={d.model_3d ?? null}
+          farUrl={d.model_3d_far ?? null}
+          scan={d.model_3d_scan ?? null}
+          fit={d.model_3d_fit ?? "auto"}
+          up={d.model_3d_up ?? "y"}
+          front={d.model_3d_front ?? "+z"}
+          canEdit={objCan(d, "change", canDo("devicetype", "change"))}
+          queryKey={["device-type", d.id]}
+          typeId={d.id}
+          generated={d.model_3d_generated ?? null}
+          studio={{
+            pending: !!d.images_pending,
+            generated: !!(d.front_image || d.rear_image || d.iso_image),
+            reference: d.model_reference ?? null,
+            source: d.images_source ?? null,
+          }}
+        />
       </div>
     </div>
   )

@@ -45,7 +45,8 @@ import { CanvasTip } from "./canvas-tip"
 import { PartialMapChip } from "./partial-map-chip"
 import type { CanvasTipHandle } from "./canvas-tip"
 import { handleId } from "./port-handles"
-import { hierarchyWidth } from "./hierarchy-node"
+import { devicePortMode, portTexts } from "./port-names"
+import type { PortNameMode } from "./port-names"
 import { hierCardBox } from "./hier-card"
 import type { GroupEdgeInfo, TopoGroupData } from "./group-node"
 import {
@@ -54,7 +55,9 @@ import {
   layoutOutOfBounds,
   realignHierPorts,
 } from "./layout"
-import { OverlayEdge, bgpLabel } from "./overlay-edge"
+import { OverlayEdge, bgpLabel, dependencyLabel } from "./overlay-edge"
+import { dependencyEdgeParts } from "./dependency-edge"
+import type { ImpactHighlight } from "./what-if"
 import { FLOW_ARIA_LABELS } from "./flow-aria"
 import { drawnEdgeIds } from "./hidden"
 import { clearOfCorner } from "./fit-clear"
@@ -62,6 +65,7 @@ import { ZoomControls } from "./zoom-controls"
 import { RoutedEdge } from "./routed-edge"
 import { ZONE_DRAG_HANDLE } from "./zone-node"
 import { BAND_DRAG_HANDLE, BAND_NODE_CLASS } from "./diagram/band-node"
+import { clusterCardOf } from "./clusters"
 import { collapseChassis, isChassisNode } from "./diagram/chassis"
 import type { ChassisOptions, ChassisOrient } from "./diagram/chassis"
 import { ChassisActionsContext } from "./diagram/chassis-node"
@@ -72,6 +76,7 @@ import { patchNote, readNotes, removeNotes } from "./diagram/notes"
 import type { BandData } from "./diagram/band-node"
 import {
   bandExits,
+  bandLines,
   bandRows,
   drawnRegions,
   isRow,
@@ -81,14 +86,20 @@ import {
 } from "./diagram/bands"
 import type { BandBy, BandLayout, BandRow, LabelRoom } from "./diagram/bands"
 import { ZONE_H, ZONE_W } from "./view-positions"
-import type { BandExits, Zone } from "./view-positions"
+import type { BandAlign, BandExits, Zone } from "./view-positions"
 import { lagBundleLabel, sharedLag } from "./lag-bundles"
 import {
   CANVAS_MINIMAP_AT,
   MiniMapCanvas,
   NoMiniMapNode,
 } from "./minimap-canvas"
-import { bundleStroke, edgeLook, edgeStroke, flowEdgeStyle } from "./edge-style"
+import {
+  bundleStroke,
+  edgeLook,
+  edgeStroke,
+  flowEdgeStyle,
+  isSiteCircuit,
+} from "./edge-style"
 import type { EdgeColorMode } from "./edge-style"
 import { classifyEdges, orientHubToLeaf } from "./edge-semantics"
 import type { BundleMember, EdgeClass } from "./edge-semantics"
@@ -141,7 +152,11 @@ function linkRef(e: Edge): DiagramLinkRef | undefined {
   if (!d?.pairKey || d.fan?.role === "trunk") return undefined
   if (d.sem !== "cable" && d.sem !== "bundle" && d.sem !== "lagbundle")
     return undefined
-  return { pairKey: d.pairKey, ...(d.arc ? { arc: d.arc.flip } : {}) }
+  return {
+    pairKey: d.pairKey,
+    ...(d.arc ? { arc: d.arc.flip } : {}),
+    ...(d.lineFrom ? { inherited: { line: d.line, ...d.lineFrom } } : {}),
+  }
 }
 
 /** A drawn line, as its right-click menu and Hide see it. */
@@ -208,6 +223,8 @@ export type CanvasBandEdit =
   | { type: "resize"; id: string; rect: Rect }
   | { type: "layers"; id: string; by: BandBy; ids: string[] }
   | { type: "layout"; id: string; layout: BandLayout }
+  | { type: "per_row"; id: string; perRow: number | undefined }
+  | { type: "align"; id: string; align: BandAlign | undefined }
   | { type: "merge"; id: string }
   | { type: "split"; id: string }
 
@@ -434,6 +451,7 @@ export function hoverLabel(e: Edge): string | undefined {
         sem?: string
         raw?: TopoEdge["data"]
         bgp?: Parameters<typeof bgpLabel>[0]
+        dependency?: Parameters<typeof dependencyLabel>[0]
         cables?: BundleMember[]
         group?: GroupEdgeInfo
         fan?: { ports?: string[] }
@@ -441,6 +459,8 @@ export function hoverLabel(e: Edge): string | undefined {
     | undefined
   if (!d) return undefined
   if (d.sem === "bgp" && d.bgp) return bgpLabel(d.bgp)
+  if (d.sem === "dependency" && d.dependency)
+    return dependencyLabel(d.dependency)
   // A tunnel map's line: the tunnel, and a plain link's two ends. A hub's
   // trunk and legs are the one tunnel interface: the name alone.
   if (d.sem === "cable" && d.raw?.tunnel) {
@@ -557,6 +577,14 @@ function flowEdge(c: EdgeClass, colorMode: EdgeColorMode): Edge {
         data: { sem: "bgp", bgp: c.raw },
         ...flowEdgeStyle(edgeLook("bgp")),
       }
+    // A device dependency (#450): upstream → downstream, in its medium's
+    // look; the hover tip names both ends.
+    case "dependency":
+      return {
+        ...ends,
+        ...dependencyEdgeParts(c.raw),
+        data: { sem: "dependency", dependency: c.raw },
+      }
     // LLDP "ghost" link - SNMP-adjacent, no cable. Clicking offers to
     // materialise it.
     case "ghost": {
@@ -581,9 +609,19 @@ function flowEdge(c: EdgeClass, colorMode: EdgeColorMode): Edge {
       if (via.length) labelBits.push(`via ${via.join(", ")}`)
       if (r?.cable_label) labelBits.push(r.cable_label)
       if (colorMode === "speed" && r?.speed) labelBits.push(r.speed)
+      // A circuit to a provider network (#466): named by its circuit id,
+      // and the network card meets it on its own sides.
+      // A circuit between two sites runs port to port on the device map,
+      // and between the cards' own sides on the grouped one.
+      if (r?.circuit) labelBits.unshift(r.circuit.cid)
+      const siteCircuit = isSiteCircuit(r)
       return {
         ...ends,
         ...portHandles(first),
+        ...(r?.circuit && !siteCircuit ? { targetHandle: "n" } : {}),
+        ...(siteCircuit && !pairs.length
+          ? { sourceHandle: "n", targetHandle: "n" }
+          : {}),
         ...smoothstep(),
         label: labelBits.length ? labelBits.join(" · ") : undefined,
         animated: r?.marked,
@@ -594,6 +632,7 @@ function flowEdge(c: EdgeClass, colorMode: EdgeColorMode): Edge {
             count,
             via: via.length > 0,
             marked: r?.marked,
+            circuit: siteCircuit,
           })
         ),
       }
@@ -659,6 +698,8 @@ export function build(
     /** The tenant's names for the monitoring states, so a header keeps
      * room for its pill as it will read. */
     checkLabels?: Partial<Record<"down" | "degraded", string>>
+    /** What the port chips print (#541); a device's own choice wins. */
+    portName?: PortNameMode
   }
 ) {
   const nodes: Node[] = graph.nodes.map((n) => ({
@@ -687,20 +728,23 @@ export function build(
 
   // Each device card's header is the Diagram's Simple card, laid out once
   // here: the layout sizes the card from it and the node draws it.
-  const carded = nodes.map((n) =>
-    n.type === "hier"
-      ? {
-          ...n,
-          data: {
-            ...n.data,
-            hierCard: hierCardBox(n.data as TopoNode["data"], {
-              checkLabels: opts.checkLabels,
-            }),
-          },
-        }
-      : n
-  )
-  const widthOf = (n: Node) => hierarchyWidth(n.data as { name?: string })
+  // …and its port chips' text (#541): only the ports that print something
+  // other than their name.
+  const carded = nodes.map((n) => {
+    if (n.type !== "hier") return n
+    const d = n.data as TopoNode["data"]
+    const texts = portTexts(d.ports, devicePortMode(d.port_name, opts.portName))
+    return {
+      ...n,
+      data: {
+        ...n.data,
+        hierCard: hierCardBox(d, { checkLabels: opts.checkLabels }),
+        ...(texts.size ? { portText: Object.fromEntries(texts) } : {}),
+      },
+    }
+  })
+  // Each card's own width: a Hierarchy card's header, a site card's name.
+  const widthOf = (n: Node) => sizeOf(n).width
   const res = layoutHierarchy(carded, allEdges, widthOf, opts.positions)
   const laid = res.nodes.map((n) => ({
     ...n,
@@ -801,6 +845,9 @@ export interface TopologyCanvasProps {
   fitKey?: string
   /** Node ids matching the search - everything else renders dimmed. */
   matchedIds?: Set<string> | null
+  /** "What if this fails?" (#450): the cards it marks wear their ring,
+   * every other card fades. */
+  impact?: ImpactHighlight | null
   /** The edge whose panel is open - drawn emphasized in primary. */
   selectedEdgeId?: string | null
   onSelectNode?: (data: TopologyGraph["nodes"][number]["data"]) => void
@@ -825,6 +872,9 @@ export interface TopologyCanvasProps {
   /** Double-clicking a device card opens its page (double-click on a group
    * still drills). Disables React Flow's double-click zoom when set. */
   onOpenDevice?: (deviceId: string) => void
+  /** Double-clicking a cluster drawn as one card (#517) opens it into its
+   * frame. */
+  onOpenCluster?: (clusterId: string) => void
   /** Right-click on a node - screen coords + the raw RF node for branching
    * on type (a device card vs a sitegroup). */
   onNodeContext?: (node: Node, x: number, y: number) => void
@@ -847,9 +897,15 @@ export interface TopologyCanvasProps {
   diagramLine?: LineType
   /** Diagram: per device-pair line overrides from the saved view. */
   linkOverrides?: Record<string, TopologyLinkOverride>
+  /** Diagram: device id → its own line (`state.nodes[id].line`). Keep
+   * the object stable. The bands' lines come with `zones`. */
+  nodeLines?: Readonly<Record<string, LineType>>
   /** Diagram: which labels the links carry (subnets, addresses, port
    * names); all three when absent. Keep the array stable. */
   diagramLabels?: readonly LabelToken[]
+  /** Diagram and Hierarchy: what a port prints by - name (absent), label
+   * or description (#541); a device's own choice wins. */
+  portName?: PortNameMode
   /** Diagram and Hierarchy: monitoring state per device id, for the
    * cards' pills. Kept out of the build so a refresh never re-lays the
    * map out. */
@@ -901,7 +957,9 @@ export interface TopologyCanvasProps {
 /** Where to aim the camera for a node: diagram nodes are placed by their
  * centre, Hierarchy and site cards by their corner. */
 function nodeCentre(n: Node): { x: number; y: number } {
-  return n.origin ? n.position : { x: n.position.x + 110, y: n.position.y + 40 }
+  if (n.origin) return n.position
+  const s = sizeOf(n)
+  return { x: n.position.x + s.width / 2, y: n.position.y + s.height / 2 }
 }
 
 /** A built map: React Flow's nodes and edges, and the Diagram's model
@@ -1069,6 +1127,7 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
     layoutTick = 0,
     fitKey = "",
     matchedIds,
+    impact,
     selectedEdgeId = null,
     onSelectNode,
     onSelectEdge,
@@ -1077,6 +1136,7 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
     onSelectGroupEdge,
     onDrillGroup,
     onOpenDevice,
+    onOpenCluster,
     onNodeContext,
     onPaneContext,
     onEdgeContext,
@@ -1087,7 +1147,9 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
     diagramMode = "detailed",
     diagramLine = "straight",
     linkOverrides,
+    nodeLines,
     diagramLabels,
+    portName,
     monitor,
     onDropDevices,
     onDropChassis,
@@ -1168,15 +1230,32 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
     []
   )
   const withExits = Object.keys(exits).length ? { exits } : {}
+  // Each row's line and each device's: a change rebuilds the links' lines
+  // (line-source.ts), never on a rename or tint.
+  const bandLinesKey = diagram ? JSON.stringify(bandLines(zones)) : "{}"
+  const lineOpts = useMemo(() => {
+    const bands = JSON.parse(bandLinesKey) as Record<string, LineType>
+    return {
+      ...(nodeLines && Object.keys(nodeLines).length ? { nodeLines } : {}),
+      ...(Object.keys(bands).length ? { bandLines: bands } : {}),
+    }
+  }, [bandLinesKey, nodeLines])
 
   // The Diagram is laid out in a worker (diagram-client.ts) wherever the
   // browser has one, so a big map never holds the page while it is built;
   // the server, tests and a worker that fails build it here instead.
   const [workerFailed, setWorkerFailed] = useState(false)
-  // The worker sizes devices and site/location cards (the kinds the
-  // topology API sends); anything else is sized by the node registry here.
+  // The worker sizes devices, site/location cards and provider networks
+  // (the kinds the topology API sends, the last two a site card's box);
+  // anything else is sized by the node registry here.
   const plainGraph = useMemo(
-    () => graph.nodes.every((n) => n.type === "device" || n.type === "group"),
+    () =>
+      graph.nodes.every(
+        (n) =>
+          n.type === "device" ||
+          n.type === "group" ||
+          n.type === "provider_network"
+      ),
     [graph]
   )
   const offThread =
@@ -1210,7 +1289,9 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
               mode: diagramMode,
               line: diagramLine,
               links: linkOverrides,
+              ...lineOpts,
               ...(diagramLabels ? { labels: diagramLabels } : {}),
+              ...(portName ? { portName } : {}),
               colorMode,
               direction,
               roleOrder,
@@ -1241,6 +1322,7 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
                 positions,
                 matched: matchedIds,
                 checkLabels,
+                ...(portName ? { portName } : {}),
               }),
               model: null,
             },
@@ -1264,7 +1346,9 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
       diagramMode,
       diagramLine,
       linkOverrides,
+      lineOpts,
       diagramLabels,
+      portName,
       checkLabels,
       bandRowList,
       chassis,
@@ -1284,7 +1368,9 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
               mode: diagramMode,
               line: diagramLine,
               links: linkOverrides,
+              ...lineOpts,
               ...(diagramLabels ? { labels: diagramLabels } : {}),
+              ...(portName ? { portName } : {}),
               colorMode,
               direction,
               roleOrder,
@@ -1314,7 +1400,9 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
       diagramMode,
       diagramLine,
       linkOverrides,
+      lineOpts,
       diagramLabels,
+      portName,
       colorMode,
       direction,
       roleOrder,
@@ -1588,7 +1676,7 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
   // dims in the build).
   const searchSet = offThread ? (matchedIds ?? null) : null
   const shownNodes = useMemo(() => {
-    if (!spotSet && !monitor && !searchSet) return nodes
+    if (!spotSet && !monitor && !searchSet && !impact) return nodes
     const memo = monMemo.current
     return nodes.map((n) => {
       let out = n
@@ -1608,6 +1696,14 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
         !isOverlayNode(n) &&
         n.type !== "junction" &&
         n.type !== "chassis"
+      // What if this fails: a marked card wears its ring; any other card
+      // (not a frame, junction or note) fades.
+      if (impact && !isOverlayNode(n) && n.type !== "junction") {
+        const mark = impact.marks.get(n.id)
+        if (mark) out = { ...out, data: { ...out.data, impact: mark } }
+        else if (n.type !== "chassis" && n.type !== "sitegroup")
+          return { ...out, data: { ...out.data, dimmed: true } }
+      }
       return !unmatched &&
         (!spotSet ||
           spotSet.has(n.id) ||
@@ -1616,7 +1712,7 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
         ? out
         : { ...out, data: { ...out.data, dimmed: true } }
     })
-  }, [nodes, spotSet, monitor, searchSet])
+  }, [nodes, spotSet, monitor, searchSet, impact])
   // Built off the main thread, a newly focused card is selected here (the
   // in-place build selects it).
   useEffect(() => {
@@ -2246,10 +2342,15 @@ const Inner = forwardRef<CanvasHandle, TopologyCanvasProps>(function Inner(
         if (d.group_id) onDrillGroup?.(d)
         return
       }
+      const card = clusterCardOf(node.data)
+      if (card) {
+        onOpenCluster?.(card.id)
+        return
+      }
       const dev = (node.data as { device_id?: string }).device_id
       if (dev) onOpenDevice?.(dev)
     },
-    [onDrillGroup, onOpenDevice]
+    [onDrillGroup, onOpenDevice, onOpenCluster]
   )
   const onEdgeClick = useCallback(
     (_: unknown, edge: Edge) => {

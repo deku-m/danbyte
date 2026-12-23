@@ -2,7 +2,7 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { CustomFieldValues } from "@/components/custom-field-display"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Pencil, Plus, Trash2, X } from "lucide-react"
+import { Plus, X } from "lucide-react"
 import { useCallback, useMemo, useState } from "react"
 import { toast } from "sonner"
 
@@ -14,10 +14,12 @@ import { Input } from "@/components/ui/input"
 import { Combobox, type ComboboxOption } from "@/components/ui/combobox"
 import { QueryError } from "@/components/query-error"
 import { FhrpGroupDeleteDialog } from "@/components/fhrp-group-delete-dialog"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
 import { useMe } from "@/lib/use-me"
+import { RevealPskButton } from "@/components/reveal-psk-button"
 import { apiErrorToast } from "@/lib/api-toast"
 
 export const Route = createFileRoute("/fhrp-groups/$id")({
@@ -64,26 +66,15 @@ function Body({ group: g }: { group: FHRPGroup }) {
       backLabel="FHRP groups"
       title={label}
       presence={{ type: "fhrpgroup", id: g.id }}
-      actions={
-        <>
-          {canDo("fhrpgroup", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/fhrp-groups/$id/edit" params={{ id: g.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("fhrpgroup", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(g)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canDo("fhrpgroup", "change") && (
+          <EditButton to="/fhrp-groups/$id/edit" params={{ id: g.id }} />
+        )
+      }
+      remove={
+        canDo("fhrpgroup", "delete") && (
+          <DeleteButton onClick={() => setDeleting(g)} />
+        )
       }
       hero={
         <DetailHero
@@ -93,7 +84,9 @@ function Body({ group: g }: { group: FHRPGroup }) {
               <span className="text-sm text-muted-foreground">{g.name}</span>
             )
           }
-          tags={g.tags.length > 0 && <TagList tags={g.tags} />}
+          tags={
+            g.tags.length > 0 && <TagList tags={g.tags} listTo="/fhrp-groups" />
+          }
           description={g.description}
         />
       }
@@ -132,6 +125,27 @@ function Body({ group: g }: { group: FHRPGroup }) {
   )
 }
 
+/** "Stored" plus a reveal button, or a plain "Not set". The key itself is
+ * never in the page payload - revealing is a separate, audited request that
+ * needs the `reveal` grant on FHRP groups (#383). */
+function AuthKeyRow({ group }: { group: FHRPGroup }) {
+  const { canDo } = useMe()
+  if (!group.auth_key_set)
+    return <span className="text-muted-foreground">Not set</span>
+  return (
+    <span className="flex items-center gap-1.5">
+      <span className="font-mono text-[13px]">••••••••</span>
+      {canDo("fhrpgroup", "reveal") && (
+        <RevealPskButton
+          id={group.id}
+          endpoint="/api/fhrp-groups"
+          label="Authentication key"
+        />
+      )}
+    </span>
+  )
+}
+
 /** FHRP group attributes that used to crowd the header, grouped into a table. */
 function FhrpGroupOverview({
   group: g,
@@ -158,6 +172,9 @@ function FhrpGroupOverview({
       label: "Authentication",
       value: g.auth_type ? g.auth_type_display : "None",
     },
+    ...(g.auth_type
+      ? [{ label: "Auth key", value: <AuthKeyRow group={g} /> } satisfies KvRow]
+      : []),
     {
       label: "Virtual IP",
       value: g.virtual_ip ? (
@@ -294,6 +311,7 @@ function Members({
         <div className="mt-3 flex items-end gap-2">
           <div className="min-w-0 flex-1">
             <Combobox
+              aria-label="Interface"
               value={ifaceId}
               onChange={setIfaceId}
               options={options}

@@ -39,6 +39,11 @@ first**. An archive made under another key is refused at upload and at
 preview with a clear message, instead of restoring a database whose
 credentials silently decrypt to nothing.
 
+With a key list (`MONITORING_SECRET_KEY=<new>,<old>`, see
+[Rotating the monitoring key](../reference/settings.md#rotating-the-monitoring-key))
+new archives use the first key and a restore tries each, so keep an old key
+for as long as you keep archives made under it.
+
 The file format is `.dbk`: a small header (magic, salt, key check) followed
 by the encrypted stream. Nothing else reads it; download it, keep it, upload
 it back.
@@ -53,15 +58,64 @@ A target is where archives are stored.
 - **S3-compatible bucket** - bucket, optional prefix, endpoint URL (blank for
   AWS), region and an access key pair. Needs `boto3` in the environment; the
   Test button says so when it is missing.
+- **SCP / SFTP server** - any SSH server that offers SFTP: a NAS, a backup
+  host. See [SFTP targets](#sftp-targets).
 
 **Test** writes and removes a marker on the target. A failing target shows its
-last error on the Backups page. One target is the **default**; *Back up now*
-and uploads use it.
+last error on the Backups page, and so does a backup whose upload or
+read-back fails; the next good backup clears it. One target is the
+**default**; *Back up now* and uploads use it.
 
 **Scan for archives** adopts `.dbk` files on the target that have no row:
 archives copied into the directory by hand, or a whole directory carried
 over from another host. Each is opened for its manifest; one made under
 another key is skipped.
+
+### SFTP targets
+
+| Field | |
+|---|---|
+| Host, Port | the SSH server; port 22 by default |
+| Username | the account archives are written as |
+| Remote directory | created when missing; a relative path starts in the user's home |
+| Host key fingerprint | `SHA256:…`; blank until the first Test |
+| Password / Private key | either one; a key may have a passphrase |
+
+Private keys are accepted in the OpenSSH format `ssh-keygen` writes by default,
+with or without a passphrase, and as PEM or PKCS#8. A key with a passphrase is
+refused on save when the passphrase is missing or wrong.
+
+The password, private key and passphrase are stored encrypted like the S3
+keys and are never returned by the API; leave them blank on an edit to keep
+the stored ones.
+
+**Host key.** Nothing logs in until the server's host key matches the
+fingerprint on the target. The first **Test** on a target without one reads
+the key without logging in and shows its fingerprint; **Trust and test** saves
+it and runs the marker test. To enter it by hand instead, run this on the
+server:
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Danbyte prefers the Ed25519 key, then ECDSA, then RSA. Once a fingerprint is
+saved, a server presenting another key is refused - Test, backups, restores
+and retention alike - and the error names both fingerprints. If the key was
+replaced on purpose, clear the fingerprint on the target and Test again.
+
+**Outbound rules.** The host follows the same outbound connection rules as
+webhooks and the other integrations: an address on a private network (the
+usual place for a NAS) must be allowed under **Settings → Security →
+Outbound connections** first. Danbyte connects to the address it checked.
+Nothing from the worker user's `~/.ssh` (config, agent, keys, known_hosts) is
+used.
+
+**Uploads** go to `<name>.dbk.part` and are renamed when complete, so an
+interrupted transfer never looks like an archive; Danbyte removes the part
+file when it can, and lists only `.dbk` files. Restores and downloads stream
+the archive from the server; a schedule's retention deletes archives on the
+server too.
 
 ## Schedules
 
@@ -162,8 +216,13 @@ Then, in the worker, in order:
    restore-status endpoint stay open, and the 503s are not logged as
    errors. The running restore's status is answered from Redis, so the
    dialog keeps showing progress even while the database has no tables.
-4. Terminate the other database sessions, drop and recreate the `public`
-   schema, `pg_restore` the dump and run `migrate` forward.
+4. Terminate the other database sessions, move the live objects aside,
+   `pg_restore` the dump, check every table, sequence and index of the dump
+   is there, drop the old objects, and run `migrate` forward. A failed or
+   incomplete `pg_restore` moves the live objects back, so the database is
+   as it was ([how](upgrading.md#how-the-database-is-restored); it works on
+   a stock PostgreSQL, where dropping the whole schema at once ran out of
+   locks).
 5. **Reconcile**: the restored database predates the restore, so the rows
    describing it - the target, the archive, the *Before restore* backup and
    the run itself - are written back, and every other archive on the target
@@ -171,15 +230,23 @@ Then, in the worker, in order:
    adopted. Nothing on disk is lost by restoring.
 6. Extract the media tree next to the live one and swap them; the old tree
    is kept until the run succeeds.
-7. Rebuild the search index, flush the RQ queues, clear the flag, release
-   the lock.
+7. Flush the RQ queues, queue the search reindex on the `low` queue (the
+   **search-index** step), clear the flag, release the lock.
 
 Nothing restarts. Django holds no schema state between requests, so the
 site is live again the moment the flag drops; the dialog offers **Reload**.
+
+The search index is not rebuilt behind the maintenance page: on a large
+database that took over an hour. It came back with the database, so search
+answers from it straight away, and the queued rebuild rewrites it row by row
+in place. Until it finishes, an object whose indexed fields changed during
+migration may be found by its old text. The rebuild shows in the `low`
+queue on [Jobs](../features/jobs.md) while it runs, and its result on the
+search-index line under **Scheduled tasks**.
 Logged-in sessions survive because `DJANGO_SECRET_KEY` does not change.
 
-If a step fails after the schema was dropped, the run is marked failed with
-the step and error, the maintenance flag is cleared, and the *Before
+If a step fails after the database was replaced (the migrations, the
+reconcile, the media), the run is marked failed with the step and error, the maintenance flag is cleared, and the *Before
 restore* backup is right there in the list to restore from.
 
 ### Moving to a new host
@@ -220,7 +287,7 @@ when that location is a regex):
 ```nginx
 location ^~ /api/backups/ {
     proxy_pass http://127.0.0.1:8000;
-    proxy_set_header Host $host;
+    proxy_set_header Host $http_host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;

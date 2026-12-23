@@ -4,22 +4,24 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Tunnel, type Paginated } from "@/lib/api"
+import { type Tunnel } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/data-table"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { buildTunnelColumns } from "@/components/columns/tunnel-columns"
 import { TunnelDeleteDialog } from "@/components/tunnel-delete-dialog"
 import { TunnelBulkBar } from "@/components/tunnel-bulk-bar"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/tunnels/")({ component: TunnelsPage })
 
 function TunnelsPage() {
   const { canDo } = useMe()
   const canAdd = canDo("tunnel", "add")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<Tunnel | null>(null)
   const [selectedRows, setSelectedRows] = useState<Tunnel[]>([])
   const { humanIds } = useMe()
@@ -27,7 +29,7 @@ function TunnelsPage() {
   const query = useQuery({
     queryKey: ["tunnels", q],
     queryFn: () =>
-      api<Paginated<Tunnel>>(
+      apiAll<Tunnel>(
         `/api/tunnels/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -56,7 +58,7 @@ function TunnelsPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -68,14 +70,16 @@ function TunnelsPage() {
         filters: { snapshot, restore, activeCount },
       }}
       search={{ value: q, onChange: setQ, placeholder: "Filter tunnels…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/tunnels/new">Add tunnel</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="tunnel" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/tunnels/new">Add tunnel</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

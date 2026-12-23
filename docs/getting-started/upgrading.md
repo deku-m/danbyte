@@ -30,22 +30,40 @@ current `/opt` layout.
     release source, the bundle upload, and at the bottom the releases with
     their notes - rendered as GitHub Markdown, `#123` linking to the issue
     in the release repo - and the upgrade button. **This install** holds the host it runs on: the
-    environment table (Python, Django, PostgreSQL, Redis, platform), the
-    services and their restart buttons, and the site certificate. The
+    environment table (Python, Django, PostgreSQL, Redis, platform) with
+    **Download SBOM** when the release shipped one ([Danbyte's
+    SBOM](sbom.md)), the services and their restart buttons, and the site
+    certificate. The
     running version and the environment come from a local, network-free
     check - so the page renders immediately even on an airgapped or offline
-    box. The release-repo check (the list of available versions) runs
-    separately; if it's slow, failing, or disabled, the version and
-    environment still show right away.
+    box. The list of available versions never comes from the release repo
+    during a page load: the `danbyte-update-check` timer (`manage.py
+    update_check`, every 6 hours; `run_scheduler` in a container) fetches it
+    into Redis, and the page and the badge read that copy. Until the first
+    fetch has run the Releases card says *Checking for releases…* and one
+    background refresh is queued (it needs `danbyte-workers`). A slow or
+    unreachable repo only makes the list older; the error shows under the
+    version line. Changing the release source or token starts a fresh check.
 
 !!! info "The top-bar update badge"
     When a newer release exists, a blue **Update available** badge appears
     beside the product name in the top bar - only for users who can manage
-    deployment settings (it links to **Settings → Updates**). The running
+    deployment settings (it links to **Settings → Updates**). It reads the
+    cached release list once per browser session. The running
     Danbyte version also shows at the bottom of the account menu. To hide the
     badge while still checking for updates, tick **Settings → Updates → Hide the
     "update available" badge** (airgapped mode hides it too, since no check
     runs).
+
+!!! info "What's new after an upgrade"
+    After an upgrade everyone gets the highlights of the releases they
+    missed, once, in a dialog ([What's new](../features/whats-new.md)).
+    **Settings → Updates → What's new → Show what's new after updates**
+    (on by default, same right as the other update settings) turns that off
+    for the whole install; the user menu still opens it. **Past
+    highlights** on the same page lists every release's highlights. The
+    dialog also tells deployment admins how many after-upgrade steps are
+    left.
 
 !!! tip "Open tabs reload themselves after an upgrade"
     A new release ships freshly-hashed frontend assets, so a browser tab still
@@ -116,11 +134,12 @@ current `/opt` layout.
 
     ```bash
     cd ~/danbyte
-    git fetch --tags
+    git fetch --tags --force
     git checkout vX.Y.Z
 
     # Python deps (uv, or pip inside the venv)
-    uv sync --frozen  ||  .venv/bin/pip install -r requirements.txt
+    VIRTUAL_ENV=$PWD/.venv uv pip install --require-hashes -r requirements.lock \
+      ||  .venv/bin/pip install --require-hashes -r requirements.lock
 
     .venv/bin/python manage.py migrate
     make collectstatic frontend-build
@@ -306,7 +325,10 @@ a drifted install (e.g. a leftover dev `danbyte-backend`/runserver unit).
     requires `"status": "ok"` and the new version from it before anyone else
     is let in. It keeps answering while an upgrade or a restore holds the
     site, with `"maintenance": true`; every other request gets 503 until
-    the flag is cleared.
+    the flag is cleared. Its migration checks (`code_behind_db`,
+    `db_behind_code`) are cached per process only while the applied
+    migrations and the migration folders stay the same, so a migrate or a
+    restore shows on the next probe, whichever process ran it.
 
 !!! note "Admin and API pages without styling (403 on `/static/`)"
 
@@ -359,18 +381,18 @@ release's `scripts/upgrade/stage.sh`, as the service user's
 
 | Step | What happens | The site |
 |---|---|---|
-| preflight | refuses an older release than the one running, inside a Danbyte unit, without Redis, while a restore holds the site, a pip-installed plugin on a new Python, too little disk ([how much](installation.md#disk-space-for-upgrades)); installs the recovery unit | up |
+| preflight | refuses an older release than the one running, inside a Danbyte unit, without Redis, while a restore holds the site, a pip-installed plugin on a new Python, too little disk ([how much](installation.md#disk-space-for-upgrades)), a prefix whose CIDR the upgrade can't repair ([below](#prefixes-the-upgrade-cant-repair)); warns about the ones it rewrites; installs the recovery unit | up |
 | backup | the pre-upgrade backup, with the running code; when the launcher took it before handing over, the step shows that run and its duration | up |
-| prepare | git: `npm ci` and the frontend build in a scratch copy; dependencies resolved (bundle: checked offline); a copy of the virtualenv | up |
+| prepare | git: `npm ci` and the frontend build in a scratch copy; dependencies resolved from the release's `requirements.lock`, every file checked against its sha256 ([how](dependencies.md)); bundle: the wheelhouse checked offline; a copy of the virtualenv | up |
 | quiesce | first, while the system is still installing its own package updates (`apt-daily`, unattended-upgrades - a host that just booted), it waits for them, up to 20 minutes, with everything still up, since a package update can restart PostgreSQL; past that it stops, retryable, with nothing stopped. Then timers stopped (a run in progress may finish, up to 2 minutes), then workers and fast lane, then web, websockets, frontend, docs | maintenance page |
-| swap | the new code, frontend, static files and (bundle) vendor/ in place; the old ones kept aside; files the release no longer ships moved aside; new unit files linked | maintenance page |
+| swap | the new code, frontend, static files and (bundle) vendor/ in place; the old ones kept aside; files the release no longer ships moved aside; new unit files linked, with their [sandboxing drop-ins](hardening.md#systemd-sandboxing) (the folders as they were are kept, and a rollback puts them back) | maintenance page |
 | deps, check | dependencies installed, `manage.py check`, the migration plan | maintenance page |
 | snapshot | `pg_dump` of the database - only when migrations are pending - into the run folder beside the app, which only the service user can read | maintenance page |
-| migrate | every migration in **one transaction** where possible, so a failure leaves the database as it was; a migration that lost its database to a restart and rolled back whole runs once more, and if the database stays away only the code is rolled back | maintenance page |
-| static | `bootstrap` (new seeds; never a superuser), `collectstatic`, static files made readable for nginx (a 403 from nginx for one is a warning), checks left claimed by stopped workers released | maintenance page |
+| migrate | every migration in **one transaction** where possible, so a failure leaves the database as it was (not possible when the plan holds a non-atomic migration, such as `api.0262` on an upgrade from before 0.19: then they run one by one and a failure restores the snapshot); the deferred foreign-key checks run after each migration and after each of its data steps, as separate commits would; when the one transaction hits a database limit (too many locks, pending trigger events) it is rolled back and the migrations run one by one on a new connection; a migration that lost its database to a restart and rolled back whole runs once more, and if the database stays away only the code is rolled back | maintenance page |
+| static | `bootstrap` (new seeds; never a superuser), `collectstatic`, static and frontend build files made readable for nginx (a 403 from nginx for one is a warning), checks left claimed by stopped workers released | maintenance page |
 | verify | the new code reads every table and a few list endpoints, before anything serves | maintenance page |
 | start | web, websockets, frontend, docs, workers - while the site still answers 503; `/api/health/` must say `ok` with the new version, the admin page must render, and nothing may keep restarting | 503 |
-| resume | the site opens; the timers that ran before start again (a timer you turned off stays off); a release's new timers are turned on | up |
+| resume | the site opens; the timers that ran before start again (a unit or timer you turned off stays off, including one switched off in `danbyte-admin`); a release's new timers are turned on | up |
 | done | the search index rebuilt in the background, housekeeping, the after-upgrade steps listed; the work folder, the folder an earlier failed run kept for its log, the recovery units and their lock removed, so nothing is left beside the app | up |
 
 **If a step before *resume* fails**, everything goes back as it was and
@@ -384,9 +406,204 @@ stopped (the maintenance page shows), the digest recipients get a mail, and
 `danbyte-admin upgrade recover` retries it; the pre-upgrade backup is the
 last resort.
 
+### How the database is restored
+
+The restore runs with the code of the release being upgraded *to*, whatever
+release is on disk after the rollback, and needs no change to
+`postgresql.conf`. Dropping a schema of Danbyte's size in one statement needs
+a lock on every table, index and sequence at once (some 3000), more than a
+stock server's lock table holds (`out of shared memory`, *increase
+max_locks_per_transaction*); restores before 0.20 failed that way. So:
+
+1. Every live object moves, one statement at a time, from `public` into a
+   schema named `danbyte_pre_restore`. The extensions' objects (pg_trgm,
+   unaccent) stay where they are.
+2. `pg_restore` loads the snapshot into `public`, one object per
+   transaction. Every table, sequence and index the snapshot lists must then
+   be there.
+3. Only then is `danbyte_pre_restore` dropped, a table per statement.
+
+If step 2 fails, or a table is missing, what was restored is dropped and the
+live objects move back: the database is exactly as the failed upgrade left
+it, never half restored. A restore that was killed part-way is put back by
+the next attempt before it starts. Other sessions on the database are ended
+first (the upgrade has stopped every service already).
+
+### When the restore fails
+
+The Updates page and the status say *Rollback failed - Danbyte is stopped*.
+The previous release's files are back, but its database still has the new
+release's migrations, so its units stay **disabled**, which means nothing
+starts them, not even a reboot. Their unit files stay linked. Recover with:
+
+```bash
+sudo danbyte-admin upgrade recover        # restores the snapshot again, then starts
+```
+
+It restores the snapshot (unless an earlier attempt already did), links
+again any unit file that is missing, enables and starts what ran before,
+and waits for `/api/health/`. It says *recovered* only when every unit is
+there and running. Otherwise it exits with an error that lists the missing
+or stopped units and the commands to start them by hand, as the service
+user:
+
+```bash
+cd ~/danbyte && make install-prod-services     # links every unit file again
+systemctl --user daemon-reload
+systemctl --user enable --now danbyte-web.service danbyte-ws.service …   # the list it printed
+```
+
+If the snapshot itself cannot be restored, restore the pre-upgrade backup
+instead (`danbyte-admin backup restore <id> --yes`, the id is in the error).
+A rollback that restored the database but could not find a unit says so
+too: *rolled back: but the previous release is NOT running*, with the same
+commands.
+
 Downtime is the time from *quiesce* to *resume*: a dump of the database when
 migrations are pending, the migrations, and the checks - the frontend build
 and the dependency download happen before it.
+
+## Prefixes the upgrade can't repair
+
+A prefix saved before CIDR validation (#47), or by an import, can hold a
+CIDR that is not an address. Migration `api.0265` (on the way to 0.19 and
+later) rewrites the ones the prefix API would accept - spaces, a netmask
+such as `10.0.20.0/255.255.255.0` - and lists each one in the upgrade log.
+It deletes nothing. For any other value (`banana`, `10.0.0.0/33`, host bits
+set, or a rewrite that would duplicate a prefix in the same VRF) it stops
+before it changes anything. See [Prefix](../models/prefix.md#hierarchy-logical-not-stored).
+
+The upgrade checks for those rows first:
+
+- **Host upgrades** (Updates page, bundle, automatic, `install.sh`): the
+  preflight fails with each row's id, value, tenant and the reason, before
+  anything stops. Nothing changes. Give each prefix a valid CIDR in the
+  running Danbyte (open it by id, `/prefixes/<id>`) or delete it there,
+  then upgrade again.
+- **Docker**: the backend runs `manage.py prefix_cidrs --check` before
+  `migrate` and exits with the same list, so the container restarts until
+  the rows are fixed. The database is not migrated. Fix them with the new
+  image without starting the app:
+
+    ```bash
+    docker compose run --rm -e MIGRATE_ON_START=0 backend python manage.py prefix_cidrs
+    docker compose run --rm -e MIGRATE_ON_START=0 backend \
+      python manage.py prefix_cidrs --set <id> 10.0.99.0/24
+    docker compose up -d
+    ```
+
+- **By hand** (`manage.py migrate`): the migration stops with the list.
+  The migrations before it stay applied. Run `manage.py prefix_cidrs --set
+  <id> <cidr>` for each row, then `migrate` again.
+
+`prefix_cidrs --set` normalises the value as the API does. It refuses a
+network the VRF already has and one that would leave the prefix's IP
+addresses outside it, and writes the change to the prefix's change log.
+Without the command, the same fix in SQL is
+`UPDATE api_prefix SET cidr = '10.0.99.0/24' WHERE id = '<id>';`
+(`manage.py dbshell`).
+
+## Prefixes the 0.19 upgrade deleted
+
+0.19.0 and 0.19.1 shipped a version of migration `api.0265` that **deleted**
+every prefix whose CIDR was not an address, including the ones it now
+repairs. Each IP address in those prefixes went with it, along with
+anything attached to those addresses and prefixes: check assignments,
+monitoring policies, alert rules, silences, application flows (#501). The
+upgrade log said only:
+
+```
+deleting prefix <id> with unparseable cidr '10.0.20.0/255.255.255.0' (tenant <id>)
+deleted 2 prefix(es) whose cidr is not an address
+```
+
+Most installs had no such prefix. An install that upgraded to 0.19.0 or
+0.19.1 from 0.18 or an early 0.19 pre-release (before dev10) ran it. Where
+the migrations ran one by one - Docker, and `manage.py migrate` by hand -
+the rows were deleted. The host upgrade runs them in one transaction (unless
+`DANBYTE_UPGRADE_ATOMIC_MIGRATE=0`), and
+there the index build after the delete failed on the deleted rows, so the
+upgrade was rolled back with `invalid input syntax for type inet` and
+nothing was lost; such an install is still on 0.18 and upgrades normally
+now. An install that goes straight to 0.19.2 or later runs the repairing
+version and lost nothing; its **After upgrade** card does not show this step.
+
+**Keep the backup first.** The pre-upgrade backup the host upgrade took
+before the 0.19 upgrade still holds the rows, but only the newest three
+before-upgrade backups are kept ([Housekeeping](backup-restore.md#housekeeping)),
+and each upgrade and the nightly pass prune the rest. **Protect** it on
+**Settings → Backups** (kind *Before upgrade*, taken just before the 0.19
+upgrade) before anything else. A Docker install has no pre-upgrade backup;
+only a dump of your own taken before the upgrade holds the rows.
+
+**Find out what is missing.** Compare that backup with the live database.
+This changes nothing: it reads the archive's database dump with
+`pg_restore` and creates no database.
+
+```bash
+# host, as the service user, in the app directory:
+.venv/bin/python manage.py prefix_loss_report --backup <backup id>
+# a pg_dump -Fc file of your own (Docker: copy it in first):
+docker compose cp danbyte.dump backend:/tmp/danbyte.dump
+docker compose exec backend python manage.py prefix_loss_report --dump /tmp/danbyte.dump
+```
+
+It lists each prefix in the backup whose CIDR is not an address and that
+is no longer in the database, with tenant, VRF and its IP addresses, and
+counts the other missing prefixes (`--all` lists those too; a user may have
+deleted them). `--json FILE` writes every column of those prefix and IP
+address rows from the backup.
+
+**Get them back.** Either:
+
+- Restore that backup (**Restore…** on it). That replaces the database
+  with its state before the 0.19 upgrade and loses everything changed since.
+  The restore runs the migrations forward, and the repairing `api.0265`
+  rewrites those prefixes this time. If one still can't be repaired, the
+  restore stops at that migration: fix the row with `prefix_cidrs --set`
+  and run `manage.py migrate`.
+- Or re-create the prefixes and their IP addresses from the listing (or
+  the JSON) in Danbyte, by hand or with a CSV import. Check assignments
+  and other things that hung off them have to be set up again.
+
+Neither has been rehearsed on a real 0.19 install. Try the restore on a
+copy of the host first.
+
+## Secrets left by deleted credentials (0.20)
+
+Before 0.20, deleting a managed device or shared credential left its password
+or key in the secret store. From 0.20 a delete takes the secret along, but the
+ones left earlier stay until you remove them. The *After an upgrade* card
+offers the step; it hides itself when only the local store is configured and
+it has nothing to remove.
+
+```bash
+.venv/bin/python manage.py cleanup_secret_store                    # list only
+.venv/bin/python manage.py cleanup_secret_store --delete           # local store
+.venv/bin/python manage.py cleanup_secret_store --delete --remote  # Vault / Key Vault too
+```
+
+See [Removing orphaned secrets](../monitoring/certificates.md#removing-orphaned-secrets).
+
+## Unknown list parameters are refused (0.20)
+
+From 0.20 a list endpoint answers `400` to a query parameter it does not
+understand, naming it and the parameters it takes. In 0.19 it ignored the
+parameter and answered the whole list, with only an
+`X-Danbyte-Unknown-Params` header. Scripts, integrations and saved URLs that
+send a misspelt or unsupported filter now fail instead of acting on more
+rows than they asked for. Fix the parameter, have the client send
+`strict=0`, or set `API_STRICT_QUERY_PARAMS=0` in the environment until
+they are fixed ([settings](../reference/settings.md),
+[REST API](../reference/api.md#unknown-query-parameters)).
+
+## Errors of a nested list are keyed by position (0.20)
+
+From 0.20 the errors of a nested list in a `400` (a pipeline's `steps`, a
+cabinet's `rails`) are an object keyed by the failing items' positions
+(`{"steps": {"1": {...}}}`) instead of a list with `{}` for each item that
+passed. A client that reads them by position needs updating
+([Bulk calls](../reference/api.md#bulk-calls)).
 
 ## Upgrading from 0.16 or 0.17.0-dev1
 
@@ -458,7 +675,7 @@ git install, run 0.17's own launcher as the upgrade unit:
 ```bash
 sudo -u danbyte XDG_RUNTIME_DIR=/run/user/$(id -u danbyte) systemd-run --user \
   --unit danbyte-upgrade sh -c \
-  'git -C ~/danbyte fetch --tags && git -C ~/danbyte show vX.Y.Z:scripts/danbyte-upgrade.sh | sh -s -- vX.Y.Z'
+  'git -C ~/danbyte fetch --tags --force && git -C ~/danbyte show vX.Y.Z:scripts/danbyte-upgrade.sh | sh -s -- vX.Y.Z'
 ```
 
 0.17.0-dev1's automatic updates do not see a newer pre-release; upgrade a
@@ -489,11 +706,17 @@ The steps on the host - nginx, logrotate, the site-certificate unit - are
 what an upgrade from the app cannot do, because it never has root.
 Re-running `install.sh` from the bundle does them. On a host upgraded from
 the app, the bundle of the release that runs does them all at once - the
-command these steps lead with:
+command these steps lead with. An upgrade from the app, uploaded bundle
+included, deletes its bundle once it succeeds, so nothing is left on the
+host to run it from: the command downloads the bundle again as root and
+checks it. Offline, copy the tarball and its `.sha256` over instead:
 
 ```bash
-sudo tar xzf danbyte-<version>-linux-x86_64.tar.gz    # the release that runs
-cd danbyte-<version>-linux-x86_64
+cd /root
+curl -fLO https://github.com/danbyte-net/danbyte/releases/download/v<version>/danbyte-<version>-linux-x86_64.tar.gz
+curl -fLO https://github.com/danbyte-net/danbyte/releases/download/v<version>/danbyte-<version>-linux-x86_64.tar.gz.sha256
+sha256sum -c danbyte-<version>-linux-x86_64.tar.gz.sha256
+sudo tar xzf danbyte-<version>-linux-x86_64.tar.gz && cd danbyte-<version>-linux-x86_64
 sudo ./install.sh --host-only
 ```
 
@@ -505,6 +728,71 @@ replaced: the new render lands next to it as `danbyte.conf.new`, and
 with `--no-nginx` gets no nginx site from it while it has none, and no
 certificate unit either; `sudo make install-tls-unit APP=<app directory>`,
 in the same bundle, installs the unit alone.
+
+From 0.19 the site serves the frontend's hashed `/assets/` from disk, cached
+for good (see [Frontend files and
+compression](installation.md#frontend-files-and-compression)); the step
+*Let nginx serve the frontend's build files* stays up until the root steps
+have run. Until then the site works as before, only without that caching. A
+site you manage yourself needs the `/assets/` block and the
+`$danbyte_asset_cache` map from `deploy/nginx/danbyte.prod.conf.template`.
+
+From 0.20 the Site map can draw a [vector
+basemap](../features/site-map.md#vector-basemap-and-label-language). Its
+tiles come over `fetch` and it runs a web worker, so the CSP gains
+`https://vector.openstreetmap.org` in `connect-src` and
+`worker-src 'self' blob:`. The step *Let the Site map load vector tiles*
+stays up until the site's CSP has `worker-src`. Until then a deployment set
+to vector tiles shows the raster tiles. An upgraded install stays on raster
+tiles until an admin picks vector under **Settings → Site map → Basemap**.
+
+Also from 0.20, vulnerability data has a [browser
+mode](../features/vulnerabilities.md#browser-mode): an admin's browser
+fetches NVD, FIRST EPSS and OSV, so `connect-src` gains
+`https://services.nvd.nist.gov https://api.first.org https://api.osv.dev`.
+The step *Let the browser sync vulnerability data* stays up until the site's
+CSP names `services.nvd.nist.gov`; it is only needed for the Browser update
+source, and a mirror host set there must be added by hand.
+
+Also from 0.20, `script-src` in the nginx CSP gains `'wasm-unsafe-eval'`,
+which lets WebAssembly compile and allows no `eval`: a [3D
+model](../dcim/device-catalog.md#3d-models) packed with `gltfpack -c` is
+decoded by WebAssembly, as are **Simplify** and STEP or IGES uploads
+([Hardening →
+Content-Security-Policy](hardening.md#content-security-policy)). The step
+*Let the 3D room decode compressed models* stays up until the site's CSP
+has `'wasm-unsafe-eval'`; until then such a model does not load.
+
+From 0.20 the site pins its own TLS protocols and suites (TLS 1.2 and 1.3,
+forward-secret AEAD suites only; see [Hardening → TLS](hardening.md#tls)).
+The step *Pin modern TLS in nginx* stays up until the site has
+`ssl_protocols` and `ssl_ciphers`. A client that only speaks TLS 1.0 or 1.1
+stops connecting once it does.
+
+Also from 0.20 nginx rate-limits sign-in and the CSP report sink per client
+address ([Hardening → Edge rate limits](hardening.md#edge-rate-limits)).
+The step *Rate-limit sign-in at nginx* stays up until the site has
+`limit_req zone=danbyte_auth`. Behind another proxy, add the `real_ip`
+lines that page shows, or every client shares the proxy's budget.
+
+Also from 0.20 every page carries a script policy with a fresh nonce from
+the frontend server, enforced alongside nginx's ([Hardening →
+Content-Security-Policy](hardening.md#content-security-policy)). It comes
+with the frontend; nginx needs no change for it. If a page stops working
+after the upgrade and the browser console names the Content Security
+Policy, set `DANBYTE_CSP_MODE=report` in `.env`, restart
+`danbyte-frontend-prod`, and report what the console says. The maintenance
+page now has a policy of its own too: the step *Give the maintenance page
+its own CSP* stays up until the site's `@danbyte_maintenance` location
+sends one.
+
+Redis can now take a password (`REDIS_PASSWORD`) or a unix socket, sent by
+the cache, every queue and the WebSocket layer alike. An upgrade never turns
+it on: the step *Optional: give Redis a password* gives the order to do it in
+([Hardening → Redis authentication](hardening.md#redis-authentication)). A
+`.env` whose `REDIS_URL` and `REDIS_HOST`/`REDIS_PORT` name different
+servers now stops Danbyte from starting with a message saying so; the
+installer writes `REDIS_URL` alone, which is never affected.
 
 !!! warning "Root runs only files root owns"
     The app directory belongs to the service account. A script or template
@@ -544,6 +832,42 @@ Global search runs on an index table. An upgrade starts a rebuild in the
 background once the site is back (`danbyte-search-reindex.service`), and the
 container entrypoint rebuilds it after migrating; if you migrate by hand, run
 `manage.py rebuild_search_index` once afterwards (it also runs nightly).
+
+## List summaries
+
+The MAC list and the Port utilization list read stored summaries - one row
+per MAC, one per device - so they page, filter and sort in the database (see
+[Stored list summaries](../architecture/data-model.md#stored-list-summaries)).
+The migration that adds a summary creates its table only. The rows are built
+by `manage.py list_summaries`, which the same background unit runs right after
+the search index once the site is back, the container entrypoint starts after
+migrating, and the nightly timer repeats:
+
+- it builds each tenant's summaries a batch of 5,000 rows at a time, each
+  batch committed on its own with its place saved - an interrupted build
+  (a restart, a worker killed) resumes where it stopped on the next run;
+- until a tenant's build finishes, its list shows the rows built so far and
+  says **Building**; a small tenant (up to 5,000 MACs or devices) is built on
+  the spot the first time its list is opened;
+- on an already built summary it reconciles: every row is compared with its
+  sources and only those that differ are written. The output names how many
+  rows it walked and wrote.
+
+On a test tenant with 200,000 MACs the MAC build took about 30 seconds, and
+20,000 devices' port counts about 3; it runs beside normal use. If you migrate by hand, run it once afterwards:
+
+```bash
+manage.py list_summaries            # build what is missing, reconcile the rest
+manage.py list_summaries --missing  # only summaries never built
+manage.py list_summaries --check    # count the rows that differ, write nothing (exit 1 on drift)
+manage.py list_summaries --kind mac --tenant acme --restart
+```
+
+Between builds every write that changes a summary row marks it, in the same
+transaction, and a background job on the `low` queue rebuilds the marked rows
+within seconds; the list also works off a backlog of marks before it reads.
+With the workers down the marks wait for the next list read or the nightly
+run - nothing is lost.
 
 ## Database extensions
 

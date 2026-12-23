@@ -6,7 +6,7 @@ import { CustomFieldValues } from "@/components/custom-field-display"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
-import { CopyPlus, Pencil, Plus, Trash2 } from "lucide-react"
+import { Plus } from "lucide-react"
 import { useCallback, useMemo, useState } from "react"
 
 import { api, type Paginated, type Prefix, type VLAN } from "@/lib/api"
@@ -16,6 +16,11 @@ import { TimeCell } from "@/components/cells/time-ago"
 import { buildPrefixColumns } from "@/components/columns/prefix-columns"
 import { DataTable } from "@/components/data-table"
 import { EmptyState } from "@/components/empty-state"
+import {
+  EditButton,
+  DeleteButton,
+  CloneMenuItem,
+} from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { Button } from "@/components/ui/button"
 import { VlanAssignPrefixDialog } from "@/components/vlan-assign-prefix-dialog"
@@ -26,6 +31,7 @@ import { VlanDeleteDialog } from "@/components/vlan-delete-dialog"
 import { ViolationBadge } from "@/components/compliance/violation-badge"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
+import { ObjectDocuments } from "@/components/object-documents"
 import { useMe } from "@/lib/use-me"
 
 export const Route = createFileRoute("/vlans/$id")({ component: VlanDetail })
@@ -51,7 +57,7 @@ function VlanDetail() {
 
 function VlanDetailBody({ vlan: v }: { vlan: VLAN }) {
   const [tab, setTab] = useUrlTab<
-    "overview" | "prefixes" | "l2vpns" | "journal" | "history"
+    "overview" | "prefixes" | "l2vpns" | "documents" | "journal" | "history"
   >("overview")
   const nav = useNavigate()
   const { canDo, humanIds } = useMe()
@@ -75,34 +81,15 @@ function VlanDetailBody({ vlan: v }: { vlan: VLAN }) {
         </span>
       }
       presence={{ type: "vlan", id: v.id }}
-      actions={
-        <>
-          {canEdit && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/vlans/$id/edit" params={{ id: v.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("vlan", "add") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/vlans/new" search={{ clone: v.id }}>
-                <CopyPlus className="h-3.5 w-3.5" /> Clone
-              </Link>
-            </Button>
-          )}
-          {canDelete && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={openDelete}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canEdit && <EditButton to="/vlans/$id/edit" params={{ id: v.id }} />
       }
+      more={
+        canDo("vlan", "add") && (
+          <CloneMenuItem to="/vlans/new" search={{ clone: v.id }} />
+        )
+      }
+      remove={canDelete && <DeleteButton onClick={openDelete} />}
       hero={
         <DetailHero
           // Coloured catalog object → the ColorBadge is the title (design
@@ -120,7 +107,7 @@ function VlanDetailBody({ vlan: v }: { vlan: VLAN }) {
               <ViolationBadge objectId={v.id} prominent />
             </>
           }
-          tags={v.tags.length > 0 && <TagList tags={v.tags} />}
+          tags={v.tags.length > 0 && <TagList tags={v.tags} listTo="/vlans" />}
           description={v.description}
         />
       }
@@ -128,6 +115,7 @@ function VlanDetailBody({ vlan: v }: { vlan: VLAN }) {
         { value: "overview", label: "Overview" },
         { value: "prefixes", label: "Prefixes", count: v.prefix_count },
         { value: "l2vpns", label: "L2VPNs", count: v.l2vpn_count },
+        { value: "documents", label: "Documents", count: v.document_count },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -146,6 +134,9 @@ function VlanDetailBody({ vlan: v }: { vlan: VLAN }) {
           omit={["terminations"]}
           emptyText="No L2VPN terminates on this VLAN."
         />
+      </DetailTab>
+      <DetailTab value="documents">
+        <ObjectDocuments objectType="api.vlan" objectId={v.id} />
       </DetailTab>
       <DetailTab value="journal">
         <JournalPanel objectType="api.vlan" objectId={v.id} />

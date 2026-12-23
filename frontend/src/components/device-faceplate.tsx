@@ -4,6 +4,7 @@ import { useQueries, useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 
 import { api, formatBytes } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { formatMemory } from "@/lib/memory-size"
 import type {
   Device,
@@ -57,14 +58,10 @@ import type { PartRef } from "@/components/part-status"
 import { PointerMenu } from "@/components/pointer-menu"
 import { StatusBadge } from "@/components/status-badge"
 import { InstallModuleDialog } from "@/components/device-modules-pane"
-import { CableForm } from "@/components/cable-form"
+import { ConnectCableDialog } from "@/components/connect-cable-dialog"
+import { interfacePort, useDeviceMenus } from "@/components/model-viewer-menus"
+import type { DeviceMenuTarget } from "@/components/model-viewer-menus"
 import { VlanBadge } from "@/components/cells/vlan-badge"
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog"
 import { useMe } from "@/lib/use-me"
 import {
   autoLayout,
@@ -340,6 +337,28 @@ export function PortTraceProvider({
   )
 }
 
+/** A right-click on a port or bay of the face: the device menus (see
+ * `model-viewer-menus`) at the pointer. Null where the face offers none -
+ * no device, or a host that opted out. */
+type FaceMenu = (
+  e: React.MouseEvent,
+  target: DeviceMenuTarget,
+  deviceName?: string
+) => void
+
+const FaceMenuContext = React.createContext<FaceMenu | null>(null)
+
+/** A marker's contextmenu handler for `target`, or undefined when the
+ * face has no menus. */
+function faceMenuHandler(
+  menu: FaceMenu | null,
+  target: DeviceMenuTarget | null,
+  deviceName?: string
+): React.MouseEventHandler | undefined {
+  if (!menu || !target) return undefined
+  return (e) => menu(e, target, deviceName)
+}
+
 /** A port link's click handler that traces instead of navigating. */
 function traceInstead(go: () => void): React.MouseEventHandler {
   return (e) => {
@@ -429,6 +448,7 @@ function Cage({
   const capability = portCapabilityHex(tint)
   // `use`, not `useContext`: this runs after the early returns above.
   const onTrace = React.use(PortTraceContext)
+  const faceMenu = React.use(FaceMenuContext)
   return (
     <HoverCard openDelay={100} closeDelay={80}>
       <HoverCardTrigger asChild>
@@ -447,6 +467,11 @@ function Cage({
                 )
               : undefined
           }
+          onContextMenu={faceMenuHandler(
+            faceMenu,
+            { port: interfacePort(i) },
+            i.device.name
+          )}
           data-cable-state={cableState(i)}
           data-port-name={i.name}
           data-port-kind="interface"
@@ -920,8 +945,7 @@ export function DeviceFaceplate({
   // match the interfaces the install stamped onto the device.
   const modulesQ = useQuery({
     queryKey: ["device-modules-faceplate", deviceId],
-    queryFn: () =>
-      api<Paginated<InstalledModule>>(`/api/modules/?device=${deviceId}`),
+    queryFn: () => apiAll<InstalledModule>(`/api/modules/?device=${deviceId}`),
     enabled: !!deviceId && !modules,
     staleTime: 60_000,
   })
@@ -1096,7 +1120,7 @@ export function TypeFaceplate({
   const ifaceTpls = useQuery({
     queryKey: ["dt-interface-templates", deviceTypeId],
     queryFn: () =>
-      api<Paginated<PortComponent>>(
+      apiAll<PortComponent>(
         `/api/interface-templates/?device_type=${deviceTypeId}`
       ),
     staleTime: 5 * 60_000,
@@ -1118,7 +1142,7 @@ export function TypeFaceplate({
     queries: kindsNeeded.map((k) => ({
       queryKey: [`dt-${k}-templates`, deviceTypeId],
       queryFn: () =>
-        api<Paginated<PortComponent>>(
+        apiAll<PortComponent>(
           `/api/${KIND_LIST_ENDPOINT[k].replace(/s$/, "")}-templates/?device_type=${deviceTypeId}`
         ),
       staleTime: 5 * 60_000,
@@ -1194,11 +1218,13 @@ export function FaceplateView({
   className,
   fit,
   fill,
+  photoMaxHeight,
   portLabels,
   device,
   facePorts,
   modules,
   components,
+  menus = true,
 }: {
   mode?: FaceplateMode
   deviceTypeId?: string | null
@@ -1214,6 +1240,8 @@ export function FaceplateView({
   /** The photo, markers and all, stretched over the wrapper's box (see
    * `ImagePortsFaceplate`). */
   fill?: boolean
+  /** A CSS length a photo faceplate stays under (see `ImagePortsFaceplate`). */
+  photoMaxHeight?: string
   /** The device's own say over port labels: inherit / on / off. */
   portLabels?: DevicePortLabels | null
   /** Data the caller already holds, so the panel makes no request of its
@@ -1222,6 +1250,9 @@ export function FaceplateView({
   facePorts?: FacePorts
   modules?: InstalledModule[]
   components?: Partial<Record<SlotKind, PortComponent[]>>
+  /** Right-click menus on ports and bays (with a `deviceId`). Off where
+   * the face is itself a picker or lives in a transient popover. */
+  menus?: boolean
 }) {
   const hasImage = useHasImagePorts(deviceTypeId)
   const { faceplatePortLabels, faceplatePortLabelColor } = useMe()
@@ -1231,6 +1262,22 @@ export function FaceplateView({
       color: faceplatePortLabelColor,
     }),
     [faceplatePortLabels, faceplatePortLabelColor, portLabels]
+  )
+  // Right-click a port or a bay: the device menus, as on the 3D model.
+  const { open: openMenu, menus: menuHost } = useDeviceMenus()
+  const faceMenu = useMemo<FaceMenu | null>(
+    () =>
+      deviceId && menus
+        ? (e, target, deviceName) => {
+            e.preventDefault()
+            e.stopPropagation()
+            void openMenu({ deviceId, deviceName }, target, {
+              x: e.clientX,
+              y: e.clientY,
+            })
+          }
+        : null,
+    [deviceId, menus, openMenu]
   )
   const panel =
     mode === "image" && hasImage && deviceTypeId ? (
@@ -1245,6 +1292,7 @@ export function FaceplateView({
         legendKey={legendKey}
         className={className}
         fill={fill}
+        maxHeight={photoMaxHeight}
         device={device}
         facePorts={facePorts}
       />
@@ -1266,7 +1314,10 @@ export function FaceplateView({
     )
   return (
     <PortLabelContext.Provider value={labelStyle}>
-      {panel}
+      <FaceMenuContext.Provider value={faceMenu}>
+        {panel}
+      </FaceMenuContext.Provider>
+      {menuHost}
     </PortLabelContext.Provider>
   )
 }
@@ -1312,6 +1363,12 @@ function facePortPart(fp: FacePort): InventoryItemRow {
     slot: "",
     cores: null,
     status: fp.status,
+    interface: null,
+    standard: "",
+    wavelength_nm: null,
+    reach_m: null,
+    connector: "",
+    accessory_type: null,
     tags: [],
   }
 }
@@ -1324,6 +1381,31 @@ function facePortPart(fp: FacePort): InventoryItemRow {
  * same state color, live SNMP dot, hover card and link as the schematic
  * faceplate. Coexists with it - the caller picks which to show.
  */
+/** The photo box's width: the saved display scale, held under `maxHeight`
+ * by the photo's aspect. */
+export function photoBoxStyle({
+  fill,
+  photoScale,
+  photoW,
+  photoH,
+  maxHeight,
+}: {
+  fill: boolean
+  photoScale: number | null
+  photoW: number | null
+  photoH: number | null
+  maxHeight?: string
+}): React.CSSProperties | undefined {
+  if (fill || !photoW) return undefined
+  const scaled = photoScale != null ? Math.round(photoW * photoScale) : null
+  if (!maxHeight || !photoH)
+    return scaled != null ? { width: scaled } : undefined
+  const aspect = +(photoW / photoH).toFixed(4)
+  return {
+    width: `min(${scaled ?? photoW}px, calc(${maxHeight} * ${aspect}))`,
+  }
+}
+
 export function ImagePortsFaceplate({
   deviceTypeId,
   deviceId,
@@ -1335,6 +1417,7 @@ export function ImagePortsFaceplate({
   legendKey = "panel",
   className,
   fill = false,
+  maxHeight,
   device,
   facePorts: givenFace,
 }: {
@@ -1363,11 +1446,15 @@ export function ImagePortsFaceplate({
   /** Stretch the photo, markers and all, over the wrapper's box, with no
    * frame of its own - a device's body on a cabinet's plate, which sizes it. */
   fill?: boolean
+  /** A CSS length the photo stays under (a popover, a viewer): its width
+   * narrows to keep the aspect, so the markers stay on their ports. */
+  maxHeight?: string
 }) {
   const { faceplateMarkedLit } = useMe()
   const labelStyle = usePortLabelStyle()
   const { canDo } = useMe()
   const onTrace = React.use(PortTraceContext)
+  const faceMenu = React.use(FaceMenuContext)
   // Editing a bay writes to the device's parts, so it needs the same permission
   // the Hardware tab does - and a device to write them to. Module bays install
   // through the same gate (matching the Modules pane).
@@ -1597,11 +1684,13 @@ export function ImagePortsFaceplate({
             ? "h-full w-full"
             : "inline-block max-w-full rounded-md border border-border bg-muted/30"
         )}
-        style={
-          !fill && photoScale != null && photoW
-            ? { width: Math.round(photoW * photoScale) }
-            : undefined
-        }
+        style={photoBoxStyle({
+          fill,
+          photoScale,
+          photoW,
+          photoH,
+          maxHeight,
+        })}
       >
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
@@ -1624,8 +1713,8 @@ export function ImagePortsFaceplate({
             "block select-none",
             fill
               ? "h-full w-full"
-              : photoScale != null
-                ? "w-full"
+              : photoScale != null || (maxHeight && photoW && photoH)
+                ? "h-auto w-full"
                 : "h-auto max-h-[60vh] w-auto max-w-full"
           )}
           draggable={false}
@@ -1832,6 +1921,12 @@ export function ImagePortsFaceplate({
             const bayStyle = mod
               ? { ...style, ...portOverlayStyle(hex) }
               : { ...style, borderColor: `${hex}59` }
+            // Right-click: the bay's module menu (install, replace, remove).
+            const onBayMenu = faceMenuHandler(
+              faceMenu,
+              fp?.id ? { bay: fp.name } : null,
+              deviceName
+            )
             return (
               <HoverCard
                 key={`${m.name}-${idx}`}
@@ -1847,11 +1942,15 @@ export function ImagePortsFaceplate({
                       onClick={() =>
                         fp.id && setInstallBay({ id: fp.id, name: fp.name })
                       }
+                      onContextMenu={onBayMenu}
+                      data-bay-name={fp.name}
                       className="absolute cursor-pointer rounded-[2px] border-2 hover:ring-2 hover:ring-primary/40"
                     />
                   ) : (
                     <span
                       style={bayStyle}
+                      onContextMenu={onBayMenu}
+                      data-bay-name={fp?.name}
                       className="absolute rounded-[2px] border-2"
                     />
                   )}
@@ -1919,6 +2018,12 @@ export function ImagePortsFaceplate({
               fp.drift &&
                 "ring-2 ring-amber-500 ring-offset-1 ring-offset-background"
             )
+            // Right-click: the port menu, whichever click it answers.
+            const onPortMenu = faceMenuHandler(
+              faceMenu,
+              { port: fp },
+              deviceName
+            )
             // The marker's box in photo pixels - the aspect PortLabelText
             // fits the text to. Unknown until the photo has loaded.
             const labelStr = portLabelText(
@@ -1948,6 +2053,7 @@ export function ImagePortsFaceplate({
                       data-cable-state={fp.cable_state}
                       data-port-name={fp.name}
                       data-port-kind={termKind ?? ""}
+                      onContextMenu={onPortMenu}
                       data-port-id={fp.id ?? ""}
                       title={`${fp.name} - free, click to connect a cable`}
                       onClick={() =>
@@ -1968,6 +2074,7 @@ export function ImagePortsFaceplate({
                       data-cable-state={fp.cable_state}
                       data-port-name={fp.name}
                       data-port-kind={termKind ?? ""}
+                      onContextMenu={onPortMenu}
                       data-port-id={fp.id}
                       aria-label={`Trace ${fp.name}`}
                       onClick={() =>
@@ -1991,6 +2098,7 @@ export function ImagePortsFaceplate({
                       data-cable-state={fp.cable_state}
                       data-port-name={fp.name}
                       data-port-kind={termKind ?? ""}
+                      onContextMenu={onPortMenu}
                       data-port-id={fp.id ?? ""}
                       className={portClass}
                     >
@@ -2068,6 +2176,11 @@ export function ImagePortsFaceplate({
                   data-cable-state={cableState(iface)}
                   data-port-name={iface.name}
                   data-port-kind="interface"
+                  onContextMenu={faceMenuHandler(
+                    faceMenu,
+                    { port: interfacePort(iface) },
+                    deviceName
+                  )}
                   data-port-id={iface.id}
                   style={
                     // On a photo: cabled markers get an OPAQUE tier border +
@@ -2175,27 +2288,13 @@ export function ImagePortsFaceplate({
             }}
           />
         )}
-        {/* In-place cable maker for a clicked free port. Conditionally mounted
-          AND keyed: CableForm seeds initialA at mount only, so a stale mount
-          would keep the previous port. */}
-        <Dialog open={!!connect} onOpenChange={(o) => !o && setConnect(null)}>
-          <DialogContent size="2xl" className="max-h-[90vh] overflow-y-auto">
-            <DialogHeader>
-              <DialogTitle>
-                Connect a cable from {deviceName ? `${deviceName}:` : ""}
-                {connect?.name}
-              </DialogTitle>
-            </DialogHeader>
-            {connect && (
-              <CableForm
-                key={connect.id}
-                initialA={[{ kind: connect.kind, id: connect.id }]}
-                onSaved={() => setConnect(null)}
-                onCancel={() => setConnect(null)}
-              />
-            )}
-          </DialogContent>
-        </Dialog>
+        {/* In-place cable maker for a clicked free port (shared with the 3D
+          model viewer's port menu). */}
+        <ConnectCableDialog
+          from={connect}
+          deviceName={deviceName}
+          onClose={() => setConnect(null)}
+        />
       </div>
     </div>
   )
@@ -2224,10 +2323,13 @@ export function FaceplateLegend({
   observed,
   hardware,
   content,
+  trunk = true,
 }: {
   className?: string
   /** Also explain the live SNMP dot. */
   observed?: boolean
+  /** Key the trunk mark (the 2D faceplate draws it; the 3D markers don't). */
+  trunk?: boolean
   /** The faceplate carries hardware markers → add the status key. Ignored when
    * `content` is given, which knows this for itself. */
   hardware?: boolean
@@ -2242,12 +2344,14 @@ export function FaceplateLegend({
       <SpeedScale
         live={observed}
         extras={
-          <span className="inline-flex items-center gap-1">
-            <span className="relative h-2.5 w-3 rounded-[2px] border border-border bg-muted/40">
-              <span className="absolute inset-x-0.5 top-0 h-[2px] rounded-b bg-foreground/60" />
+          trunk ? (
+            <span className="inline-flex items-center gap-1">
+              <span className="relative h-2.5 w-3 rounded-[2px] border border-border bg-muted/40">
+                <span className="absolute inset-x-0.5 top-0 h-[2px] rounded-b bg-foreground/60" />
+              </span>
+              trunk
             </span>
-            trunk
-          </span>
+          ) : undefined
         }
       />
       {hasHardware && <HardwareStatusKey statusIds={content?.partStatusIds} />}

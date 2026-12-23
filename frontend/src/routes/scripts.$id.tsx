@@ -5,7 +5,8 @@ import { Play, ShieldCheck } from "lucide-react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
-import type { Paginated, Script, ScriptParam, ScriptRun } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import type { Script, ScriptParam, ScriptRun } from "@/lib/api"
 import { apiErrorToast } from "@/lib/api-toast"
 import { useMe, objCan } from "@/lib/use-me"
 import { useUrlTab } from "@/lib/use-url-tab"
@@ -17,6 +18,7 @@ import { QueryError } from "@/components/query-error"
 import { SimpleTable } from "@/components/ui/simple-table"
 import { TimeCell } from "@/components/cells/time-ago"
 import { CodeEditor } from "@/components/code-editor"
+import { TextVersionsPanel } from "@/components/text-versions-panel"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
 import { RunStatusBadge } from "@/components/script-run-status"
@@ -31,6 +33,7 @@ const TABS = [
   "runs",
   "schedule",
   "sharing",
+  "versions",
   "journal",
   "history",
 ] as const
@@ -53,7 +56,7 @@ function ScriptDetailPage() {
   })
   const runs = useQuery({
     queryKey: ["script-runs", id],
-    queryFn: () => api<Paginated<ScriptRun>>(`/api/scripts/runs/?script=${id}`),
+    queryFn: () => apiAll<ScriptRun>(`/api/scripts/runs/?script=${id}`),
     refetchInterval: (q) =>
       q.state.data?.results.some(
         (r) => r.status === "queued" || r.status === "running"
@@ -108,6 +111,7 @@ function ScriptDetailPage() {
         { value: "runs", label: "Runs", count: script.run_count },
         { value: "schedule", label: "Schedule" },
         { value: "sharing", label: "Sharing" },
+        { value: "versions", label: "Versions" },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -141,6 +145,7 @@ function ScriptDetailPage() {
             )}
           </div>
           <CodeEditor
+            aria-label="Script source"
             value={source}
             onChange={canEditCode ? setSource : undefined}
             language="python"
@@ -242,6 +247,15 @@ function ScriptDetailPage() {
 
       <DetailTab value="sharing">
         <ScriptSharingPanel script={script} canEdit={canEdit} />
+      </DetailTab>
+
+      <DetailTab value="versions">
+        <TextVersionsPanel
+          endpoint={`/api/scripts/${script.id}`}
+          filename={`${script.slug || "script"}.py`}
+          canRestore={canEditCode}
+          invalidate={[["script", id], ["scripts"]]}
+        />
       </DetailTab>
 
       <DetailTab value="journal">

@@ -4,15 +4,15 @@ uploaded plugins in place while the site sits behind the maintenance flag.
 Runs inside the RQ worker on every platform. Nothing is restarted: Django
 holds no schema state between requests, the worker closes its own
 connection before the schema is replaced, and every other session is
-terminated so the drop can proceed. A safety backup of the current state
-is always taken first.
+terminated. The live schema is set aside, not dropped, until the dump is
+in and checked (backups.pgswap). A safety backup of the current state is
+always taken first.
 """
 from __future__ import annotations
 
 import logging
 import os
 import shutil
-import subprocess
 import tarfile
 import tempfile
 
@@ -21,25 +21,23 @@ from django.core.management import call_command
 from django.db import connection, connections
 from django.utils import timezone
 
+from core.errors import public_error
 from core.upgrade import _acquire_upgrade_lock, _release_upgrade_lock, _upgrade_running
 
-from . import maintenance
+from . import maintenance, pgswap
 from .archive import ArchiveError, KeyMismatch, Reader
 from .engine import (
     COMPONENTS,
     adopt_orphans,
     create_backup,
     media_roots,
-    pg_args,
-    pg_env,
     run_backup,
     work_dir,
 )
 from .models import Backup, BackupSchedule, BackupTarget, RestoreRun
+from .storage import StorageError
 
 logger = logging.getLogger(__name__)
-
-PG_RESTORE_TIMEOUT = 3600
 
 
 class RestoreError(RuntimeError):
@@ -75,7 +73,8 @@ def _db_ownership() -> tuple[bool, str]:
             row = c.fetchone()
             schema_owner = row[0] if row else ""
     except Exception as exc:  # noqa: BLE001
-        return False, f"could not read ownership: {exc}"
+        return False, "could not read ownership: " + public_error(
+            exc, "the database did not answer; the details are in the server log")
     if superuser or owner == me:
         return True, f"{me} owns the database"
     if schema_owner == me:
@@ -103,7 +102,8 @@ def preview(backup: Backup, *, holding_lock: bool = False) -> dict:
         check("archive", False, str(exc))
     except Exception as exc:  # noqa: BLE001 - storage unreachable
         key_ok = False
-        check("archive", False, f"could not read the archive: {exc}")
+        check("archive", False, "could not read the archive: " + public_error(
+            exc, "the details are in the server log", expected=(StorageError, OSError)))
 
     comps = list(manifest.get("components") or backup.components or [])
     check("components", bool(comps), ", ".join(comps) or "nothing to restore")
@@ -161,45 +161,17 @@ def enqueue_restore(run: RestoreRun) -> None:
         raise
 
 
-def terminate_other_sessions() -> int:
-    with connection.cursor() as c:
-        c.execute(
-            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
-            "WHERE datname = current_database() AND pid <> pg_backend_pid()"
-        )
-        return int(c.fetchone()[0])
-
-
-def replace_schema() -> None:
-    with connection.cursor() as c:
-        c.execute("DROP SCHEMA public CASCADE")
-        c.execute("CREATE SCHEMA public")
-
-
-def pg_restore(dump: str) -> None:
-    db = settings.DATABASES["default"]
-    if shutil.which("pg_restore") is None:
-        raise RestoreError("pg_restore is not installed on this host.")
-    cmd = ["pg_restore", "-w", "--no-owner", "--no-privileges", "--exit-on-error",
-           *pg_args(db), "-d", db["NAME"], dump]
-    try:
-        res = subprocess.run(cmd, env=pg_env(), capture_output=True, text=True, timeout=PG_RESTORE_TIMEOUT)
-    except subprocess.TimeoutExpired as exc:
-        raise RestoreError(f"pg_restore timed out after {PG_RESTORE_TIMEOUT}s") from exc
-    if res.returncode != 0:
-        raise RestoreError(f"pg_restore failed: {(res.stderr or '').strip()[-800:]}")
-
-
 def replace_database(dump: str) -> None:
-    """Drop and recreate the public schema, then load the dump - with the
-    worker's own connection closed first and every other session ended."""
+    """Make the public schema the dump's (backups.pgswap: set the live one
+    aside, restore, check, then drop the old one), with the worker's own
+    connection closed first and every other session ended. On failure the
+    database is as it was and RestoreError says why."""
     for conn in connections.all():
         conn.close()
-    terminate_other_sessions()
-    replace_schema()
-    for conn in connections.all():
-        conn.close()
-    pg_restore(dump)
+    try:
+        pgswap.replace_public(dump, connection, say=lambda msg: logger.info("restore: %s", msg))
+    except pgswap.SwapError as exc:
+        raise RestoreError(str(exc)) from exc
     for conn in connections.all():
         conn.close()
     from django.contrib.contenttypes.models import ContentType
@@ -243,6 +215,27 @@ def flush_queues() -> None:
             django_rq.get_queue(name).empty()
     except Exception:  # noqa: BLE001 - Redis down: nothing to flush
         logger.warning("could not flush RQ queues after restore", exc_info=True)
+
+
+def run_search_reindex() -> None:
+    """RQ job: rebuild the search index after a restore. Search answers
+    from the restored index meanwhile; each row is rewritten in place."""
+    try:
+        call_command("rebuild_search_index", verbosity=0)
+    except Exception:  # noqa: BLE001 - the nightly rebuild catches up
+        logger.warning("search reindex after restore failed", exc_info=True)
+
+
+def enqueue_search_reindex() -> str:
+    """Queue :func:`run_search_reindex` on ``low``; the step's detail."""
+    try:
+        import django_rq
+
+        django_rq.get_queue("low").enqueue(run_search_reindex, job_timeout=6 * 3600)
+    except Exception:  # noqa: BLE001 - Redis down: the nightly rebuild catches up
+        logger.warning("could not queue the search reindex after restore", exc_info=True)
+        return "not queued; the nightly rebuild catches up"
+    return "queued to run once the site is back"
 
 
 def _row(obj) -> dict:
@@ -358,16 +351,18 @@ def run_restore(restore_id: str) -> RestoreRun | None:
             run.step_end(detail="deployment settings restored with the database")
 
         run.step_start("finish")
-        if "db" in run.components:
-            try:
-                call_command("rebuild_search_index", verbosity=0)
-            except Exception:  # noqa: BLE001 - the nightly rebuild catches up
-                logger.warning("search reindex after restore failed", exc_info=True)
         flush_queues()
         for keep_as, _live in kept_trees:
             shutil.rmtree(keep_as, ignore_errors=True)
         kept_trees = []
         run.step_end()
+
+        # The search index came back with the database and is rebuilt
+        # after the site is live again, not behind the maintenance page
+        # (#567). Queued after the flush, which would empty it otherwise.
+        if "db" in run.components:
+            run.step_start("search-index")
+            run.step_end(detail=enqueue_search_reindex())
 
         run.status = "success"
         run.finished_at = timezone.now()

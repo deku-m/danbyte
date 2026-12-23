@@ -30,6 +30,15 @@
 # this bundle, never from the app directory, and writes into that directory
 # only as the service user: the account owns it, and a link it put there
 # would take root's write somewhere else (#287).
+# bubblewrap is installed by default: the DWG converter runs only inside it
+# (#424), and sandboxed scripts get their own namespaces from it
+# (docs/features/scripts.md). --without-bubblewrap skips it: DWG drawings are
+# then refused and scripts run under Landlock alone. An existing install that
+# gains bubblewrap here keeps its scripts on Landlock unless .env already
+# chose a script sandbox. --with-script-sandbox is still accepted.
+# --redis-password (fresh installs only) gives the distro's Redis a random
+# password and writes it to .env; without it the distro's Redis is left as
+# it is, and an upgrade never changes it (docs: Hardening).
 set -euo pipefail
 
 # ── Config (env or flags) ────────────────────────────────────────────────────
@@ -46,6 +55,8 @@ FORCE=0
 SKIP_BACKUP=0
 HOST_ONLY=0
 ADOPT=0
+SCRIPT_SANDBOX=1
+REDIS_AUTH=0
 # Root-only: the copy of this bundle's files the root steps of an upgrade
 # run from, and their summaries.
 HS_BASE=/var/lib/danbyte/installer
@@ -60,6 +71,9 @@ while [ $# -gt 0 ]; do
     --skip-backup) SKIP_BACKUP=1; shift ;;
     --host-only) HOST_ONLY=1; shift ;;
     --adopt) ADOPT=1; shift ;;
+    --with-script-sandbox) SCRIPT_SANDBOX=1; shift ;;
+    --without-bubblewrap) SCRIPT_SANDBOX=0; shift ;;
+    --redis-password) REDIS_AUTH=1; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -115,6 +129,10 @@ if [ -f "$APP/manage.py" ] && [ -f "$APP/.env" ]; then
 fi
 [ -n "$HOST" ] || HOST="$(hostname -I 2>/dev/null | awk '{print $1}')"
 [ -n "$HOST" ] || die "could not determine a host; pass --host <name-or-ip>"
+# An install's Redis password is never changed for it: that would cut off
+# the running workers and the jobs they hold (docs: Hardening).
+[ "$REDIS_AUTH" -eq 0 ] || [ "$EXISTING" -eq 0 ] \
+  || die "--redis-password is for a fresh install; this host already runs Danbyte, whose Redis is left as it is - see the Hardening page, Redis authentication, for turning a password on"
 ADMIN_LOGIN="$(logname 2>/dev/null || echo "${SUDO_USER:-}")"
 
 # ── --host-only: the root steps alone, for the release that runs ────────────
@@ -257,6 +275,35 @@ env_backfill() {  # <key> <value>: appends KEY=VALUE when .env has no KEY
     _ "$APP/.env" "$1" \
     || warn "could not add $1 to $APP/.env as $SERVICE_USER - add it yourself"
 }
+# --redis-password (fresh installs only, #502): the distro's Redis asks for a
+# password. Its redis.conf gains one include line at the end and nothing
+# else; the password is in a file of its own, readable by root and the redis
+# group only. A redis.conf that already sets a password or ACL users is left
+# alone. The password comes on stdin, never on a command line.
+REDIS_CONF="${REDIS_CONF:-/etc/redis/redis.conf}"
+REDIS_GROUP="${REDIS_GROUP:-redis}"
+redis_require_password() {
+  local pw inc _
+  pw=$(cat)
+  inc="$(dirname "$REDIS_CONF")/danbyte-auth.conf"
+  [ -f "$REDIS_CONF" ] || { warn "no $REDIS_CONF"; return 1; }
+  if grep -Eq '^[[:space:]]*(requirepass|aclfile|user)[[:space:]]' "$REDIS_CONF"; then
+    warn "$REDIS_CONF already sets a password or ACL users"; return 1
+  fi
+  ( umask 077 && printf 'requirepass %s\n' "$pw" >"$inc.tmp" ) || return 1
+  chgrp "$REDIS_GROUP" "$inc.tmp" && chmod 640 "$inc.tmp" && mv -f "$inc.tmp" "$inc" \
+    || { rm -f "$inc.tmp"; warn "could not write $inc"; return 1; }
+  grep -qxF "include $inc" "$REDIS_CONF" \
+    || printf '\n# Danbyte (install.sh --redis-password): the password is in its own file.\ninclude %s\n' \
+         "$inc" >>"$REDIS_CONF" || return 1
+  systemctl restart redis-server || { warn "redis-server did not restart"; return 1; }
+  command -v redis-cli >/dev/null 2>&1 || return 0
+  for _ in $(seq 1 40); do
+    REDISCLI_AUTH="$pw" redis-cli ping 2>/dev/null | grep -q PONG && return 0
+    sleep 0.25
+  done
+  warn "Redis does not answer with the new password"; return 1
+}
 # Wait for the user manager (linger spins it up) so systemctl --user works.
 for _ in $(seq 1 20); do [ -S "/run/user/$SVC_UID/bus" ] && break; sleep 0.5; done
 
@@ -267,6 +314,38 @@ SVC_GID="$(id -g "$SERVICE_USER")"
 echo "net.ipv4.ping_group_range = $SVC_GID $SVC_GID" \
   > /etc/sysctl.d/99-danbyte-icmp.conf
 sysctl -q -w "net.ipv4.ping_group_range=$SVC_GID $SVC_GID" || true
+
+# bubblewrap for the DWG converter and sandboxed scripts: the workers find
+# /usr/bin/bwrap at run time and use it when it works for the service user.
+# Checked here as that user, so a host whose kernel or AppArmor policy refuses
+# unprivileged user namespaces says so now; the installer changes no such
+# policy itself.
+if [ "$SCRIPT_SANDBOX" -eq 1 ]; then
+  step "Sandbox (bubblewrap)"
+  if ! command -v bwrap >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y bubblewrap \
+        || warn "could not install bubblewrap - DWG drawings are refused and sandboxed scripts run under Landlock alone."
+    else
+      warn "apt-get not found - install bubblewrap yourself; until then DWG drawings are refused and sandboxed scripts run under Landlock alone."
+    fi
+    # Scripts on auto would move from Landlock to bubblewrap with it, which
+    # keeps them off the network but for the API. An install upgraded here
+    # keeps what its scripts had, unless .env already chose.
+    if [ "$EXISTING" -eq 1 ] && command -v bwrap >/dev/null 2>&1 \
+        && ! env_get DANBYTE_SCRIPT_SANDBOX >/dev/null 2>&1; then
+      env_backfill DANBYTE_SCRIPT_SANDBOX landlock
+      echo "  scripts stay on Landlock (DANBYTE_SCRIPT_SANDBOX=landlock in .env); set auto for namespaces"
+    fi
+  fi
+  if command -v bwrap >/dev/null 2>&1; then
+    if as_user bwrap --unshare-user --unshare-pid --unshare-net --ro-bind / / true >/dev/null 2>&1; then
+      echo "  bubblewrap works for $SERVICE_USER"
+    else
+      warn "bubblewrap is installed but cannot create user namespaces for $SERVICE_USER (kernel or AppArmor policy) - sandboxed scripts run under Landlock alone; see docs/features/scripts.md."
+    fi
+  fi
+fi
 
 # ── Existing install: the bundle's upgrade stage does steps 4-9 ─────────────
 # Then the root steps, as their own unit: this script only follows both, so
@@ -424,11 +503,31 @@ as_user mkdir -p "$APP"
 tar -C "$BUNDLE" --exclude=./install.sh -cf - . | as_user tar -C "$APP" -xpf -
 chmod o+x "$SERVICE_HOME"
 as_user chmod o+x "$APP"   # let nginx traverse to staticfiles
+# …and to the frontend's build files, which it serves at /assets/ (#485).
+as_user chmod o+x "$APP/frontend" "$APP/frontend/dist" 2>/dev/null || true
 
 # ── 5. Python venv from the bundled wheelhouse ───────────────────────────────
 step "Python venv (offline wheelhouse)"
 as_user bash -lc "cd '$APP' && vendor/python/bin/python3 -m venv .venv \
   && .venv/bin/pip install --no-index --find-links vendor/wheels -r requirements.txt >/dev/null"
+
+# ── 5b. DWG converter (bundled) ──────────────────────────────────────────────
+# The bundle's static LibreDWG dwg2dxf came over with vendor/ above, as the
+# service user's, mode 0755; settings use it while DANBYTE_CAD_CONVERTER is
+# unset. Checked as the account that runs it - root runs nothing in $APP.
+step "DWG converter (LibreDWG dwg2dxf)"
+if as_user "$APP/vendor/cad/bin/dwg2dxf" --version >/dev/null 2>&1; then
+  echo "  $APP/vendor/cad/bin/dwg2dxf"
+else
+  warn "the bundled dwg2dxf is missing or does not run - DWG floor-plan drawings are refused until DANBYTE_CAD_CONVERTER names a converter (DXF works)."
+fi
+# The converter runs only inside a bubblewrap sandbox (#424): without one
+# that works for the service user, DWG is refused.
+if ! command -v bwrap >/dev/null 2>&1; then
+  warn "bubblewrap is not installed - DWG floor-plan drawings are refused until it is (apt install bubblewrap, or re-run without --without-bubblewrap). DXF works."
+elif ! as_user bwrap --unshare-user --unshare-pid --unshare-net --ro-bind / / true >/dev/null 2>&1; then
+  warn "bubblewrap cannot create user namespaces for $SERVICE_USER (kernel or AppArmor policy) - DWG floor-plan drawings are refused; see docs/reference/settings.md (DANBYTE_CAD_SANDBOX)."
+fi
 
 # ── 6. Secrets + .env (reuse existing on re-run) ─────────────────────────────
 step "Configuring .env"
@@ -454,6 +553,17 @@ else
   MONITORING_SECRET_KEY="$("$PYGEN" -c 'import secrets;print(secrets.token_urlsafe(50))')"
   DB_PASSWORD="$("$PYGEN" -c 'import secrets,string;print("".join(secrets.choice(string.ascii_letters+string.digits) for _ in range(24)))')"
   ADMIN_PASSWORD="$("$PYGEN" -c 'import secrets,string;print("".join(secrets.choice(string.ascii_letters+string.digits) for _ in range(20)))')"
+  REDIS_ENV="REDIS_URL=redis://localhost:6379/0"
+  if [ "$REDIS_AUTH" -eq 1 ]; then
+    REDIS_PASSWORD="$("$PYGEN" -c 'import secrets;print(secrets.token_hex(32))')"
+    printf '%s' "$REDIS_PASSWORD" | redis_require_password \
+      || die "--redis-password: Redis was not given a password (see above). Re-run without the flag, or set one yourself as the Hardening page describes."
+    echo "  Redis asks for a password ($REDIS_CONF includes $(dirname "$REDIS_CONF")/danbyte-auth.conf)"
+    REDIS_ENV="$REDIS_ENV
+# The Redis password (install.sh --redis-password); the same as in
+# $(dirname "$REDIS_CONF")/danbyte-auth.conf.
+REDIS_PASSWORD=$REDIS_PASSWORD"
+  fi
   umask 077
   # Written by the service user, its own and private from the first byte;
   # the secrets reach it on stdin.
@@ -478,7 +588,7 @@ DB_PASSWORD=$DB_PASSWORD
 DB_HOST=127.0.0.1
 DB_PORT=5432
 
-REDIS_URL=redis://localhost:6379/0
+$REDIS_ENV
 
 DANBYTE_LOG_DIR=$LOG_DIR
 

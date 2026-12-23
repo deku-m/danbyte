@@ -20,6 +20,9 @@ export const OVERRIDE_KEYS = [
   "line",
   "labels",
   "lag",
+  "portname",
+  "deps",
+  "clusters",
   "levels",
   "device",
   "depth",
@@ -28,6 +31,7 @@ export const OVERRIDE_KEYS = [
   "q",
   "vlangroup",
   "vms",
+  "vrf",
 ] as const
 
 /** Overrides that are not edits of the view: typing in Find on map only

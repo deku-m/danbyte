@@ -28,6 +28,25 @@ from .models import Alert, AlertSeverity, AlertStatus, CheckState, MonitoringSet
 log = logging.getLogger("monitoring.escalation")
 
 
+def advance_recurring_windows(now=None) -> int:
+    """Move each recurring event's silence on to its next occurrence once the
+    current one has ended (or retire it when the rule has run out). Runs
+    every minute; the silence is always the occurrence open now or next, so
+    suppression, the Silences page and PRTG's pause all read one window."""
+    from .models import MaintenanceEvent
+
+    now = now or timezone.now()
+    moved = 0
+    for event in (
+        MaintenanceEvent.objects.exclude(recurrence="")
+        .filter(silence__ends_at__lte=now, status__is_closed=False)
+        .select_related("status", "silence", "tenant")
+    ):
+        event.sync_silence(now)
+        moved += 1
+    return moved
+
+
 def run_alert_maintenance(now=None) -> dict:
     """Sweep firing alerts and apply renotify / escalation / flap policy.
 
@@ -40,6 +59,18 @@ def run_alert_maintenance(now=None) -> dict:
 
     now = now or timezone.now()
     swept = sweep_flapping(now)
+    # Root cause (#450): held alerts that are due, incident messages and
+    # recoveries - also run after every batch, this is the backstop.
+    try:
+        from .root_cause import release_due
+
+        release_due(now=now)
+    except Exception:  # noqa: BLE001 - never sinks the rest of the sweep
+        log.exception("root cause release failed")
+    try:
+        advance_recurring_windows(now)
+    except Exception:  # noqa: BLE001 - never sinks the rest of the sweep
+        log.exception("advancing recurring maintenance windows failed")
     firing = list(
         Alert.objects.filter(status=AlertStatus.FIRING).select_related(
             "target_ip", "template"
@@ -77,6 +108,12 @@ def run_alert_maintenance(now=None) -> dict:
             alert.save(update_fields=["flapping"])
             if is_flapping:
                 flapping += 1
+
+        # Held, explained and withheld alerts were never announced on their
+        # own (#450): no escalation and no reminder for them. A root's
+        # incident follows its root's own alert, which is sent.
+        if alert.notify_state != "sent":
+            continue
 
         acked = alert.acknowledged_at is not None
         age = now - alert.opened_at
@@ -142,6 +179,7 @@ def _close_excluded(alerts, now) -> set:
     excluding them does - one that slipped past it (a verdict racing the
     switch) must not escalate and remind for ever, since its parked check
     never sends the clearing change. Returns their ids."""
+    from .alerts import _announced
     from .exclusion import REASON
     from .notify import notify_alert
 
@@ -158,7 +196,7 @@ def _close_excluded(alerts, now) -> set:
         )
         log.info("closed %d alert(s) on addresses %s", len(alerts), REASON)
     for a in alerts:
-        if a.flapping:
+        if a.flapping or not _announced(a):
             continue
         try:
             notify_alert(a, "resolved")

@@ -1,30 +1,56 @@
 import ipaddress
+import os
 import re
 import uuid
 
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.contrib.postgres.indexes import GinIndex
-from django.db.models.functions import Upper
+from django.contrib.postgres.indexes import GinIndex, GistIndex, OpClass
+from django.db.models.functions import Cast, Greatest, Least, Lower, Trim, Upper
 from django.db import models, transaction
 from django.utils import timezone
 
 from .dcim_choices import (
+    AIRFLOW_CHOICES,
     ANTENNA_BAND_CHOICES,
     ANTENNA_POLARIZATION_CHOICES,
     ANTENNA_TYPE_CHOICES,
     AUX_PORT_TYPE_CHOICES,
     CABLE_TYPE_CHOICES,
     CONSOLE_PORT_TYPE_CHOICES,
+    COOLING_CAPABILITY_CHOICES,
+    COOLING_CONNECTOR_CHOICES,
+    COOLING_DEFAULT,
+    COOLING_FEED_TYPE_CHOICES,
+    COOLING_FLUID_CHOICES,
+    COOLING_METHOD_CHOICES,
+    COOLING_SOURCE_TYPE_CHOICES,
     INTERFACE_TYPE_CHOICES,
+    PLUGGABLE_INTERFACE_TYPES,
     POWER_OUTLET_TYPE_CHOICES,
     POWER_PORT_TYPE_CHOICES,
     RF_CONNECTOR_CHOICES,
+    TRANSCEIVER_CONNECTOR_CHOICES,
     VIRTUAL_INTERFACE_TYPES,
 )
 from .fields import HostAddressField, split_host_mask
+from .config_context import validate_context_object
+from .led_state import validate_model_leds
 from .natural import natural
+from .software_versions import validate_version_pattern
+from .package_ids import validate_cpe, validate_purl
+from .spdx import validate_license_expression
 from .speed import normalize_speed
+from .pve_vnet import validate_pve_vnet
+from .rack_look import (
+    BASE_CHOICES, DOOR_CHOICES, FRAME_CHOICES, HINGE_CHOICES, TOP_CHOICES,
+    validate_rack_colour,
+)
+from .rack_pathways import FACE_CHOICES as PATHWAY_FACE_CHOICES
+from .rack_pathways import KIND_CHOICES as PATHWAY_KIND_CHOICES
+from .rack_pathways import SIDE_CHOICES as PATHWAY_SIDE_CHOICES
+from .rack_pathways import SUBKIND_CHOICES as PATHWAY_SUBKIND_CHOICES
+from .rack_pathways import SURFACE_CHOICES as PATHWAY_SURFACE_CHOICES
 from core.models import (
     CustomFieldsMixin,
     Organization,
@@ -128,6 +154,75 @@ def is_enumerable(net, cap: int = ENUMERABLE_HOST_CAP) -> bool:
     """Whether ``net`` (an ``ipaddress`` network) is small enough to enumerate
     host-by-host. ``None`` → False."""
     return net is not None and net.num_addresses <= cap
+
+
+# Assignable host addresses of a network - one rule for utilisation, next
+# available, discovery and the subnet details card, so they can't disagree
+# (#382). It is exactly what ``net.hosts()`` yields:
+#
+# * IPv4 /30 and shorter: the network and broadcast addresses are not hosts.
+# * IPv4 /31 (RFC 3021, point-to-point) and /32: every address is a host.
+# * IPv6 /126 and shorter: IPv6 has no broadcast; only the Subnet-Router
+#   anycast address (the all-zero host, RFC 4291 2.6.1) is not a host, so a
+#   /126 has three hosts, ::1 to ::3.
+# * IPv6 /127 (RFC 6164, point-to-point) and /128: every address is a host.
+
+
+def non_host_addresses(net) -> set:
+    """The addresses of ``net`` that are not assignable hosts (see above)."""
+    if net is None:
+        return set()
+    if net.version == 4:
+        if net.prefixlen <= 30:
+            return {net.network_address, net.broadcast_address}
+        return set()
+    if net.prefixlen <= 126:
+        return {net.network_address}
+    return set()
+
+
+def usable_host_count(net) -> int:
+    """How many addresses ``net.hosts()`` yields, without walking them."""
+    if net is None:
+        return 0
+    return net.num_addresses - len(non_host_addresses(net))
+
+
+def usable_host_bounds(net):
+    """``(first, last)`` assignable host of ``net``, or ``None``."""
+    if net is None or usable_host_count(net) == 0:
+        return None
+    skip = non_host_addresses(net)
+    first = net.network_address
+    last = net.broadcast_address
+    if first in skip:
+        first += 1
+    if last in skip:
+        last -= 1
+    return first, last
+
+
+def normalise_ip_term(term: str) -> str:
+    """A search term that is an IP address, in the stored (compressed,
+    lower-case) form; any other term unchanged. ``2001:0db8::1`` and the
+    fully expanded form both find ``2001:db8::1`` (#382)."""
+    raw = (term or "").strip()
+    try:
+        return ipaddress.ip_address(raw).compressed
+    except ValueError:
+        return term
+
+
+def merge_spans(spans) -> list[tuple[int, int]]:
+    """Sorted, non-overlapping ``(start, end)`` integer spans: overlapping
+    or adjacent spans are joined, so an address is never counted twice."""
+    out: list[list[int]] = []
+    for s, e in sorted(spans):
+        if out and s <= out[-1][1] + 1:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(s, e) for s, e in out]
 
 
 # ─── VRF (Virtual Routing and Forwarding) ─────────────────────────────────
@@ -340,17 +435,6 @@ class Manufacturer(NumIdMixin, TimestampedModel, TaggableMixin):
         return self.name
 
 
-# Shared by DeviceType (hardware default) and Device (per-box override).
-AIRFLOW_CHOICES = [
-    ("front-to-rear", "Front to rear"),
-    ("rear-to-front", "Rear to front"),
-    ("left-to-right", "Left to right"),
-    ("right-to-left", "Right to left"),
-    ("passive", "Passive"),
-    ("mixed", "Mixed"),
-]
-
-
 class LifecycleMixin(models.Model):
     """Vendor lifecycle window for a catalog item (hardware type, OS
     platform). All dates are user-entered - nothing ships pre-filled - and
@@ -408,8 +492,79 @@ class LifecycleMixin(models.Model):
 TOPOLOGY_PHOTO_SIZE_CHOICES = [("rack", "Rack width"), ("own", "Own size")]
 
 
+def device_model_path(instance, filename):
+    """``device-models/<random>.glb``: a 3D model never sits in a public
+    media folder (api.media_views serves nothing from here) and a replaced
+    model never reuses the old one's URL."""
+    return f"device-models/{uuid.uuid4().hex}.glb"
+
+
+#: How the 3D room sizes an uploaded model: fitted to the hardware's size
+#: (the type's width, height and depth where known, else the rack box), or at
+#: its own size in metres.
+MODEL_3D_FIT_CHOICES = [("auto", "Fit to size"), ("native", "Own size")]
+#: The model's up axis: glTF is Y-up, many CAD exports are Z-up.
+MODEL_3D_UP_CHOICES = [("y", "Y up"), ("z", "Z up")]
+#: Which way the model's front faces once it stands upright.
+MODEL_3D_FRONT_CHOICES = [("+z", "+Z"), ("-z", "-Z"), ("+x", "+X"), ("-x", "-X")]
+
+
+class Model3DMixin(models.Model):
+    """An optional uploaded 3D model (binary glTF) and how to place it. On a
+    device type it draws every device of the type in the 3D room; on a
+    device it overrides the type's."""
+
+    model_3d = models.FileField(
+        upload_to=device_model_path, blank=True, null=True, max_length=255,
+        help_text="3D model (binary glTF, .glb) drawn in the 3D room.",
+    )
+    model_3d_fit = models.CharField(
+        max_length=8, choices=MODEL_3D_FIT_CHOICES, default="auto", db_default="auto",
+        help_text="Fit the model to the hardware's size, or use its own size in metres.",
+    )
+    model_3d_up = models.CharField(
+        max_length=2, choices=MODEL_3D_UP_CHOICES, default="y", db_default="y",
+        help_text="The model's up axis.",
+    )
+    model_3d_front = models.CharField(
+        max_length=2, choices=MODEL_3D_FRONT_CHOICES, default="+z", db_default="+z",
+        help_text="The axis the model's front faces.",
+    )
+    # Ports mapped onto the model (api.model_ports): {bounds, ports: [{kind,
+    # name, p, n}]}, positions 0..1 in the upright bounding box. On a device
+    # null inherits its type's mapping while it draws the type's model.
+    model_ports = models.JSONField(
+        null=True, blank=True, default=None,
+        help_text="Port positions on the 3D model, normalised to its upright "
+        "bounding box. Null = none mapped (a device inherits its type's).",
+    )
+    # A low-detail copy of the model for long distances (api.model_3d). Only
+    # drawn alongside the full model it was made for.
+    model_3d_far = models.FileField(
+        upload_to=device_model_path, blank=True, null=True, max_length=255,
+        help_text="Far-distance 3D model (binary glTF, .glb), optional.",
+    )
+    # The named nodes found in the model (api.model_anchors): module bays,
+    # their empty covers, ports and LEDs, with node indices and positions.
+    # Filled by scanning the uploaded file; null = not scanned / no model.
+    model_anchors = models.JSONField(
+        null=True, blank=True, default=None, editable=False,
+        help_text="Named anchors found in the 3D model (bays, covers, ports, LEDs).",
+    )
+    # LED id (or glob, ``port:*``) -> {source[, bays][, only]}, from a model
+    # pack's ``model3d: leds:`` block (api.led_state.validate_bindings).
+    model_leds = models.JSONField(
+        null=True, blank=True, default=None, editable=False,
+        validators=[validate_model_leds],
+        help_text="Status light bindings for the 3D model's LEDs.",
+    )
+
+    class Meta:
+        abstract = True
+
+
 class DeviceType(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin,
-                 LifecycleMixin):
+                 LifecycleMixin, Model3DMixin):
     """User-defined device type / template (e.g. ``Dell R650``, ``Cisco C9300``).
 
     DeviceType is the *template* - manufacturer + model + part number + slot
@@ -447,11 +602,24 @@ class DeviceType(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin,
                    "half-U ToR switch like the Mellanox SN2010) mounts two "
                    "side-by-side in the same U."),
     )
+    # Opt-in: draw a 3D model generated from the templates when the type has
+    # no uploaded model (api.model_generated). Off by default - not every
+    # device is something to draw.
+    model_3d_generate = models.BooleanField(
+        "generate 3D model", default=False,
+        db_default=models.Value(False),
+        help_text="Draw a 3D model built from the type's ports and bays while it has none.",
+    )
     topology_photo_size = models.CharField(
         max_length=4, choices=TOPOLOGY_PHOTO_SIZE_CHOICES, blank=True,
         default="", db_default="",
         help_text="How wide the topology Diagram draws photos of this type. "
                   "Blank inherits.",
+    )
+    icon = models.CharField(
+        max_length=48, blank=True, default="", db_default="",
+        help_text="Lucide icon name (e.g. router, server, cctv) for devices of "
+                  "this type on maps and floor plans. Blank uses the role's.",
     )
     front_image = models.ImageField(
         upload_to="device-type-images/", blank=True, null=True,
@@ -474,6 +642,42 @@ class DeviceType(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin,
                    "normalized 0..1 (center-anchored). Rendered over the image "
                    "in 2D and on the device face in 3D. Null = none placed."),
     )
+    # Generated from the 3D model (api.model_studio): a three-quarter view,
+    # the LEDs projected onto the faces like image_ports, the modules the
+    # generated images show, and which images came from which model state.
+    iso_image = models.ImageField(
+        upload_to="device-type-images/", blank=True, null=True,
+        help_text="Three-quarter view of the hardware, rendered from its 3D model.",
+    )
+    image_leds = models.JSONField(
+        null=True, blank=True, default=None, editable=False,
+        help_text=("Status lights on the front/rear images, like image_ports: "
+                   "{front:[{kind:'led',name,bay,source,x,y,w,h}], rear:[...]}. "
+                   "Generated from the 3D model's led: nodes."),
+    )
+    model_reference = models.JSONField(
+        null=True, blank=True, default=None,
+        help_text=("Modules the generated images show: {module bay name: "
+                   "module type id}. Bays left out show their cover."),
+    )
+    images_generated = models.JSONField(
+        null=True, blank=True, default=None, editable=False,
+        help_text=("Which of front/rear/iso/image_ports/image_leds were "
+                   "generated, each keyed to the model state it came from."),
+    )
+    pack_import = models.JSONField(
+        null=True, blank=True, default=None, editable=False,
+        help_text=("What the last model-pack import set: {pack: {name, version}, "
+                   "reference: {bay: module type id}, images: {model_sha256, "
+                   "model_version, frame_mm, modules: {bay: part number}, stale, note}}."),
+    )
+    # What the last model-pack import said (api.model_pack_update): its
+    # templates by name, lifecycle, links and meta block. A field that still
+    # equals it is the pack's to update; one that differs was edited here.
+    pack_state = models.JSONField(
+        null=True, blank=True, default=None, editable=False,
+        help_text="The last model-pack import's templates, lifecycle, links and meta.",
+    )
     is_full_depth = models.BooleanField(
         default=True,
         help_text=("Occupies both the front and rear rack faces. Full-depth "
@@ -482,6 +686,19 @@ class DeviceType(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin,
     airflow = models.CharField(
         max_length=50, choices=AIRFLOW_CHOICES, blank=True, default="",
         help_text="Default cooling airflow direction for this hardware.",
+    )
+    # How the hardware is cooled, and the heat it gives off where that is
+    # not its allocated draw (#434). A device without its own method takes
+    # this one; nothing set anywhere is air.
+    cooling_method = models.CharField(
+        max_length=16, choices=COOLING_METHOD_CHOICES, blank=True,
+        default="", db_default="",
+        help_text="How this hardware is cooled. Blank reads as air.",
+    )
+    heat_output_w = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="Heat this hardware gives off, in watts, where that is not "
+        "its allocated draw. Blank counts its draw.",
     )
     WEIGHT_UNIT_CHOICES = [
         ("kg", "kg"), ("g", "g"), ("lb", "lb"), ("oz", "oz"),
@@ -521,13 +738,22 @@ class DeviceType(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin,
     din_profiles = models.JSONField(
         "DIN rail profiles", default=list, db_default=models.Value([], models.JSONField()),
         blank=True,
-        help_text="The rail profiles the type mounts on (ts35, ts15, g32); "
+        help_text="The rail profiles the type mounts on (ts35, ts15, g32, s7-1500, "
+        "s7-300); "
         "empty = not DIN-rail mounted.",
     )
     din_rail_mm = models.DecimalField(
         "rail position (mm)", max_digits=6, decimal_places=1, null=True, blank=True,
         validators=[MinValueValidator(0), MaxValueValidator(5000)],
         help_text="The rail's centreline below the body's top edge; empty = the middle.",
+    )
+    # How it sits on a rack's rails (api.rack_mount, the export spec §8):
+    # {ears, positions: {front|mid|rear: mm}, default, rails}. Null = not
+    # recorded: ears in front, flush with the faceplate.
+    rack_mount = models.JSONField(
+        null=True, blank=True, default=None,
+        help_text="Rack ears and where they fit: the faceplate's distance in "
+        "front of the ear plane per position, in mm.",
     )
     description = models.TextField(blank=True)
     owning_site = models.ForeignKey(
@@ -604,6 +830,10 @@ class InterfaceTemplate(_ComponentTemplate):
         max_length=64, blank=True, default="",
         help_text="Combo/shared port group - materialised onto each device so "
                   "its alternate connectors stay mutually exclusive.",
+    )
+    stack_port = models.BooleanField(
+        default=False, db_default=False,
+        help_text="A data port the switch stacks over - copied to each device.",
     )
 
     class Meta:
@@ -747,6 +977,56 @@ class PowerOutletTemplate(_ComponentTemplate):
         unique_together = ("device_type", "name")
         ordering = [natural("name")]
 
+class _CoolingTemplateFields(_ComponentTemplate):
+    """What a cooling intake or outflow template carries (#434): the hose's
+    connector, its bore and the flow it is rated for."""
+
+    connector = models.CharField(
+        max_length=16, blank=True, default="", db_default="",
+        choices=COOLING_CONNECTOR_CHOICES,
+    )
+    diameter_mm = models.PositiveSmallIntegerField(null=True, blank=True)
+    max_flow_lpm = models.DecimalField(
+        max_digits=6, decimal_places=1, null=True, blank=True,
+        validators=[MinValueValidator(0)], help_text="Litres per minute.",
+    )
+    description = models.CharField(max_length=255, blank=True, default="", db_default="")
+
+    class Meta:
+        abstract = True
+
+
+class CoolingIntakeTemplate(_CoolingTemplateFields):
+    """Where coolant enters hardware of this type (#434)."""
+
+    device_type = models.ForeignKey(
+        DeviceType, on_delete=models.CASCADE,
+        related_name="cooling_intake_templates",
+    )
+
+    class Meta:
+        unique_together = ("device_type", "name")
+        ordering = [natural("name")]
+
+
+class CoolingOutflowTemplate(_CoolingTemplateFields):
+    """Where coolant leaves hardware of this type (#434) - a CDU's
+    secondary ports. ``intake_template`` names the intake that feeds it."""
+
+    device_type = models.ForeignKey(
+        DeviceType, on_delete=models.CASCADE,
+        related_name="cooling_outflow_templates",
+    )
+    intake_template = models.ForeignKey(
+        CoolingIntakeTemplate, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="outflow_templates",
+        help_text="The intake on this type that feeds the outflow (same type).",
+    )
+
+    class Meta:
+        unique_together = ("device_type", "name")
+        ordering = [natural("name")]
+
 
 class RearPortTemplate(_ComponentTemplate):
     device_type = models.ForeignKey(
@@ -798,6 +1078,10 @@ class ModuleBayTemplate(_ComponentTemplate):
         DeviceType, on_delete=models.CASCADE,
         related_name="module_bay_templates",
     )
+    label = models.CharField(
+        max_length=64, blank=True, default="", db_default="",
+        help_text="What the hardware prints on the bay (a drive slot's number).",
+    )
     position = models.CharField(
         max_length=32, blank=True, default="",
         help_text="Value {module} resolves to in installed port names (e.g. 1).",
@@ -808,6 +1092,14 @@ class ModuleBayTemplate(_ComponentTemplate):
         help_text="Pre-install a module of this type when the bay is stamped "
         "onto a new device, and into an empty matching bay on sync-from-type. "
         "Fully replaceable afterwards - this only decides what's pre-seated.",
+    )
+    # Part numbers of the module types known to fit the bay (a pack's
+    # ``module-bays: - modules: [...]``). The install picker offers the
+    # tenant's module types with these part numbers first; a device's bay
+    # reads them through its type's template (api.module_suggestions).
+    suggested_modules = models.JSONField(
+        default=list, blank=True, db_default=models.Value([], models.JSONField()),
+        help_text="Part numbers of the module types that fit this bay.",
     )
 
     class Meta:
@@ -843,6 +1135,9 @@ INVENTORY_ITEM_KINDS = [
     ("gpu", "GPU"),
     ("controller", "Controller"),
     ("transceiver", "Transceiver"),
+    # A module (line card, PSU sled, fan tray) taken out of its bay and kept
+    # in inventory; ``module_type`` remembers what it is (api.stock).
+    ("module", "Module"),
 ]
 
 # Storage media/protocol for kind=disk ("" for non-disks).
@@ -891,10 +1186,12 @@ class InventoryItemTemplate(_ComponentTemplate):
 
 # ─── Module types (pluggable line cards / network modules) ───────────────────
 
-class ModuleType(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+class ModuleType(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin,
+                 Model3DMixin):
     """A pluggable hardware model - line card, uplink module, PSU sled. Like a
     DeviceType but installed *into* a device's module bay rather than a rack.
-    Carries its own interface templates whose names may use ``{module}``."""
+    Carries its own interface and power port templates whose names may use
+    ``{module}``."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     tenant = models.ForeignKey(
@@ -912,6 +1209,25 @@ class ModuleType(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin)
         help_text="Saved faceplate layout for this module (FaceplateDoc v1); "
         "null → automatic layout. Composed into the host device's render at "
         "the bay it's installed in.",
+    )
+    # How the module is cooled (#434): its host device's rack must take it
+    # (#469, api.cooling.module_placement_error).
+    cooling_method = models.CharField(
+        max_length=16, choices=COOLING_METHOD_CHOICES, blank=True,
+        default="", db_default="",
+        help_text="How this module is cooled.",
+    )
+    # As DeviceType.pack_state (api.model_pack_update).
+    pack_state = models.JSONField(
+        null=True, blank=True, default=None, editable=False,
+        help_text="The last model-pack import's templates and meta.",
+    )
+    # Local or global under enhanced site separation, as on DeviceType (#559).
+    owning_site = models.ForeignKey(
+        "Site", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+",
+        help_text="Set = local to that site (enhanced site separation); "
+        "empty = global to the tenant.",
     )
 
     class Meta:
@@ -939,6 +1255,89 @@ class ModuleInterfaceTemplate(_ComponentTemplate):
     poe_mode = models.CharField(max_length=8, blank=True, default="")
     poe_type = models.CharField(max_length=32, blank=True, default="")
     mgmt_only = models.BooleanField(default=False)
+
+    class Meta:
+        unique_together = ("module_type", "name")
+        ordering = [natural("name")]
+
+    def __str__(self) -> str:
+        return f"{self.module_type.name}:{self.name}"
+
+
+class ModulePowerPortTemplate(_ComponentTemplate):
+    """Power inlet a module type (a PSU) contributes to its host device when
+    installed, so the device's power can be cabled through it. Names may
+    carry ``{module}`` and ``{position}`` as interface templates do."""
+
+    module_type = models.ForeignKey(
+        ModuleType, on_delete=models.CASCADE,
+        related_name="power_port_templates",
+    )
+    type = models.CharField(
+        max_length=32, blank=True, default="", choices=POWER_PORT_TYPE_CHOICES
+    )
+    maximum_draw = models.PositiveIntegerField(
+        null=True, blank=True, help_text="Maximum draw, watts."
+    )
+    allocated_draw = models.PositiveIntegerField(
+        null=True, blank=True, help_text="Allocated draw, watts."
+    )
+
+    class Meta:
+        unique_together = ("module_type", "name")
+        ordering = [natural("name")]
+
+    def __str__(self) -> str:
+        return f"{self.module_type.name}:{self.name}"
+
+
+class ModuleRearPortTemplate(_ComponentTemplate):
+    """Rear port a module type contributes to its host device when
+    installed - a patch-panel insert's trunk side (a cassette's MPO, an LC
+    insert's rear row, a keystone's back). Names may carry ``{module}`` and
+    ``{position}`` as interface templates do (#544)."""
+
+    module_type = models.ForeignKey(
+        ModuleType, on_delete=models.CASCADE,
+        related_name="rear_port_templates",
+    )
+    type = models.CharField(max_length=64, blank=True, default="")
+    positions = models.PositiveSmallIntegerField(
+        default=1, help_text="Number of strands / front-port positions."
+    )
+    is_splitter = models.BooleanField(
+        default=False,
+        help_text="Optical splitter: every front port fans out from "
+        "position 1 and carries the same signal (PON). Requires positions=1.",
+    )
+
+    class Meta:
+        unique_together = ("module_type", "name")
+        ordering = [natural("name")]
+
+    def __str__(self) -> str:
+        return f"{self.module_type.name}:{self.name}"
+
+
+class ModuleFrontPortTemplate(_ComponentTemplate):
+    """Front port a module type contributes to its host device when
+    installed, mapped onto one of the SAME module type's rear ports - so the
+    installed front port lands on the rear port its own module stamped
+    (#544)."""
+
+    module_type = models.ForeignKey(
+        ModuleType, on_delete=models.CASCADE,
+        related_name="front_port_templates",
+    )
+    type = models.CharField(max_length=64, blank=True, default="")
+    rear_port_template = models.ForeignKey(
+        ModuleRearPortTemplate, on_delete=models.CASCADE,
+        related_name="front_port_templates",
+    )
+    rear_port_position = models.PositiveSmallIntegerField(default=1)
+    positions = models.PositiveSmallIntegerField(
+        default=1, help_text="Fibre strands the connector carries."
+    )
 
     class Meta:
         unique_together = ("module_type", "name")
@@ -987,6 +1386,76 @@ def render_module_name(name: str, module_position: str) -> str:
     return MODULE_TOKEN_RE.sub(module_position, name)
 
 
+def member_token(names) -> str | None:
+    """The stack-member token ``names`` lead with - ``{position}`` or
+    ``{position:N}`` as the name's first number (``Gi{position}/0/1``), the
+    most common one when they differ - or None when none does."""
+    from collections import Counter
+
+    from .anchor_names import LEADING_POSITION_RE
+
+    seen: Counter = Counter()
+    for n in names:
+        m = LEADING_POSITION_RE.match(n)
+        if m is not None:
+            seen["{position}" if m.group(2) is None else f"{{position:{m.group(2)}}}"] += 1
+    return seen.most_common(1)[0][0] if seen else None
+
+
+def positionize_member(name: str, token: str) -> str:
+    """``name`` with its leading member number written as ``token`` when
+    that is the token ``positionize`` gives it (``TenGigabitEthernet1/1/1``
+    → ``TenGigabitEthernet{position}/1/1``); else ``name`` as it is - a
+    ``Gi0/0`` management port under ``{position}`` stays."""
+    from .devicetype_import import positionize
+
+    new = positionize(name)
+    return new if new != name and member_token([new]) == token else name
+
+
+def device_member_token(device) -> str | None:
+    """The stack-member token of ``device``'s type (its interface
+    templates'), cached on the instance; None when the type names no
+    member number."""
+    cache = device.__dict__
+    if "_member_token" not in cache:
+        cache["_member_token"] = member_token(
+            InterfaceTemplate.objects.filter(
+                device_type_id=device.device_type_id, name__contains="{position"
+            ).values_list("name", flat=True)
+        ) if device.device_type_id else None
+    return cache["_member_token"]
+
+
+def prime_member_tokens(devices) -> None:
+    """:func:`device_member_token` for many devices in one query."""
+    devices = [d for d in devices if "_member_token" not in d.__dict__]
+    names: dict = {}
+    for dt_id, name in InterfaceTemplate.objects.filter(
+        device_type_id__in={d.device_type_id for d in devices if d.device_type_id},
+        name__contains="{position",
+    ).values_list("device_type_id", "name") if devices else ():
+        names.setdefault(dt_id, []).append(name)
+    for d in devices:
+        d.__dict__["_member_token"] = member_token(names.get(d.device_type_id, ()))
+
+
+def render_module_component(name: str, bay_position: str, vc_position,
+                            token: str | None = None) -> str:
+    """A module template's name as it lands on its device: ``{module}`` →
+    the bay's position; then, in a device whose type is a stack member
+    (``token``, :func:`device_member_token`), the leading member number the
+    device library writes as ``1`` becomes ``token`` - a module type is
+    authored for member 1 like everything else - and ``{position}`` → the
+    device's member number. Member 2's ``TenGigabitEthernet1/{module}/1``
+    in bay "1" is ``TenGigabitEthernet2/1/1``; its ``StackPort{module}``
+    in bay "1/1" is ``StackPort2/1``."""
+    name = render_module_name(name, bay_position)
+    if token and "{position" not in name:
+        name = positionize_member(name, token)
+    return render_component_name(name, vc_position)
+
+
 def sync_positional_interface_names(device, old_position, new_position) -> int:
     """Rename this device's interfaces after a stack-membership change.
 
@@ -1000,30 +1469,64 @@ def sync_positional_interface_names(device, old_position, new_position) -> int:
     dt = device.device_type
     if dt is None or old_position == new_position:
         return 0
-    by_name = {i.name: i for i in device.interfaces.all()}
-    renames: list[tuple[object, str]] = []
-    for t in dt.interface_templates.all():
-        if not POSITION_TOKEN_RE.search(t.name):
-            continue
-        old_name = render_component_name(t.name, old_position)
-        new_name = render_component_name(t.name, new_position)
-        if old_name == new_name:
-            continue
-        iface = by_name.get(old_name)
-        # Skip: nothing to rename, or the target name is already taken by a
-        # different interface (hand-made or conflicting) - never clobber.
-        if iface is None or (new_name in by_name and by_name[new_name] is not iface):
-            continue
-        renames.append((iface, new_name))
-    for iface, new_name in renames:
-        iface.name = new_name
-    if renames:
-        from django.db import transaction as _tx
+    token = device_member_token(device)
+    rows: dict = {Interface: [], PowerPort: []}
+    rows.update({k.model: [] for k in _module_kinds() if k.model not in rows})
+    for model, rel in ((Interface, "interface_templates"), (PowerPort, "power_port_templates")):
+        for t in getattr(dt, rel).all():
+            if POSITION_TOKEN_RE.search(t.name):
+                rows[model].append((None, render_component_name(t.name, old_position),
+                                    render_component_name(t.name, new_position)))
+    # Installed modules' ports follow their device's member number too.
+    for module in device.modules.select_related("module_bay", "module_type"):
+        pos = module.module_bay.position
+        for kind in _module_kinds():
+            for t in getattr(module.module_type, kind.templates).all():
+                rows[kind.model].append((
+                    module.pk,
+                    render_module_component(t.name, pos, old_position, token),
+                    render_module_component(t.name, pos, new_position, token)))
+    from django.db import transaction as _tx
 
-        with _tx.atomic():
-            for iface, new_name in renames:
-                iface.save(update_fields=["name"])
-    return len(renames)
+    with _tx.atomic():
+        done = {model: rename_components(device, model, r)[0] for model, r in rows.items()}
+    return done[Interface]
+
+
+def rename_components(device, model, rows) -> tuple[int, list[str]]:
+    """Rename ``device``'s ``model`` components per ``rows`` - ``(owner,
+    old name, new name)``, ``owner`` None for the device's own component
+    (no module) or the module id that owns it. Per-row ``save()`` (change
+    log, search, stack cables). Never clobbers: a new name another
+    component holds is skipped. Returns ``(renamed, [skipped old names])``."""
+    comps = {c.name: c for c in model.objects.filter(device=device)}
+    pending: dict = {}
+    for owner, old, new in rows:
+        c = comps.get(old)
+        if old == new or c is None or c.module_id != owner or c.pk in pending:
+            continue
+        pending[c.pk] = (c, new)
+    held = set(comps)
+    keyed = any(f.name == "marker_key" for f in model._meta.concrete_fields)
+    done = 0
+    while pending:
+        # A rename frees the name it leaves for the next pass.
+        ready = [pk for pk, (_c, new) in pending.items() if new not in held]
+        if not ready:
+            break
+        for pk in ready:
+            c, new = pending.pop(pk)
+            fields = ["name", "updated_at"]
+            if keyed and c.marker_key == c.name:
+                # The frozen marker identity was the stamped name: it follows.
+                c.marker_key = new
+                fields.append("marker_key")
+            held.discard(c.name)
+            held.add(new)
+            c.name = new
+            c.save(update_fields=fields)
+            done += 1
+    return done, sorted(c.name for c, _new in pending.values())
 
 
 @transaction.atomic
@@ -1054,6 +1557,7 @@ def materialize_device_components(device) -> dict[str, int]:
                   virtual=t.type in VIRTUAL_INTERFACE_TYPES,
                   enabled=t.enabled,
                   mgmt_only=t.mgmt_only, combo_group=t.combo_group,
+                  stack_port=t.stack_port,
                   poe_mode=t.poe_mode, poe_type=t.poe_type,
                   description=t.description)
         for t in dt.interface_templates.all()
@@ -1112,6 +1616,38 @@ def materialize_device_components(device) -> dict[str, int]:
     ]
     PowerOutlet.objects.bulk_create(made)
     created["power_outlets"] = len(made)
+
+    # Cooling intakes before outflows: an outflow names its intake by name.
+    have = _names(device.cooling_intakes)
+    made = [
+        CoolingIntake(
+            device=device, name=n, connector=t.connector,
+            diameter_mm=t.diameter_mm, max_flow_lpm=t.max_flow_lpm,
+            description=t.description,
+        )
+        for t in dt.cooling_intake_templates.all()
+        if (n := render_component_name(t.name, pos)) not in have
+    ]
+    CoolingIntake.objects.bulk_create(made)
+    created["cooling_intakes"] = len(made)
+
+    intakes_by_name = {i.name: i for i in device.cooling_intakes.all()}
+    have = _names(device.cooling_outflows)
+    made = [
+        CoolingOutflow(
+            device=device, name=n, connector=t.connector,
+            diameter_mm=t.diameter_mm, max_flow_lpm=t.max_flow_lpm,
+            intake=(
+                intakes_by_name.get(render_component_name(t.intake_template.name, pos))
+                if t.intake_template_id else None
+            ),
+            description=t.description,
+        )
+        for t in dt.cooling_outflow_templates.select_related("intake_template")
+        if (n := render_component_name(t.name, pos)) not in have
+    ]
+    CoolingOutflow.objects.bulk_create(made)
+    created["cooling_outflows"] = len(made)
 
     # Rear ports before front ports (front ports map onto rear positions).
     have = _names(device.rear_ports)
@@ -1192,7 +1728,7 @@ def materialize_device_components(device) -> dict[str, int]:
 
     have = _names(device.module_bays)
     made = [
-        ModuleBay(device=device, name=n, position=t.position,
+        ModuleBay(device=device, name=n, label=t.label, position=t.position,
                   description=t.description)
         for t in dt.module_bay_templates.all()
         if (n := render_component_name(t.name, pos)) not in have
@@ -1233,7 +1769,21 @@ def materialize_device_components(device) -> dict[str, int]:
             if svc.monitored:
                 sync_service_checks(svc)
 
+    _ports_changed(device)
     return created
+
+
+def _ports_changed(device, *more_ids) -> None:
+    """Components were stamped out in bulk (no save signals): the device's
+    stored port counts follow (#535), and so do the auto cables of the
+    stack it is in (api.stack_cables) - a stack kit's ports arrive here.
+    One reconcile per stack when the transaction commits."""
+    from .port_stats import touch
+    from .stack_cables import schedule
+
+    touch(device.tenant_id, [device.pk, *more_ids])
+    if device.virtual_chassis_id is not None:
+        schedule(vc_id=device.virtual_chassis_id)
 
 
 #: Marker/slot kind → the device relation it references, for the sync-from-type
@@ -1263,6 +1813,14 @@ def rename_marker_refs(device_type, kind: str, old: str, new: str) -> bool:
     (``image_ports``) and custom faceplate slots - both reference components
     by (kind, name), so a rename otherwise orphans the placed port. Returns
     True when anything was rewritten."""
+    return rename_marker_refs_many(device_type, kind, {old: new})
+
+
+def rename_marker_refs_many(device_type, kind: str, renames: dict,
+                            *, marker_keys: bool = True) -> bool:
+    """:func:`rename_marker_refs` for several renames ``{old: new}`` with
+    one save of the type. ``marker_keys`` False leaves the devices' frozen
+    marker identities to the caller."""
     fields = []
     ip = device_type.image_ports
     ip_changed = False
@@ -1272,9 +1830,9 @@ def rename_marker_refs(device_type, kind: str, old: str, new: str) -> bool:
                 if (
                     isinstance(marker, dict)
                     and marker.get("kind", "interface") == kind
-                    and marker.get("name") == old
+                    and marker.get("name") in renames
                 ):
-                    marker["name"] = new
+                    marker["name"] = renames[marker["name"]]
                     ip_changed = True
     if ip_changed:
         fields.append("image_ports")
@@ -1290,9 +1848,9 @@ def rename_marker_refs(device_type, kind: str, old: str, new: str) -> bool:
                         isinstance(slot, dict)
                         and slot.get("t") == "port"
                         and slot.get("kind", "interface") == kind
-                        and slot.get("name") == old
+                        and slot.get("name") in renames
                     ):
-                        slot["name"] = new
+                        slot["name"] = renames[slot["name"]]
                         fp_changed = True
     if fp_changed:
         fields.append("faceplate")
@@ -1307,10 +1865,11 @@ def rename_marker_refs(device_type, kind: str, old: str, new: str) -> bool:
         "rear-port": RearPort,
     }
     model = _KEY_MODELS.get(kind)
-    if model is not None:
-        model.objects.filter(
-            device__device_type=device_type, marker_key=old
-        ).update(marker_key=new)
+    if model is not None and marker_keys:
+        for old, new in renames.items():
+            model.objects.filter(
+                device__device_type=device_type, marker_key=old
+            ).update(marker_key=new)
     return bool(fields)
 
 
@@ -1408,6 +1967,8 @@ def stamp_marker_components(device) -> dict[str, int]:
         if made:
             model.objects.bulk_create(made)
             created[rel] = len(made)
+    if created:
+        _ports_changed(device)
     return created
 
 
@@ -1420,6 +1981,8 @@ _SYNC_KINDS = [
     ("console_server_ports", "console_server_port_templates", True),
     ("power_ports", "power_port_templates", True),
     ("power_outlets", "power_outlet_templates", True),
+    ("cooling_intakes", "cooling_intake_templates", True),
+    ("cooling_outflows", "cooling_outflow_templates", True),
     ("rear_ports", "rear_port_templates", True),
     ("front_ports", "front_port_templates", True),
     ("aux_ports", "aux_port_templates", True),
@@ -1442,14 +2005,15 @@ def diff_device_components(device) -> dict[str, dict[str, list[str]]]:
         return {}
     pos = device.vc_position
     markers = marker_referenced_names(dt)
-    # Installed modules' interfaces belong to the modules, not the type: they
+    # Installed modules' interfaces and power ports belong to the modules, not the type: they
     # are never extras (#333). Owned ones are matched by FK; the rendered
     # names also cover module interfaces from before ownership was recorded.
-    module_names: set[str] = set()
+    module_names: dict[str, set[str]] = {k.key: set() for k in _module_kinds()}
     for module in device.modules.select_related(
         "device", "module_bay", "module_type"
     ):
-        module_names.update(_module_interface_names(module))
+        for key, names in module_component_names(module).items():
+            module_names[key].update(names)
     out: dict[str, dict[str, list[str]]] = {}
     for dev_rel, tmpl_rel, positional in _SYNC_KINDS:
         expected = {
@@ -1463,11 +2027,11 @@ def diff_device_components(device) -> dict[str, dict[str, list[str]]]:
         manager = getattr(device, dev_rel)
         actual = set(manager.values_list("name", flat=True))
         add = sorted(expected - actual)
-        if dev_rel == "interfaces":
+        if dev_rel in module_names:
             own = set(
                 manager.filter(module__isnull=True).values_list("name", flat=True)
             )
-            extra = sorted(own - expected - module_names)
+            extra = sorted(own - expected - module_names[dev_rel])
         else:
             extra = sorted(actual - expected)
         if add or extra:
@@ -1492,27 +2056,28 @@ def sync_device_components(device, *, remove_extra: bool = False) -> dict:
         # Dependents before their targets: front ports FK rear ports, outlets
         # FK inlets - remove the referencing side first to avoid FK errors.
         order = [
-            "front_ports", "power_outlets", "services", "interfaces",
-            "console_ports", "console_server_ports", "aux_ports",
+            "front_ports", "power_outlets", "cooling_outflows", "services",
+            "interfaces", "console_ports", "console_server_ports", "aux_ports",
             "antennas", "inventory_items", "device_bays", "module_bays",
-            "rear_ports", "power_ports",
+            "rear_ports", "power_ports", "cooling_intakes",
         ]
         for dev_rel in order:
             names = diff.get(dev_rel, {}).get("extra", [])
             if names:
                 qs = getattr(device, dev_rel).filter(name__in=names)
-                if dev_rel == "interfaces":
+                if dev_rel in ("interfaces", "power_ports", "rear_ports", "front_ports"):
                     qs = qs.filter(module__isnull=True)
                 qs.delete()
                 removed[dev_rel] = len(names)
     return {"added": {k: v for k, v in added.items() if v}, "removed": removed}
 
 
-# Dimension fields a rack inherits from its type - the ones the rack form
-# pre-fills, and therefore the ones that can drift from the model.
+# Fields a rack inherits from its type - its dimensions and budgets, the ones
+# the rack form pre-fills, and therefore the ones that can drift from the model.
 _RACK_TYPE_DIMS = (
     "width", "u_height", "starting_unit", "desc_units",
     "outer_width_mm", "outer_depth_mm", "max_weight", "max_weight_unit",
+    "max_power_w", "cooling_capability", "cooling_capacity_w",
 )
 
 
@@ -1612,9 +2177,18 @@ def sync_rack_from_type(rack, *, dims: bool = True, accessories: bool = True):
     cabling depends on). The diff reports extras so a human can decide.
     Returns ``{"dims": [...], "accessories": [...], "updated": [...]}``.
     """
+    from . import rack_units
+
+    # Locked before the diff reads the units its devices are checked against.
+    rack_units.lock_rack(rack)
     diff = diff_rack_from_type(rack)
     changed_dims: list[str] = []
     if dims and diff.get("dims"):
+        rt = rack.rack_type
+        if {"u_height", "starting_unit"} & set(diff["dims"]):
+            # Never shrink a rack out from under its devices (#376).
+            field = "u_height" if "u_height" in diff["dims"] else "starting_unit"
+            rack_units.check_units(rack, rt.starting_unit, rt.u_height, field=field)
         for f in diff["dims"]:
             setattr(rack, f, getattr(rack.rack_type, f))
             changed_dims.append(f)
@@ -1675,86 +2249,530 @@ def sync_rack_from_type(rack, *, dims: bool = True, accessories: bool = True):
     }
 
 
+def _render_module_template(name: str, bay_position: str, vc_position,
+                            token: str | None = None) -> str:
+    return render_module_component(name, bay_position, vc_position, token)
+
+
+# ─── Installed-module components ─────────────────────────────────────────────
+#
+# A module stamps four kinds of component onto its host device: interfaces
+# (ModuleInterfaceTemplate → Interface), power inlets, a PSU's
+# (ModulePowerPortTemplate → PowerPort), and a patch-panel insert's rear and
+# front ports (ModuleRearPortTemplate → RearPort, ModuleFrontPortTemplate →
+# FrontPort, #544). All record ``module`` and ``module_template`` and follow
+# the same install, re-stamp and remove rules. Rear ports come before front
+# ports: a front port lands on the rear port its own module stamped.
+
+
+class _ModuleKind:
+    """One component kind a module stamps onto its device."""
+
+    def __init__(self, key, noun, model, templates, template_model, point, ip):
+        self.key = key  # report key and Device relation
+        self.noun = noun
+        self.model = model
+        self.templates = templates  # ModuleType relation
+        self.template_model = template_model
+        self.point = point  # CableTermination column
+        self.ip = ip  # IP addresses assign to it
+
+    def build(self, module, t, name):
+        """The unsaved component ``t`` stamps as ``name``; None when it
+        can't be (a front port whose rear port the module lacks)."""
+        if self.model is Interface:
+            return _module_interface(module, t, name)
+        if self.model is RearPort:
+            return RearPort(device=module.device, module=module, module_template=t,
+                            name=name, type=t.type, positions=t.positions,
+                            is_splitter=t.is_splitter, description=t.description)
+        if self.model is FrontPort:
+            rear = _module_rear_port(module, t)
+            if rear is None:
+                return None
+            return FrontPort(device=module.device, module=module, module_template=t,
+                             name=name, type=t.type, rear_port=rear,
+                             rear_port_position=t.rear_port_position,
+                             positions=t.positions, description=t.description)
+        return PowerPort(device=module.device, module=module, module_template=t,
+                         name=name, type=t.type, maximum_draw=t.maximum_draw,
+                         allocated_draw=t.allocated_draw, description=t.description)
+
+    def retype(self, t) -> dict:
+        """The columns that follow a template's media type."""
+        if self.model is Interface:
+            return {"type": t.type, "virtual": t.type in VIRTUAL_INTERFACE_TYPES}
+        return {"type": t.type}
+
+    def relink(self, module, component, old_t, t) -> dict:
+        """The columns a component re-stamped or adopted from ``t`` takes
+        besides its name: a front port's rear port (the one ``module``
+        stamped from ``t``'s rear port template) and mapping, and a rear
+        port's positions when the template changed."""
+        out = {}
+        if self.model is FrontPort:
+            rear = _module_rear_port(module, t)
+            if rear is not None and rear.pk != component.rear_port_id:
+                out["rear_port"] = rear
+            for f in ("rear_port_position", "positions"):
+                if getattr(component, f) != getattr(t, f):
+                    out[f] = getattr(t, f)
+        elif self.model is RearPort and (old_t is None or old_t.pk != t.pk):
+            for f in ("positions", "is_splitter"):
+                if getattr(component, f) != getattr(t, f):
+                    out[f] = getattr(t, f)
+        return out
+
+
+def _module_rear_port(module, t):
+    """The rear port ``module`` stamped (or adopted) from front port
+    template ``t``'s rear port template."""
+    return RearPort.objects.filter(
+        module=module, module_template_id=t.rear_port_template_id
+    ).first()
+
+
+def _module_kinds() -> tuple:
+    return (
+        _ModuleKind("interfaces", "interface", Interface, "interface_templates",
+                    ModuleInterfaceTemplate, "interface_id", True),
+        _ModuleKind("power_ports", "power port", PowerPort, "power_port_templates",
+                    ModulePowerPortTemplate, "power_port_id", False),
+        _ModuleKind("rear_ports", "rear port", RearPort, "rear_port_templates",
+                    ModuleRearPortTemplate, "rear_port_id", False),
+        _ModuleKind("front_ports", "front port", FrontPort, "front_port_templates",
+                    ModuleFrontPortTemplate, "front_port_id", False),
+    )
+
+
+def _module_template_names(module, kind=None) -> dict:
+    """Template → the component name it renders to on the module's device,
+    in template order (interfaces unless ``kind`` says otherwise)."""
+    kind = kind or _module_kinds()[0]
+    bay = module.module_bay
+    pos = module.device.vc_position
+    token = device_member_token(module.device)
+    return {
+        t: _render_module_template(t.name, bay.position, pos, token)
+        for t in getattr(module.module_type, kind.templates).all()
+    }
+
+
 def _module_interface_names(module) -> list[str]:
     """The concrete interface names a module contributes to its host device -
     ``{module}`` → the bay's position, then ``{position}`` → the device's
     stack member. Used by both install and uninstall so they always agree."""
-    bay = module.module_bay
-    pos = module.device.vc_position
-    return [
-        render_component_name(render_module_name(t.name, bay.position), pos)
-        for t in module.module_type.interface_templates.all()
-    ]
+    return list(_module_template_names(module).values())
+
+
+def module_component_names(module) -> dict:
+    """``{kind key: [rendered names]}`` - every component the module
+    contributes: interfaces, power ports, rear and front ports."""
+    return {k.key: list(_module_template_names(module, k).values())
+            for k in _module_kinds()}
+
+
+# A component type that only holds a place: the device library gives a
+# chassis's module uplinks and PSU inlets type "other" until a module fills
+# them.
+PLACEHOLDER_TYPES = {"", "other"}
+
+
+def _adoptable(component, t) -> bool:
+    """A device component a module may take over: the device's own (no
+    module) and of the template's media type, or with no real type on
+    either (blank or the "other" placeholder)."""
+    return component.module_id is None and (
+        component.type in PLACEHOLDER_TYPES
+        or t.type in PLACEHOLDER_TYPES
+        or component.type == t.type
+    )
 
 
 class ModuleInstallConflict(Exception):
-    """Installing a module would create interfaces whose names the host
-    device already uses for another component (#333). ``names`` lists them."""
+    """Installing a module would create components whose names the host
+    device already uses (#333). ``names`` lists them, ``adoptable`` those
+    an install with ``adopt_components`` would take over; ``adopting`` says
+    the install asked to adopt and ``names`` are the ones it can't."""
 
-    def __init__(self, names):
+    def __init__(self, names, adoptable=(), *, adopting=False):
         self.names = sorted(names)
-        super().__init__(
-            "The device already has "
-            + ", ".join(self.names)
-            + " - rename or remove "
-            + ("it" if len(self.names) == 1 else "them")
-            + " first."
-        )
+        self.adoptable = sorted(adoptable)
+        one = len(self.names) == 1
+        it = "it" if one else "them"
+        msg = "The device already has " + ", ".join(self.names)
+        if adopting:
+            msg += (" - " + ("it belongs" if one else "they belong")
+                    + " to another module or " + ("has" if one else "have")
+                    + " another type, so rename or remove " + it + " first.")
+        elif self.adoptable and len(self.adoptable) == len(self.names):
+            msg += f" - rename or remove {it} first, or adopt {it} into the module."
+        elif self.adoptable:
+            msg += (f" - rename or remove {it} first. "
+                    + ", ".join(self.adoptable) + " can be adopted into the module.")
+        else:
+            msg += f" - rename or remove {it} first."
+        super().__init__(msg)
+
+
+def _install_clashes(module, kind) -> list:
+    """``(component, template)`` for each name ``kind``'s templates render to
+    that the device already uses for a component the module does not own."""
+    names = _module_template_names(module, kind)
+    by_name = {n: t for t, n in names.items()}
+    qs = kind.model.objects.filter(device=module.device, name__in=list(by_name))
+    if module.pk:
+        qs = qs.exclude(module_id=module.pk)
+    return [(c, by_name[c.name]) for c in qs]
 
 
 def module_install_conflicts(module) -> list[str]:
     """Rendered names this module would create that the device already uses
-    for an interface the module does not own."""
-    names = set(_module_interface_names(module))
-    qs = module.device.interfaces.filter(name__in=names)
-    if module.pk:
-        qs = qs.exclude(module_id=module.pk)
-    return sorted(qs.values_list("name", flat=True))
+    for a component (of the same kind) the module does not own."""
+    return sorted(c.name for k in _module_kinds() for c, _ in _install_clashes(module, k))
 
 
-def install_module(module) -> int:
-    """Stamp the module type's interfaces onto the host device, owned by the
-    module (``Interface.module``). Interfaces this module already owns are
-    skipped; a name the device uses for any other interface - its own, or
-    another module's - raises :class:`ModuleInstallConflict` rather than
-    adopting it (#333). Returns the created count."""
-    clash = module_install_conflicts(module)
-    if clash:
-        raise ModuleInstallConflict(clash)
-    names = _module_interface_names(module)
-    types = {  # rendered name → template, for type/enabled/mgmt flags
-        n: t
-        for n, t in zip(names, module.module_type.interface_templates.all())
-    }
-    have = set(module.interfaces.values_list("name", flat=True))
-    made = [
-        Interface(device=module.device, module=module, name=n, type=t.type,
-                  virtual=t.type in VIRTUAL_INTERFACE_TYPES,
-                  enabled=t.enabled, mgmt_only=t.mgmt_only,
-                  description=t.description)
-        for n, t in types.items()
-        if n not in have
-    ]
-    Interface.objects.bulk_create(made)
-    return len(made)
+def _adopt(module, kind, component, t) -> None:
+    """Hand a device component to ``module``: same row, so its cables, IPs,
+    MACs, VLANs, tags and custom fields stay. A per-row save, audited."""
+    updates = {"module": module, "module_template": t}
+    if component.type in PLACEHOLDER_TYPES and t.type not in PLACEHOLDER_TYPES:
+        updates.update(kind.retype(t))
+    updates.update(kind.relink(module, component, None, t))
+    for k, v in updates.items():
+        setattr(component, k, v)
+    component.save(update_fields=[*updates, "updated_at"])
+
+
+def install_module_report(module, *, adopt=False) -> dict:
+    """Stamp the module type's interfaces, power ports, rear and front ports
+    onto the host device, owned by the module. Components the module already owns are
+    skipped. A name the device uses for another component raises
+    :class:`ModuleInstallConflict` (#333) - unless ``adopt`` and every such
+    component is adoptable (:func:`_adoptable`): those are taken over
+    instead. Returns ``{"created": {kind: count}, "adopted": [names]}``."""
+    kinds = _module_kinds()
+    clashes = {k.key: _install_clashes(module, k) for k in kinds}
+    found = [(k, c, t) for k in kinds for c, t in clashes[k.key]]
+    if found:
+        able = [c.name for _k, c, t in found if _adoptable(c, t)]
+        if not adopt:
+            raise ModuleInstallConflict([c.name for _k, c, _t in found], able)
+        if len(able) != len(found):
+            raise ModuleInstallConflict(
+                [c.name for _k, c, t in found if not _adoptable(c, t)], adopting=True)
+    adopted = []
+    created = {}
+    # Kind by kind: a front port adopted or made here lands on the rear
+    # port the module took over or made just before.
+    for k in kinds:
+        for kk, c, t in found:
+            if kk is k:
+                _adopt(module, k, c, t)
+                adopted.append(c.name)
+        have = set(k.model.objects.filter(module=module).values_list("name", flat=True))
+        made = [k.build(module, t, n)
+                for t, n in _module_template_names(module, k).items() if n not in have]
+        made = [c for c in made if c is not None]
+        k.model.objects.bulk_create(made)
+        created[k.key] = len(made)
+    _ports_changed(module.device)
+    return {"created": created, "adopted": sorted(adopted)}
+
+
+def install_module(module, *, adopt=False) -> int:
+    """:func:`install_module_report`, returning the created interface count."""
+    return install_module_report(module, adopt=adopt)["created"]["interfaces"]
+
+
+def _module_interface(module, t, name) -> "Interface":
+    # bulk_create skips Interface.save(): the virtual-type rule by hand.
+    return Interface(device=module.device, module=module, module_template=t,
+                     name=name, type=t.type,
+                     virtual=t.type in VIRTUAL_INTERFACE_TYPES,
+                     enabled=t.enabled, mgmt_only=t.mgmt_only,
+                     description=t.description)
 
 
 def uninstall_module(module) -> int:
-    """Remove the interfaces this module created (``Interface.module``), and
-    nothing else - a device interface that merely shares a rendered name is
-    never touched. Cables and IP assignments follow the interface delete
-    rules. Returns the deleted interface count."""
+    """Remove the interfaces, power ports, front and rear ports this module
+    created or adopted (``module``), and nothing else - a device component
+    that merely shares a rendered name is never touched. Cables and IP
+    assignments follow the delete rules. Returns the deleted interface
+    count."""
+    FrontPort.objects.filter(module=module).delete()
+    RearPort.objects.filter(module=module).delete()
+    PowerPort.objects.filter(module=module).delete()
     _, per_model = Interface.objects.filter(module=module).delete()
     return per_model.get(Interface._meta.label, 0)
 
 
+class ModuleRemovalUnconfirmed(Exception):
+    """Re-stamping a module would delete components that carry a cable or
+    an IP address (#366). ``names`` lists them with what they carry."""
+
+    def __init__(self, names):
+        self.names = names
+        super().__init__(
+            "This removes " + ", ".join(names) + ": cable ends on "
+            + ("it" if len(names) == 1 else "them")
+            + " are dropped and IP addresses unassigned. "
+            "Send confirm_remove to go ahead."
+        )
+
+
+def _module_template_correspondence(old_tmpls, new_tmpls, same_type) -> dict:
+    """Old template pk → the new template that continues it (#366).
+
+    The same type maps every template to itself. A different type pairs
+    templates with the same name pattern first (``Te1/{module}/1`` in both),
+    then the rest by position in template order, where the media type
+    matches. A template left unpaired has no successor."""
+    if same_type:
+        return {t.pk: t for t in old_tmpls}
+    by_name = {t.name: t for t in new_tmpls}
+    corr = {}
+    for t in old_tmpls:
+        nt = by_name.pop(t.name, None)
+        if nt is not None:
+            corr[t.pk] = nt
+    rest_old = [t for t in old_tmpls if t.pk not in corr]
+    rest_new = [t for t in new_tmpls if t.name in by_name]
+    for t, nt in zip(rest_old, rest_new, strict=False):
+        if t.type == nt.type:
+            corr[t.pk] = nt
+    return corr
+
+
+def _restamp_plan(module, before, kind, adopt) -> dict:
+    """What re-stamping does to one component kind (see
+    :func:`reinstall_module`), worked out without writing anything."""
+    owned = list(kind.model.objects.filter(module=module))
+    new_names = _module_template_names(module, kind)
+    pairs = []  # (component, old template, new template, old rendered name)
+    traced: set = set()
+    moved_device = before["device_id"] != module.device_id
+    if not moved_device:
+        old_bay = ModuleBay.objects.filter(pk=before["module_bay_id"]).first()
+        old_pos = (old_bay or module.module_bay).position
+        vc = module.device.vc_position
+        token = device_member_token(module.device)
+        old_tmpls = list(
+            kind.template_model.objects.filter(module_type_id=before["module_type_id"])
+        )
+        old_names = {
+            t.pk: _render_module_template(t.name, old_pos, vc, token) for t in old_tmpls
+        }
+        comp_of = {}
+        for i in owned:
+            if i.module_template_id in old_names:
+                comp_of.setdefault(i.module_template_id, i)
+        # No usable link (installed before it was recorded, or the template
+        # was replaced): the rendered name identifies it.
+        by_name = {
+            i.name: i for i in owned
+            if i.module_template_id not in old_names
+        }
+        for t in old_tmpls:
+            if t.pk not in comp_of and old_names[t.pk] in by_name:
+                comp_of[t.pk] = by_name.pop(old_names[t.pk])
+        traced = {i.pk for i in comp_of.values()}
+        corr = _module_template_correspondence(
+            old_tmpls, list(new_names),
+            before["module_type_id"] == module.module_type_id,
+        )
+        for t in old_tmpls:
+            i, nt = comp_of.get(t.pk), corr.get(t.pk)
+            if i is not None and nt is not None:
+                pairs.append((i, t, nt, old_names[t.pk]))
+
+    paired = {i.pk for i, *_ in pairs}
+    removed = [
+        i for i in owned
+        if i.pk not in paired and (moved_device or i.pk in traced)
+    ]
+    untouched = [
+        i for i in owned
+        if not moved_device and i.pk not in paired and i.pk not in traced
+    ]
+    successors = {nt.pk for *_, nt, _ in pairs}
+    created = [(t, n) for t, n in new_names.items() if t.pk not in successors]
+    # A component keeps an operator's own name; one still carrying its
+    # template's rendering follows the template.
+    plan = [
+        (i, t, nt, new_names[nt] if i.name == old_name else i.name)
+        for i, t, nt, old_name in pairs
+    ]
+
+    final = [target for *_, target in plan]
+    final += [i.name for i in untouched] + [n for _, n in created]
+    dup = {n for n in final if final.count(n) > 1}
+    creating = {n: t for t, n in created}
+    clash, able, adopted = set(dup), [], []
+    held = (kind.model.objects.filter(device=module.device, name__in=final)
+            .exclude(module=module))
+    for c in held:
+        t = creating.get(c.name)
+        if t is not None and c.name not in dup and _adoptable(c, t):
+            able.append(c.name)
+            if adopt:
+                adopted.append((c, t))
+                continue
+        clash.add(c.name)
+    taken = {c.name for c, _ in adopted}
+    return {
+        "kind": kind, "plan": plan, "removed": removed,
+        "created": [(t, n) for t, n in created if n not in taken],
+        "adopted": adopted, "clash": clash, "able": able,
+    }
+
+
+def _plan_report(p) -> dict:
+    plan = p["plan"]
+    return {
+        "kept": sorted(r[0].name for r in plan if r[3] == r[0].name),
+        "renamed": sorted(
+            ({"from": r[0].name, "to": r[3]} for r in plan if r[3] != r[0].name),
+            key=lambda r: r["from"],
+        ),
+        "created": sorted(n for _, n in p["created"]),
+        "removed": sorted(i.name for i in p["removed"]),
+    }
+
+
 @transaction.atomic
-def reinstall_module(module) -> int:
-    """Re-stamp a module after its type, bay or device changed: remove what
-    it created, then install the current type. Atomic - a name clash raises
-    :class:`ModuleInstallConflict` and leaves the old interfaces in place."""
-    uninstall_module(module)
-    return install_module(module)
+def reinstall_module(module, before=None, *, confirm_remove=False, adopt=False) -> dict:
+    """Re-stamp a module after its type, bay or device changed (#366).
+
+    ``before`` holds the module's previous ``module_type_id``,
+    ``module_bay_id`` and ``device_id``. For interfaces and power ports
+    alike: on the same device, each owned component is traced to the old
+    template it was stamped from (the recorded ``module_template``, else its
+    rendered name); where that template continues in the new type (see
+    :func:`_module_template_correspondence`) the component is kept - same
+    row, so cables, IPs, VLANs, LAG, MACs, tags and custom fields stay -
+    and renamed to the new rendering unless an operator had renamed it.
+    Components whose template has no successor are deleted; the new type's
+    other templates are created. An owned component that traces to no old
+    template is left as it is. A move to another device re-creates all.
+
+    Atomic. A name clash raises :class:`ModuleInstallConflict` - with
+    ``adopt``, a device component a new template's name lands on is adopted
+    instead where :func:`_adoptable`; deleting a component with a cable or
+    IP raises :class:`ModuleRemovalUnconfirmed` unless ``confirm_remove``.
+    Returns the interfaces' ``{"kept", "renamed", "created", "removed"}``
+    (names; renamed as ``{"from", "to"}``), the same for ``power_ports``,
+    and ``adopted`` (names)."""
+    if before is None:
+        before = {
+            "module_type_id": module.module_type_id,
+            "module_bay_id": module.module_bay_id,
+            "device_id": module.device_id,
+        }
+    plans = [_restamp_plan(module, before, k, adopt) for k in _module_kinds()]
+    by_key = {p["kind"].key: p for p in plans}
+    _front_ports_follow_rear(by_key["rear_ports"], by_key["front_ports"], module)
+    clash = set().union(*(p["clash"] for p in plans))
+    if clash:
+        if adopt:
+            raise ModuleInstallConflict(clash, adopting=True)
+        raise ModuleInstallConflict(clash, [n for p in plans for n in p["able"]])
+
+    if not confirm_remove:
+        busy = []
+        for p in plans:
+            kind, removed = p["kind"], p["removed"]
+            if not removed:
+                continue
+            ids = [i.pk for i in removed]
+            cabled = set(
+                CableTermination.objects.filter(**{f"{kind.point}__in": ids})
+                .values_list(kind.point, flat=True)
+            )
+            with_ip = set(
+                IPAddress.objects.filter(assigned_interface_id__in=ids)
+                .values_list("assigned_interface_id", flat=True)
+            ) if kind.ip else set()
+            for i in removed:
+                what = [w for w, s in (("cable", cabled), ("IP", with_ip)) if i.pk in s]
+                if what:
+                    busy.append(f"{i.name} ({', '.join(what)})")
+        if busy:
+            raise ModuleRemovalUnconfirmed(sorted(busy))
+
+    report = _plan_report(by_key["interfaces"])
+    for key in ("power_ports", "rear_ports", "front_ports"):
+        report[key] = _plan_report(by_key[key])
+    report["adopted"] = sorted(c.name for p in plans for c, _ in p["adopted"])
+    for p in plans:
+        kind = p["kind"]
+        if p["removed"]:
+            kind.model.objects.filter(pk__in=[i.pk for i in p["removed"]]).delete()
+        _apply_module_renames(p["plan"], kind, module)
+        for c, t in p["adopted"]:
+            _adopt(module, kind, c, t)
+        made = [kind.build(module, t, n) for t, n in p["created"]]
+        kind.model.objects.bulk_create([c for c in made if c is not None])
+    _ports_changed(module.device, before.get("device_id"))
+    return report
+
+
+def _front_ports_follow_rear(rear, front, module) -> None:
+    """A kept front port whose rear port the re-stamp deletes would go with
+    it (the rear port cascades): it is removed and made again instead, on
+    the rear port that replaces it."""
+    gone = {i.pk for i in rear["removed"]}
+    if not gone:
+        return
+    names = _module_template_names(module, front["kind"])
+    keep = []
+    for row in front["plan"]:
+        i, _t, nt, _target = row
+        if i.rear_port_id in gone:
+            front["removed"].append(i)
+            front["created"].append((nt, names[nt]))
+        else:
+            keep.append(row)
+    front["plan"] = keep
+
+
+def _apply_module_renames(plan, kind=None, module=None) -> None:
+    """Rename and re-link kept module components with a per-row ``save()``,
+    so the change log, search index and other save signals see each one.
+    (device, name) is unique, so a rename waits until no other pending
+    rename still holds its target; a cycle parks one row on a temporary
+    name first."""
+    kind = kind or _module_kinds()[0]
+    pending = {}
+    for i, t, nt, target in plan:
+        updates = {"module_template": nt}
+        if target != i.name:
+            updates["name"] = target
+        if nt.type != t.type:
+            updates.update(kind.retype(nt))
+        if module is not None:
+            updates.update(kind.relink(module, i, t, nt))
+        pending[i.pk] = (i, updates)
+    while pending:
+        # Recomputed each pass: a saved rename frees the name it left.
+        held = {i.name for i, _ in pending.values()}
+        ready = [
+            pk for pk, (i, u) in pending.items()
+            if u.get("name", i.name) == i.name or u["name"] not in held
+        ]
+        if not ready:
+            pk = next(iter(pending))
+            i = pending[pk][0]
+            i.name = f"__mv_{i.pk}"[:64]
+            kind.model.objects.filter(pk=i.pk).update(name=i.name)
+            continue
+        for pk in ready:
+            i, updates = pending.pop(pk)
+            for k, v in updates.items():
+                setattr(i, k, v)
+            # Only these columns: deleting the removed interfaces may have
+            # nulled this row's lag/parent/bridge in the database.
+            i.save(update_fields=[*updates, "updated_at"])
 
 
 def _seat_default_modules(device, pos) -> int:
@@ -1773,6 +2791,19 @@ def _seat_default_modules(device, pos) -> int:
     }
     if not wanted:
         return 0
+    # A default the device's rack cannot cool is left out (#469), as an
+    # operator's install of it would be refused.
+    from .cooling import cooling_rack, refused
+
+    rack = cooling_rack(device)
+    bad = refused(rack.cooling_capability) if rack is not None else []
+    if bad:
+        uncooled = set(
+            ModuleType.objects.filter(
+                pk__in=set(wanted.values()), cooling_method__in=bad
+            ).values_list("pk", flat=True)
+        )
+        wanted = {n: t for n, t in wanted.items() if t not in uncooled}
     count = 0
     bays = device.module_bays.filter(name__in=wanted).select_related("module")
     for bay in bays:
@@ -1791,7 +2822,30 @@ def _seat_default_modules(device, pos) -> int:
     return count
 
 
-class Device(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+
+# Where a device's or VM's software_version came from (#451). A manual or
+# imported value is the operator's: no automatic source overwrites it.
+SOFTWARE_VERSION_SOURCES = (
+    ("manual", "Manual"),
+    ("snmp", "SNMP"),
+    ("virtualization", "Virtualization"),
+    ("oxidized", "Oxidized"),
+    ("import", "Import"),
+    ("discovery", "Discovery"),
+)
+
+
+#: Whether PRTG should monitor a device or VM, decided on the object itself.
+#: ``inherit`` follows the PRTG policies and the connection's "register all";
+#: ``always`` and ``never`` overrule both (never wins over everything).
+PRTG_SYNC_CHOICES = [
+    ("inherit", "Follow policies"),
+    ("always", "Monitor in PRTG"),
+    ("never", "Exclude from PRTG"),
+]
+
+
+class Device(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin, Model3DMixin):
     """A physical device.
 
     IPs are linked back to a Device via the ``IPAddress.assigned_device``
@@ -1864,6 +2918,22 @@ class Device(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         help_text=("Vertical extent of the side-mounted strip, in U. Blank "
                    "draws ~three quarters of the rack."),
     )
+    # The rack's 0U channel it sits in (api.rack_pathways); null: placed by
+    # ``mount`` and ``face`` alone.
+    mount_pathway = models.ForeignKey(
+        "RackPathway", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="mounted_devices",
+        help_text="The rack's 0U channel a side-mounted device sits in.",
+    )
+    # Which of its type's ear positions it is fitted at (api.rack_mount);
+    # blank takes the type's default.
+    EAR_POSITION_CHOICES = [("front", "Front"), ("mid", "Mid"), ("rear", "Rear"),
+                            ("reversed", "Reversed")]
+    ear_position = models.CharField(
+        max_length=8, choices=EAR_POSITION_CHOICES, blank=True, default="",
+        db_default="",
+        help_text="Where its rack ears are fitted. Blank takes the type's default.",
+    )
     # A DIN-rail cabinet instead of a rack (#277): the device is in the
     # cabinet, and on one of its rails at an offset from the rail's left end.
     cabinet = models.ForeignKey(
@@ -1884,6 +2954,35 @@ class Device(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     )
     serial_number = models.CharField(max_length=255, blank=True)
     asset_tag = models.CharField(max_length=128, blank=True)
+    # The software version running (#395), compared with the platform's
+    # target_version. Typed by hand or filled by an integration; seen_at is
+    # set only by an integration, so a hand-typed value is never overwritten.
+    # The source says which one wrote it (#451).
+    software_version = models.CharField(max_length=64, blank=True, default="", db_default="")
+    software_version_seen_at = models.DateTimeField(null=True, blank=True, editable=False)
+    software_version_source = models.CharField(
+        max_length=16, choices=SOFTWARE_VERSION_SOURCES, blank=True, default="",
+        db_default="", editable=False,
+    )
+    #: Never contacted by built-in discovery (#451 decision 9), whatever a
+    #: profile's scope says. Deny subnets apply on top.
+    scan_exempt = models.BooleanField(
+        "exempt from discovery", default=False, db_default=False,
+        help_text="Built-in discovery never contacts it.",
+    )
+    # The locate beacon (api.led_state): lit while ``locate_until`` is in the
+    # future, drawn as the model's blue BEACON LED. Set by the ``locate/``
+    # action only, which writes its own change-log entry.
+    locate_until = models.DateTimeField(null=True, blank=True, editable=False)
+    locate_at = models.DateTimeField(null=True, blank=True, editable=False)
+    locate_by = models.CharField(
+        max_length=150, blank=True, default="", db_default="", editable=False)
+    # Hardware warranty of this unit, for coverage without a support contract
+    # (#421). The last covered day; blank = no warranty on record.
+    warranty_end = models.DateField(
+        null=True, blank=True,
+        help_text="Last day of the hardware warranty.",
+    )
     description = models.TextField(blank=True)
     primary_ip = models.ForeignKey(
         "IPAddress",
@@ -1915,6 +3014,11 @@ class Device(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         related_name="devices",
         help_text="Physical location within the site (building / floor / room).",
     )
+    # The room it stands in, inside its location; never set from placement.
+    room = models.ForeignKey(
+        "Room", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="devices",
+    )
     cluster = models.ForeignKey(
         "Cluster", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="devices",
@@ -1941,13 +3045,41 @@ class Device(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         help_text="Config template for this device. Falls back to the "
                   "role's, then the platform's, when unset.",
     )
+    # Per-device config-context data, merged over every matching
+    # ConfigContext (api.config_context) so it wins on conflicting keys.
+    local_context_data = models.JSONField(
+        null=True, blank=True, default=None,
+        validators=[validate_context_object],
+        help_text="Config-context data for this device only, merged last over "
+                  "every matching config context.",
+    )
     # ── Physical attributes ──────────────────────────────────────────────
-    # Kept as a class attribute for backwards references; the list itself is
-    # module-level (shared with DeviceType).
+    # Kept as a class attribute for backwards references; the list itself
+    # lives in api.dcim_choices (shared with DeviceType and the importer).
     AIRFLOW_CHOICES = AIRFLOW_CHOICES
     airflow = models.CharField(
         max_length=50, choices=AIRFLOW_CHOICES, blank=True, default="",
         help_text="Direction of cooling airflow through the chassis.",
+    )
+    # Blank inherits the type's (effective_cooling_method, #434).
+    cooling_method = models.CharField(
+        max_length=16, choices=COOLING_METHOD_CHOICES, blank=True,
+        default="", db_default="",
+        help_text="How this device is cooled. Blank inherits its type's.",
+    )
+    # This unit's own body size, over its type's (DeviceType.width_mm…):
+    # what a floor-plan tile and the 3D room size it by. Blank inherits.
+    width_mm = models.DecimalField(
+        "width (mm)", max_digits=6, decimal_places=1, null=True, blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(5000)],
+    )
+    height_mm = models.DecimalField(
+        "height (mm)", max_digits=6, decimal_places=1, null=True, blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(5000)],
+    )
+    depth_mm = models.DecimalField(
+        "depth (mm)", max_digits=6, decimal_places=1, null=True, blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(5000)],
     )
     # Port labels on this device's faceplate renders: inherit the deployment
     # setting, or force them shown / hidden here (a patch panel wants them,
@@ -1972,6 +3104,23 @@ class Device(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         help_text="How wide the topology Diagram draws this device's photo. "
                   "Blank inherits.",
     )
+    # Which field the topology prints a port by on this device's card (#541);
+    # blank inherits the map's choice. A port whose field is empty prints its
+    # name.
+    TOPOLOGY_PORT_NAME_CHOICES = [
+        ("name", "Name"), ("label", "Label"), ("description", "Description"),
+    ]
+    topology_port_name = models.CharField(
+        max_length=16, choices=TOPOLOGY_PORT_NAME_CHOICES, blank=True,
+        default="", db_default="",
+        help_text="What the topology prints this device's ports by: name, "
+                  "label or description. Blank inherits the map's choice.",
+    )
+    icon = models.CharField(
+        max_length=48, blank=True, default="", db_default="",
+        help_text="Lucide icon name for this device on maps and floor plans. "
+                  "Blank uses its type's, then its role's.",
+    )
     # ── Geolocation ──────────────────────────────────────────────────────
     latitude = models.DecimalField(
         max_digits=9, decimal_places=6, null=True, blank=True,
@@ -1992,6 +3141,13 @@ class Device(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         blank=True, default="",
         help_text="Long-form notes (separate from the short description).",
     )
+    #: PRTG registration for this device (see ``PRTG_SYNC_CHOICES``).
+    prtg_sync = models.CharField(
+        max_length=8, choices=PRTG_SYNC_CHOICES, default="inherit", db_default="inherit",
+    )
+    #: What PRTG polls instead of the primary address: an IP or a DNS name.
+    #: Used when Danbyte creates the PRTG device and when it matches one.
+    prtg_host = models.CharField(max_length=255, blank=True, default="", db_default="")
 
     class Meta:
         unique_together = ("tenant", "name")
@@ -1999,6 +3155,11 @@ class Device(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         indexes = [
             models.Index(fields=["tenant", "name"]),
             models.Index(fields=["tenant", "device_type"]),
+            # The dashboard's newest devices, read in index order.
+            models.Index(fields=["tenant", "-created_at"], name="device_tenant_created_idx"),
+            # The list's natural name order within a tenant: a page reads its
+            # rows in index order instead of sorting the whole tenant (#480).
+            models.Index("tenant", natural("name"), name="device_tenant_natname_idx"),
         ]
         constraints = [
             models.UniqueConstraint(
@@ -2028,8 +3189,69 @@ class Device(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         untouched, so clearing the override falls back to the hardware's."""
         return self.airflow or (self.device_type.airflow if self.device_type else "")
 
+    @property
+    def effective_cooling_method(self) -> str:
+        """The device's own cooling method when set, else its type's, else
+        air (#434) - what rack placement checks against the rack's
+        capability. Derived like ``effective_airflow``."""
+        return (
+            self.cooling_method
+            or (self.device_type.cooling_method if self.device_type else "")
+            or COOLING_DEFAULT
+        )
+
+    def _effective_mm(self, field: str):
+        own = getattr(self, field)
+        if own is not None:
+            return own
+        return getattr(self.device_type, field) if self.device_type_id else None
+
+    @property
+    def effective_width_mm(self):
+        """Its own width, else its type's, else None."""
+        return self._effective_mm("width_mm")
+
+    @property
+    def effective_height_mm(self):
+        """Its own height, else its type's, else None."""
+        return self._effective_mm("height_mm")
+
+    @property
+    def effective_depth_mm(self):
+        """Its own depth, else its type's, else None."""
+        return self._effective_mm("depth_mm")
+
+    @property
+    def size_mm(self) -> dict | None:
+        """The effective body size as floats - ``{width_mm, height_mm,
+        depth_mm}``, each None where unknown - or None when nothing is
+        known. What floor-plan tiles and the 3D room size the device by."""
+        out = {
+            f: (float(v) if v is not None else None)
+            for f in ("width_mm", "height_mm", "depth_mm")
+            for v in (self._effective_mm(f),)
+        }
+        return out if any(v is not None for v in out.values()) else None
+
+    @property
+    def own_icon(self) -> str:
+        """Its own icon, else its type's: what wins over a floor tile's type
+        and the role."""
+        return self.icon or (self.device_type.icon if self.device_type_id else "")
+
+    @property
+    def display_icon(self) -> str:
+        """The icon this device draws with: its own, else its type's, else
+        its role's; "" leaves the default (by kind) to the client."""
+        return self.own_icon or (self.role.icon if self.role_id else "")
+
     def __str__(self) -> str:
         return self.name
+
+    def clean(self):
+        from .rooms import clean_room
+
+        clean_room(self)
 
 
 class ImageAttachment(TimestampedModel):
@@ -2280,6 +3502,23 @@ class VirtualChassis(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMi
         related_name="+",
         help_text="The member acting as stack master, if designated.",
     )
+    STACK_TOPOLOGY_CHOICES = [("ring", "Ring"), ("chain", "Chain")]
+    stack_topology = models.CharField(
+        max_length=8, choices=STACK_TOPOLOGY_CHOICES, default="ring",
+        db_default="ring",
+        help_text="How the members are cabled: a ring closes back from the last "
+                  "member to the first, a chain does not.",
+    )
+    # Auto-connect (api.stack_cables): Danbyte records the ring derived from
+    # member order as real cables and keeps them in step with the members.
+    auto_connect_stack = models.BooleanField(
+        default=False, db_default=False,
+        help_text="Record the stack ports' ring as cables and keep it in sync.",
+    )
+    auto_connect_power = models.BooleanField(
+        default=False, db_default=False,
+        help_text="Record the StackPower ports' rings as cables and keep them in sync.",
+    )
     description = models.CharField(max_length=255, blank=True, default="")
     comments = models.TextField(blank=True, default="")
 
@@ -2451,10 +3690,22 @@ class Prefix(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         "address outside every range is refused. For a provider handing out a "
         "slice of a subnet that isn't yours.",
     )
+    auto_gateway = models.BooleanField(
+        default=True, db_default=True,
+        help_text="Let the site's gateway policy create a gateway address in "
+        "this prefix when it is created. Off for loopback blocks, point-to-point "
+        "links and other prefixes that have no gateway.",
+    )
     auto_discover = models.BooleanField(
         default=False,
         help_text="Opt in to periodic ICMP discovery - responders not yet "
         "recorded are auto-created as IPs (see monitoring settings).",
+    )
+    #: Never contacted by built-in discovery (#451 decision 9), for every address
+    #: inside it, whatever a profile's scope says. Deny subnets apply on top.
+    scan_exempt = models.BooleanField(
+        "exempt from discovery", default=False, db_default=False,
+        help_text="Built-in discovery never contacts it.",
     )
     last_discovered_at = models.DateTimeField(
         null=True, blank=True,
@@ -2475,6 +3726,14 @@ class Prefix(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
             models.Index(fields=["tenant", "status"]),
             models.Index(fields=["tenant", "site"]),
             models.Index(fields=["tenant", "vrf"]),
+            # Containment (``cidr::inet <<= x``, ``>>=``): the aggregate
+            # list's coverage, contained_in, the space map and search (#484).
+            # The expression is the queries' ``cidr::inet`` cast exactly
+            # (OpClass is an index wrapper - see ApiConfig.ready).
+            GistIndex(
+                OpClass(Cast("cidr", models.GenericIPAddressField()), name="inet_ops"),
+                name="prefix_cidr_inet_gist",
+            ),
         ]
 
     def __str__(self) -> str:
@@ -2552,19 +3811,20 @@ class Prefix(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         n = self.network
         if n is None:
             return None
-        # IPv6 % is only meaningful for small (enumerable) prefixes - a /64 is
-        # forever ~0%, which is noise, so leave it blank (UI shows nothing).
-        if n.version == 6 and not is_enumerable(n):
-            return None
+        # Allocating from ranges: the ranges are the managed space, whatever
+        # the network's size - a /64 with a four-address range reports it
+        # (#382), the same figures as the allocation block.
         if self.allocate_from_ranges:
             summary = self.allocation_summary()
             if not summary or summary["size"] == 0:
                 return None
             return min(100, int(round(100 * summary["used"] / summary["size"])))
-        if n.num_addresses <= 2:
-            capacity = n.num_addresses
-        else:
-            capacity = n.num_addresses - 2
+        # IPv6 % is only meaningful for small (enumerable) prefixes - a /64 is
+        # forever ~0%, which is noise, so leave it blank (UI shows nothing).
+        if n.version == 6 and not is_enumerable(n):
+            return None
+        # The same host count next available walks (#382).
+        capacity = usable_host_count(n)
         if capacity == 0:
             return None
         if used is None:
@@ -2587,20 +3847,31 @@ class Prefix(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
 
     def allocation_spans(self) -> list[tuple[int, int]]:
         """``[(start, end)]`` as ints for every well-formed allocation range
-        of this prefix's family. Empty when the option is off."""
+        of this prefix's family. Empty when the option is off.
+
+        Ranges are clipped to the prefix and merged where they overlap
+        (#379): new ranges can't do either, but rows saved before that check
+        must not make next available offer an address twice, or one the
+        prefix can't hold."""
         if not self.allocate_from_ranges:
             return []
         net = self.network
+        lo = int(net.network_address) if net is not None else None
+        hi = int(net.broadcast_address) if net is not None else None
         out: list[tuple[int, int]] = []
         for rng in self.allocation_ranges():
             s, e = rng._start_ip, rng._end_ip
             if s is None or e is None or s.version != e.version or int(e) < int(s):
                 continue
-            if net is not None and s.version != net.version:
-                continue
-            out.append((int(s), int(e)))
-        out.sort()
-        return out
+            start, end = int(s), int(e)
+            if net is not None:
+                if s.version != net.version:
+                    continue
+                start, end = max(start, lo), min(end, hi)
+                if end < start:
+                    continue
+            out.append((start, end))
+        return merge_spans(out)
 
     def in_allocation(self, address: str) -> bool:
         """Whether ``address`` falls inside one of the allocation ranges."""
@@ -2791,6 +4062,12 @@ class IPAddress(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     # The NOT NULL columns also carry a database default (api 0184): a
     # process still on the release before 0183 inserts addresses without
     # naming them, and must not fail while an upgrade is in flight.
+    #: Never contacted by built-in discovery (#451 decision 9), whatever a
+    #: profile's scope says. Deny subnets apply on top.
+    scan_exempt = models.BooleanField(
+        "exempt from discovery", default=False, db_default=False,
+        help_text="Built-in discovery never contacts it.",
+    )
     monitoring_excluded = models.BooleanField(
         "excluded from monitoring", default=False, db_default=False,
         help_text=("Every check on this address is parked: nothing runs, no "
@@ -2825,12 +4102,19 @@ class IPAddress(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         # DNS-name lookup each walked the whole table at a few hundred
         # thousand addresses (#186). The Upper index matches ``iexact``.
         indexes = [
+            # The MAC list's key (#527): its summary rows are matched to
+            # the rows carrying a MAC by it.
+            models.Index(Lower(Trim("mac_address")), condition=~models.Q(mac_address=""),
+                         name="ip_mac_key_idx"),
             models.Index(fields=["tenant", "status"], name="ip_tenant_status_idx"),
             models.Index(fields=["tenant", "role"], name="ip_tenant_role_idx"),
             models.Index(fields=["tenant", "site"], name="ip_tenant_site_idx"),
             # The list's default order within a tenant: a page reads 50 rows
             # in index order instead of sorting the whole tenant (#339).
             models.Index(fields=["tenant", "ip_address"], name="ip_tenant_addr_idx"),
+            # The dashboard's newest addresses: eight rows from the index,
+            # not a sort of every address in the tenant.
+            models.Index(fields=["tenant", "-created_at"], name="ip_tenant_created_idx"),
             models.Index(
                 "tenant", Upper("dns_name"), name="ip_tenant_dns_upper_idx"
             ),
@@ -3049,6 +4333,12 @@ class Status(_LabeledChoice):
                    "outage event leaves the open list, the calendar's open "
                    "count, and releases its silence."),
     )
+    is_planned = models.BooleanField(
+        default=False,
+        db_default=False,
+        help_text=("Marks the status as planned work, not yet built - a cable "
+                   "in it draws as a planned run (long dash) on floor plans."),
+    )
     excludes_capacity = models.BooleanField(
         default=False,
         help_text=("Ports carrying this status don't count as capacity in "
@@ -3109,6 +4399,61 @@ class Status(_LabeledChoice):
                 )
 
 
+class SensitivityLabel(NumIdMixin, TimestampedModel):
+    """A sensitivity label (Public, Internal, Confidential…): an editable
+    tenant catalog a PDF report can be marked with, shown on its cover and in
+    every page's header and footer. Coloured like a status, with an optional
+    Lucide icon. ``is_default`` names the label a new report starts with; at
+    most one per tenant. A small starter set is seeded once per tenant
+    (``api/sensitivity.py``); every row is the tenant's to edit or delete."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="sensitivity_labels"
+    )
+    name = models.CharField(max_length=64)
+    slug = models.SlugField(max_length=80)
+    color = models.CharField(max_length=7, blank=True, default="")
+    icon = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="Lucide icon name (e.g. shield, lock, eye-off).",
+    )
+    description = models.TextField(blank=True, default="")
+    weight = models.PositiveIntegerField(
+        default=100,
+        db_default=100,
+        help_text="Lower weights sort first in dropdowns and lists.",
+    )
+    is_default = models.BooleanField(
+        default=False,
+        db_default=False,
+        help_text="New reports start with this label. At most one per tenant.",
+    )
+
+    class Meta:
+        ordering = ["weight", "name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "slug"], name="uniq_sensitivitylabel_tenant_slug"
+            ),
+            models.UniqueConstraint(
+                fields=["tenant"],
+                condition=models.Q(is_default=True),
+                name="uniq_sensitivitylabel_tenant_default",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+    @property
+    def text_color(self) -> str:
+        """Black or white text on the label's colour, as statuses pick it."""
+        return _LabeledChoice.text_color.fget(self)
+
+
 class Zone(_LabeledChoice, CustomFieldsMixin, TaggableMixin):
     """A security zone - models zone-based firewalling (Palo Alto style).
 
@@ -3139,11 +4484,19 @@ class Interface(TimestampedModel, CustomFieldsMixin, TaggableMixin):
     # The installed module that created this interface (#333). Null for the
     # device's own interfaces. Removing the module - directly, through its
     # bay, or by changing its type - removes exactly these.
+    # Set only by install/reinstall: not editable through forms or imports,
+    # and never carried into a clone (#367).
     module = models.ForeignKey(
         "Module", on_delete=models.CASCADE, null=True, blank=True,
-        related_name="interfaces",
+        related_name="interfaces", editable=False,
         help_text="Installed module that created this interface; null for "
                   "the device's own interfaces.",
+    )
+    # The module interface template this interface was stamped from, so a
+    # bay move or type change can follow it even after a rename (#366).
+    module_template = models.ForeignKey(
+        "ModuleInterfaceTemplate", on_delete=models.SET_NULL, null=True,
+        blank=True, related_name="+", editable=False,
     )
     name = models.CharField(max_length=64)
     # The real-world name when it differs from the (template-matching) name -
@@ -3213,6 +4566,11 @@ class Interface(TimestampedModel, CustomFieldsMixin, TaggableMixin):
         help_text="There is a cable in this port, it just isn't documented "
                   "yet. Counts as connected in port utilization; cleared "
                   "automatically when a real cable is attached.",
+    )
+    stack_port = models.BooleanField(
+        default=False, db_default=False,
+        help_text="A data port the switch stacks over: drawn as a stack port "
+                  "in 3D, whatever its media type.",
     )
     hide_label = models.BooleanField(
         default=False, db_default=False,
@@ -3328,10 +4686,77 @@ class Interface(TimestampedModel, CustomFieldsMixin, TaggableMixin):
         null=True, blank=True,
         help_text="Members that must be up for the bundle to count as up.",
     )
+    # Linux bond settings (``bond-mode``, ``bond-xmit-hash-policy``,
+    # ``bond-miimon``), on the aggregate only. 802.3ad is LACP; every other
+    # mode is a static bundle.
+    LAG_MODE_CHOICES = [
+        ("balance-rr", "balance-rr"),
+        ("active-backup", "active-backup"),
+        ("balance-xor", "balance-xor"),
+        ("broadcast", "broadcast"),
+        ("802.3ad", "802.3ad (LACP)"),
+        ("balance-tlb", "balance-tlb"),
+        ("balance-alb", "balance-alb"),
+    ]
+    LAG_HASH_POLICY_CHOICES = [
+        ("layer2", "layer2"),
+        ("layer2+3", "layer2+3"),
+        ("layer3+4", "layer3+4"),
+        ("encap2+3", "encap2+3"),
+        ("encap3+4", "encap3+4"),
+        ("vlan+srcmac", "vlan+srcmac"),
+    ]
+    lag_mode = models.CharField(
+        max_length=16, blank=True, default="", db_default="", choices=LAG_MODE_CHOICES,
+    )
+    lag_hash_policy = models.CharField(
+        max_length=16, blank=True, default="", db_default="",
+        choices=LAG_HASH_POLICY_CHOICES,
+    )
+    lag_miimon = models.PositiveIntegerField(
+        null=True, blank=True, help_text="MII link-monitor interval, in ms.",
+    )
+    # ─── MACsec (802.1AE, keyed by MKA) ──────────────────────────────────
+    # The CKN/CAK live in a routing keychain's secret, never on the row: the
+    # same contract as the BGP / OSPF / IS-IS keychain references. The
+    # cipher, keychain and replay window only mean something while enabled
+    # and are cleared on save otherwise.
+    MACSEC_CIPHER_CHOICES = [
+        ("gcm-aes-128", "GCM-AES-128"),
+        ("gcm-aes-256", "GCM-AES-256"),
+        ("gcm-aes-xpn-128", "GCM-AES-XPN-128"),
+        ("gcm-aes-xpn-256", "GCM-AES-XPN-256"),
+    ]
+    macsec_enabled = models.BooleanField(
+        default=False, db_default=False, verbose_name="MACsec",
+        help_text="802.1AE link encryption on this port, keyed by MKA.",
+    )
+    macsec_cipher = models.CharField(
+        max_length=16, blank=True, default="", db_default="",
+        choices=MACSEC_CIPHER_CHOICES, verbose_name="MACsec cipher",
+        help_text="Cipher suite; blank uses the device's default.",
+    )
+    macsec_keychain = models.ForeignKey(
+        "routing.RoutingKeychain", on_delete=models.SET_NULL, null=True,
+        blank=True, related_name="macsec_interfaces",
+        verbose_name="MACsec keychain",
+        help_text="Keychain holding the MKA CAK. The key never passes through "
+        "the interface.",
+    )
+    macsec_replay_window = models.PositiveIntegerField(
+        null=True, blank=True, verbose_name="MACsec replay window",
+        help_text="Replay protection window, in packets; 0 is strict ordering.",
+    )
 
     class Meta:
         unique_together = ("device", "name")
         ordering = [natural("name")]
+        indexes = [
+            # The MAC list's key (#527): its summary rows are matched to
+            # the rows carrying a MAC by it.
+            models.Index(Lower(Trim("mac_address")), condition=~models.Q(mac_address=""),
+                         name="iface_mac_key_idx"),
+        ]
 
     def save(self, *args, **kwargs):
         # A virtual, bridge or aggregate type has no physical port, and LACP
@@ -3340,9 +4765,20 @@ class Interface(TimestampedModel, CustomFieldsMixin, TaggableMixin):
         # same shape - and port utilization agrees with the faceplate.
         if self.type in VIRTUAL_INTERFACE_TYPES:
             self.virtual = True
+        if self.type != "lag":
+            self.lag_mode = ""
+            self.lag_hash_policy = ""
+            self.lag_miimon = None
+        elif self.lag_mode == "802.3ad":
+            # 802.3ad is LACP: set it rather than refuse.
+            self.lag_protocol = "lacp"
         if self.lag_protocol != "lacp":
             self.lacp_mode = ""
             self.lacp_rate = ""
+        if not self.macsec_enabled:
+            self.macsec_cipher = ""
+            self.macsec_keychain = None
+            self.macsec_replay_window = None
         # A bare kbps number (what a switch scraper sends) reads as "1G".
         self.speed = normalize_speed(self.speed)
         super().save(*args, **kwargs)
@@ -3391,6 +4827,12 @@ class MACAddress(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin)
                 name="uniq_macaddress_tenant_addr_iface",
                 nulls_distinct=False,
             )
+        ]
+        indexes = [
+            # The MAC list's key (#527): its summary rows are matched to
+            # the rows carrying a MAC by it.
+            models.Index(Lower(Trim("mac_address")), condition=~models.Q(mac_address=""),
+                         name="macaddr_mac_key_idx"),
         ]
 
     def save(self, *args, **kwargs):
@@ -3490,6 +4932,19 @@ class RearPort(TimestampedModel, CustomFieldsMixin, TaggableMixin):
     device = models.ForeignKey(
         Device, on_delete=models.CASCADE, related_name="rear_ports"
     )
+    # The installed module (a patch-panel insert) that created or adopted
+    # this port; null for the device's own. Set only by install/reinstall,
+    # as on Interface (#544).
+    module = models.ForeignKey(
+        "Module", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="rear_ports", editable=False,
+        help_text="Installed module that created this rear port; null for "
+                  "the device's own rear ports.",
+    )
+    module_template = models.ForeignKey(
+        "ModuleRearPortTemplate", on_delete=models.SET_NULL, null=True,
+        blank=True, related_name="+", editable=False,
+    )
     name = models.CharField(max_length=64)
     # The real-world name when it differs from the (template-matching) name -
     # a panel keeps generic "Port 1..N" ports so photo markers resolve, and
@@ -3542,6 +4997,19 @@ class FrontPort(TimestampedModel, CustomFieldsMixin, TaggableMixin):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     device = models.ForeignKey(
         Device, on_delete=models.CASCADE, related_name="front_ports"
+    )
+    # The installed module (a patch-panel insert) that created or adopted
+    # this port; null for the device's own. Set only by install/reinstall,
+    # as on Interface (#544).
+    module = models.ForeignKey(
+        "Module", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="front_ports", editable=False,
+        help_text="Installed module that created this front port; null for "
+                  "the device's own front ports.",
+    )
+    module_template = models.ForeignKey(
+        "ModuleFrontPortTemplate", on_delete=models.SET_NULL, null=True,
+        blank=True, related_name="+", editable=False,
     )
     name = models.CharField(max_length=64)
     # The real-world name when it differs from the (template-matching) name -
@@ -3672,17 +5140,40 @@ class ConsoleServerPort(TimestampedModel, CustomFieldsMixin, TaggableMixin):
 
 
 class InventoryItem(TimestampedModel, CustomFieldsMixin, TaggableMixin):
-    """A serial-tracked physical part on a device - disk, CPU, RAM, PSU, fan,
-    discrete SFP. Self-nesting (a card can contain sub-parts). Roles are tags,
-    per the zero-pre-filled-data rule. Tenant scope inherited via device.
+    """A serial-tracked physical part - disk, CPU, RAM, PSU, fan, discrete
+    SFP, a module out of its bay. Self-nesting (a card can contain
+    sub-parts). Roles are tags, per the zero-pre-filled-data rule.
+
+    It has exactly one home (docs/dcim/stock.md): a ``device`` (seated in one
+    of its ports or loose on it), or a stock place - a ``site`` and,
+    optionally, a ``location`` there. Tenant scope is the device's, else the
+    site's; so is the site that scopes RBAC (``device__site|site``).
 
     ``kind``/``media``/``capacity_bytes``/``speed`` describe the hardware;
     ``status`` carries its lifecycle/health (active / planned / failed /
-    spare - user-extensible via the Status catalog)."""
+    spare / in stock / RMA / scrapped - user-extensible via the Status
+    catalog)."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     device = models.ForeignKey(
-        Device, on_delete=models.CASCADE, related_name="inventory_items"
+        Device, on_delete=models.CASCADE, related_name="inventory_items",
+        null=True, blank=True,
+    )
+    # The stock place, for an item that is on no device. Deleting the site
+    # takes its stock with it, as deleting a device takes its parts.
+    site = models.ForeignKey(
+        "Site", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="stock_items",
+    )
+    location = models.ForeignKey(
+        "Location", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="stock_items",
+    )
+    # What a module kept in inventory is, so installing it from stock makes
+    # the same module again (api.stock). PROTECT, as on Module.
+    module_type = models.ForeignKey(
+        "ModuleType", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="stock_items",
     )
     parent = models.ForeignKey(
         "self", on_delete=models.CASCADE, null=True, blank=True,
@@ -3723,13 +5214,126 @@ class InventoryItem(TimestampedModel, CustomFieldsMixin, TaggableMixin):
         "Status", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="inventory_items",
     )
+    # A transceiver's port (docs/dcim/inventory.md → Transceivers): one per
+    # interface, on the item's own device (a module's interface counts).
+    # Deleting the interface - or the module that stamped it - keeps the
+    # item and clears the link: the optic was pulled, it didn't vanish.
+    interface = models.OneToOneField(
+        "Interface", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="transceiver",
+    )
+    standard = models.CharField(
+        max_length=64, blank=True, default="", db_default="",
+        help_text='The IEEE / MSA name: "10GBASE-SR", "100GBASE-SR4".',
+    )
+    wavelength_nm = models.PositiveIntegerField(null=True, blank=True)
+    reach_m = models.PositiveIntegerField(null=True, blank=True)
+    connector = models.CharField(
+        max_length=16, choices=TRANSCEIVER_CONNECTOR_CHOICES, blank=True,
+        default="", db_default="",
+    )
+    # The 3D part to draw in the port, set by hand; else the accessory type
+    # whose ``parts`` names ``part_id`` (api.port_plugs).
+    accessory_type = models.ForeignKey(
+        "AccessoryType", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="inventory_items",
+    )
 
     class Meta:
         unique_together = ("device", "name")
         ordering = [natural("name")]
+        constraints = [
+            # Exactly one home: a device, or a stock place (a site, maybe a
+            # location there) - never both, never neither.
+            models.CheckConstraint(
+                condition=(
+                    models.Q(device__isnull=False, site__isnull=True,
+                             location__isnull=True)
+                    | models.Q(device__isnull=True, site__isnull=False)
+                ),
+                name="inventoryitem_one_home",
+            ),
+        ]
 
     def __str__(self) -> str:
-        return f"{self.device.name}:{self.name}"
+        if self.device_id:
+            return f"{self.device.name}:{self.name}"
+        if self.site_id:
+            return f"{self.site.name}:{self.name}"
+        return self.name
+
+    @property
+    def owner_tenant_id(self):
+        """The tenant the item belongs to: its device's, else its site's."""
+        if self.device_id:
+            return self.device.tenant_id
+        if self.site_id:
+            return self.site.tenant_id
+        return None
+
+    @property
+    def in_stock(self) -> bool:
+        return self.device_id is None
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+
+        super().clean()
+        errors = home_errors(self)
+        errors.update(transceiver_link_errors(self))
+        if errors:
+            raise ValidationError(errors)
+
+
+def home_errors(item) -> dict[str, str]:
+    """Why ``item`` has no valid home (``{field: message}``, empty when it
+    has one): a device, or a site with maybe a location of that site."""
+    errors: dict[str, str] = {}
+    if item.device_id and (item.site_id or item.location_id):
+        errors["site"] = "An item on a device has no stock place."
+    elif not item.device_id and not item.site_id:
+        errors["site"] = "Pick a device, or a site to keep it in stock."
+    elif item.location_id and item.location.site_id != item.site_id:
+        errors["location"] = "Pick a location at this site."
+    if not item.device_id and item.interface_id:
+        errors["interface"] = "An item in stock sits in no port."
+    if item.parent_id:
+        parent = item.parent
+        same = (parent.device_id == item.device_id if item.device_id
+                else parent.device_id is None and parent.site_id == item.site_id
+                and parent.location_id == item.location_id)
+        if not same:
+            errors["parent"] = ("Pick a part on the same device." if item.device_id
+                                else "Pick a part in the same place.")
+    return errors
+
+
+def transceiver_link_errors(item) -> dict[str, str]:
+    """Why ``item`` can't sit in its ``interface`` / take its
+    ``accessory_type`` (``{field: message}``, empty when it can). Shared by
+    the API serializer and ``clean()`` (imports)."""
+    errors: dict[str, str] = {}
+    iface = item.interface if item.interface_id else None
+    if iface is not None:
+        if item.kind != "transceiver":
+            errors["interface"] = "Only a transceiver sits in a port."
+        elif item.device_id is None or iface.device_id != item.device_id:
+            errors["interface"] = "Pick a port on the same device."
+        elif iface.type not in PLUGGABLE_INTERFACE_TYPES:
+            errors["interface"] = "This port takes no transceiver."
+        else:
+            held = InventoryItem.objects.filter(interface_id=iface.pk)
+            if item.pk is not None:
+                held = held.exclude(pk=item.pk)
+            other = held.only("name").first()
+            if other is not None:
+                errors["interface"] = f"{other.name} already sits in this port."
+    if item.accessory_type_id:
+        acc = item.accessory_type
+        tenant_id = item.owner_tenant_id
+        if acc.tenant_id != tenant_id:
+            errors["accessory_type"] = "Pick a part in the current tenant."
+    return errors
 
 
 class DeviceBay(TimestampedModel, CustomFieldsMixin, TaggableMixin):
@@ -3765,6 +5369,10 @@ class ModuleBay(TimestampedModel, CustomFieldsMixin, TaggableMixin):
         Device, on_delete=models.CASCADE, related_name="module_bays"
     )
     name = models.CharField(max_length=64)
+    label = models.CharField(
+        max_length=64, blank=True, default="", db_default="",
+        help_text="What the hardware prints on the bay (a drive slot's number).",
+    )
     position = models.CharField(
         max_length=32, blank=True, default="",
         help_text="Value {module} resolves to in installed port names.",
@@ -3781,8 +5389,9 @@ class ModuleBay(TimestampedModel, CustomFieldsMixin, TaggableMixin):
 
 class Module(TimestampedModel, CustomFieldsMixin, TaggableMixin):
     """A module type installed in a device's bay. Creating one stamps the
-    module type's interfaces onto the host device ({module} → bay position);
-    deleting it removes them again. Tenant scope inherited via device."""
+    module type's interfaces and power ports onto the host device ({module}
+    → bay position); deleting it removes them again. Tenant scope inherited
+    via device."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     device = models.ForeignKey(
@@ -3793,6 +5402,12 @@ class Module(TimestampedModel, CustomFieldsMixin, TaggableMixin):
     )
     module_type = models.ForeignKey(
         ModuleType, on_delete=models.PROTECT, related_name="modules"
+    )
+    # Lifecycle and health of this unit (active, failed, …); drives the
+    # module's status LEDs (api.led_state). Null reads as its device's.
+    status = models.ForeignKey(
+        "Status", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="modules",
     )
     serial_number = models.CharField(max_length=255, blank=True, default="")
     asset_tag = models.CharField(max_length=128, blank=True, default="")
@@ -3892,6 +5507,18 @@ class PowerPort(TimestampedModel, CustomFieldsMixin, TaggableMixin):
     device = models.ForeignKey(
         Device, on_delete=models.CASCADE, related_name="power_ports"
     )
+    # The installed module (a PSU) that created or adopted this inlet; null
+    # for the device's own. Set only by install/reinstall, as on Interface.
+    module = models.ForeignKey(
+        "Module", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="power_ports", editable=False,
+        help_text="Installed module that created this power port; null for "
+                  "the device's own power ports.",
+    )
+    module_template = models.ForeignKey(
+        "ModulePowerPortTemplate", on_delete=models.SET_NULL, null=True,
+        blank=True, related_name="+", editable=False,
+    )
     name = models.CharField(max_length=64)
     type = models.CharField(
         max_length=32, blank=True, default="", choices=POWER_PORT_TYPE_CHOICES
@@ -3973,6 +5600,15 @@ class Cable(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     length_unit = models.CharField(
         max_length=2, choices=LENGTH_UNITS, default="m", blank=True
     )
+    # Where ``length`` came from: "" is a length a person entered (or
+    # imported), "computed" one a floor-plan route worked out. A route only
+    # fills a blank or computed length unless asked to replace it, and an
+    # edit of the length through the API or a form makes it "" again.
+    LENGTH_SOURCES = [("", "Entered"), ("computed", "Computed")]
+    length_source = models.CharField(
+        max_length=16, choices=LENGTH_SOURCES, blank=True, default="",
+        db_default="",
+    )
     color = models.CharField(
         max_length=7, blank=True, default="",
         help_text="Optional 7-char hex - the physical cable's color.",
@@ -3992,6 +5628,25 @@ class Cable(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     # {"7": {"label": "Cust-A pri", "status": "in-use"}}. Colours are DERIVED
     # from position + the tenant's palette, never stored. No entry = un-annotated.
     strands = models.JSONField(default=dict, blank=True)
+    #: The Proxmox SDN VNet this cable is, for a cable between two VM-backed
+    #: devices: at most 8 characters, a lowercase letter then letters and
+    #: digits. Read by a source's network plan; Danbyte never creates it.
+    pve_vnet = models.CharField(
+        max_length=8, blank=True, default="", db_default="",
+        validators=[validate_pve_vnet],
+        help_text="Proxmox SDN VNet id, e.g. c0042.",
+    )
+    #: A cable a stack's auto-connect made and manages (api.stack_cables):
+    #: ``stack`` (the data ring) or ``stack-power``, with the stack. Any edit
+    #: through the API clears both - the cable is then an ordinary one.
+    AUTO_SOURCES = [("", "None"), ("stack", "Stack ring"), ("stack-power", "StackPower ring")]
+    auto_source = models.CharField(
+        max_length=16, blank=True, default="", db_default="", choices=AUTO_SOURCES,
+    )
+    auto_chassis = models.ForeignKey(
+        "VirtualChassis", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="auto_cables",
+    )
 
     class Meta:
         ordering = ["-created_at"]
@@ -4629,6 +6284,22 @@ class VirtualMachine(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMi
     disk_gb = models.PositiveIntegerField(
         null=True, blank=True, help_text="Disk in GB."
     )
+    # The software version running (#395), compared with the platform's
+    # target_version. Typed by hand or filled by an integration; seen_at is
+    # set only by an integration, so a hand-typed value is never overwritten.
+    # The source says which one wrote it (#451).
+    software_version = models.CharField(max_length=64, blank=True, default="", db_default="")
+    software_version_seen_at = models.DateTimeField(null=True, blank=True, editable=False)
+    software_version_source = models.CharField(
+        max_length=16, choices=SOFTWARE_VERSION_SOURCES, blank=True, default="",
+        db_default="", editable=False,
+    )
+    #: Never contacted by built-in discovery (#451 decision 9), whatever a
+    #: profile's scope says. Deny subnets apply on top.
+    scan_exempt = models.BooleanField(
+        "exempt from discovery", default=False, db_default=False,
+        help_text="Built-in discovery never contacts it.",
+    )
     primary_ip = models.ForeignKey(
         IPAddress,
         on_delete=models.SET_NULL,
@@ -4637,14 +6308,61 @@ class VirtualMachine(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMi
         related_name="primary_ip_for_vms",
     )
     description = models.TextField(blank=True)
+    #: PRTG registration for this VM (see ``PRTG_SYNC_CHOICES``).
+    prtg_sync = models.CharField(
+        max_length=8, choices=PRTG_SYNC_CHOICES, default="inherit", db_default="inherit",
+    )
+    #: What PRTG polls instead of the primary address (see Device.prtg_host).
+    prtg_host = models.CharField(max_length=255, blank=True, default="", db_default="")
+
+    # ─── Intent: the VM as Danbyte wants it built ────────────────────────
+    #: Danbyte holds the intent for this VM. Virtualization sync then diffs
+    #: the hypervisor against it and queues drift, but never overwrites these
+    #: fields, never deletes the VM and never prunes its NICs or disks - see
+    #: integrations/virt_sync.py. A rebuild script reads it from the API.
+    intended = models.BooleanField(default=False, db_default=False)
+    #: The Device this VM *is* (a virtual router modelled as a Device), as
+    #: opposed to ``device``, the host it runs on. Same tenant, never the
+    #: VM's own host; one VM per device.
+    represents_device = models.OneToOneField(
+        Device, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="backing_vm",
+    )
+    #: The hypervisor id to build it with (Proxmox VMID). Unique per cluster.
+    vmid = models.PositiveIntegerField(null=True, blank=True)
+    #: ``host``, ``x86-64-v2-AES``, … - passed to the runner as written.
+    cpu_type = models.CharField(max_length=64, blank=True, default="", db_default="")
+    #: Optional; ``vcpus`` stays the total.
+    sockets = models.PositiveSmallIntegerField(null=True, blank=True)
+    #: A template VMID or name, or a cloud-image volume. Free text: the
+    #: runner interprets it.
+    image = models.CharField(max_length=255, blank=True, default="", db_default="")
+    #: Default storage for disks that name none.
+    storage = models.CharField(max_length=128, blank=True, default="", db_default="")
+    #: The long tail (machine, bios, agent, onboot). Passed through, never
+    #: diffed.
+    hypervisor_options = models.JSONField(default=dict, blank=True, db_default={})
+    # Per-VM config-context data, merged last (see Device.local_context_data).
+    local_context_data = models.JSONField(
+        null=True, blank=True, default=None,
+        validators=[validate_context_object],
+        help_text="Config-context data for this virtual machine only, merged "
+                  "last over every matching config context.",
+    )
 
     class Meta:
         ordering = ["name"]
         constraints = [
             models.UniqueConstraint(
                 fields=["tenant", "name"], name="uniq_vm_tenant_name"
-            )
+            ),
+            models.UniqueConstraint(
+                fields=["cluster", "vmid"], condition=models.Q(vmid__isnull=False),
+                name="uniq_vm_cluster_vmid",
+            ),
         ]
+        # The list's natural name order within a tenant, as on devices (#480).
+        indexes = [models.Index("tenant", natural("name"), name="vm_tenant_natname_idx")]
 
     def __str__(self) -> str:
         return self.name
@@ -4697,6 +6415,20 @@ class VMInterface(TimestampedModel, CustomFieldsMixin, TaggableMixin):
     def save(self, *args, **kwargs):
         self.speed = normalize_speed(self.speed)
         super().save(*args, **kwargs)
+    # ─── Build: how the hypervisor attaches the NIC ──────────────────────
+    MODEL_CHOICES = [
+        ("virtio", "VirtIO"), ("e1000", "E1000"), ("e1000e", "E1000E"),
+        ("vmxnet3", "VMXNET3"), ("rtl8139", "RTL8139"),
+    ]
+    #: Proxmox ``netN``: the NIC's slot. Unique per VM when set.
+    index = models.PositiveSmallIntegerField(null=True, blank=True)
+    model = models.CharField(
+        max_length=16, blank=True, default="", db_default="", choices=MODEL_CHOICES,
+    )
+    #: The SDN VNet or Linux bridge. Free text: VirtNetwork rows are sync-owned.
+    bridge = models.CharField(max_length=128, blank=True, default="", db_default="")
+    #: The hypervisor firewall flag; null = not stated.
+    firewall = models.BooleanField(null=True, blank=True)
     #: Created by a hypervisor sync, mirroring VirtualDisk.created_disk. Without
     #: it the sync cannot tell its own rows from the operator's, so it could
     #: never remove a stale NIC without risking one somebody added by hand.
@@ -4734,7 +6466,17 @@ class VMInterface(TimestampedModel, CustomFieldsMixin, TaggableMixin):
         constraints = [
             models.UniqueConstraint(
                 fields=["vm", "name"], name="uniq_vminterface_vm_name"
-            )
+            ),
+            models.UniqueConstraint(
+                fields=["vm", "index"], condition=models.Q(index__isnull=False),
+                name="uniq_vminterface_vm_index",
+            ),
+        ]
+        indexes = [
+            # The MAC list's key (#527): its summary rows are matched to
+            # the rows carrying a MAC by it.
+            models.Index(Lower(Trim("mac_address")), condition=~models.Q(mac_address=""),
+                         name="vmiface_mac_key_idx"),
         ]
 
     def __str__(self) -> str:
@@ -4796,6 +6538,7 @@ class VirtualSwitch(TimestampedModel):
         ("linux-bridge", "Linux bridge"),
         ("ovs", "Open vSwitch"),
         ("bond", "Bond"),
+        ("sdn-zone", "SDN zone"),
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -4936,6 +6679,220 @@ class DeviceTypeImportRun(TimestampedModel):
         return f"{self.source_url} ({self.status})"
 
 
+class ModelPack(TimestampedModel):
+    """A 3D model pack brought in through Settings → Device library
+    (api.model_pack_install, docs/dcim/model-packs.md).
+
+    One row per upload or download: it is checked (the pack checker plus a
+    dry-run import) and only then installed, both off the RQ ``low`` queue.
+    The row is the run and, once installed, the record of what the pack
+    changed. Installing a newer copy of the same pack marks the older row
+    ``replaced``; the device and module types stay with the tenant either
+    way, so forgetting a pack removes only this record.
+
+    A bundle (api.model_pack_bundle) is one row of ``kind`` bundle for the
+    run; each pack installed from it gets its own pack row, with the bundle
+    it came from in ``bundle`` and ``bundle_*``."""
+
+    STATUS_CHOICES = [
+        ("checking", "Checking"),
+        ("checked", "Checked"),
+        ("refused", "Refused"),
+        ("installing", "Installing"),
+        ("installed", "Installed"),
+        ("failed", "Failed"),
+        ("replaced", "Replaced"),
+    ]
+    SOURCE_CHOICES = [("upload", "Upload"), ("url", "URL")]
+    KIND_CHOICES = [("pack", "Pack"), ("bundle", "Bundle")]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="model_packs")
+    #: A pack, or a bundle of packs (its run: check, install, report).
+    kind = models.CharField(max_length=8, choices=KIND_CHOICES, default="pack",
+                            db_default="pack")
+    #: pack.yaml ``id``, ``name``, ``version``, ``license`` and ``author``.
+    slug = models.CharField(max_length=100, blank=True, default="")
+    name = models.CharField(max_length=200, blank=True, default="")
+    version = models.CharField(max_length=50, blank=True, default="")
+    license = models.CharField(max_length=100, blank=True, default="")
+    author = models.CharField(max_length=200, blank=True, default="")
+    source = models.CharField(max_length=8, choices=SOURCE_CHOICES, default="upload")
+    source_url = models.CharField(max_length=1024, blank=True, default="")
+    filename = models.CharField(max_length=255, blank=True, default="")
+    #: SHA-256 of the archive as received, and its size in bytes.
+    sha256 = models.CharField(max_length=64, blank=True, default="")
+    size = models.BigIntegerField(default=0)
+    #: The archive's files: [{"path": …, "size": n}, …].
+    files = models.JSONField(default=list, blank=True)
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default="checking")
+    #: Live progress of the current step: {"phase": …, "done": n, "total": n}.
+    progress = models.JSONField(default=dict, blank=True)
+    #: The check: {"check": <pack checker report>, "import": <dry run>}.
+    report = models.JSONField(default=dict, blank=True)
+    #: The install: {"created": n, "matched": n, "errors": n, "types": [...]}.
+    result = models.JSONField(default=dict, blank=True)
+    replace_photos = models.BooleanField(default=False)
+    #: Update from pack: the pack's templates and lifecycle replace what was
+    #: changed here (api.model_pack_update).
+    overwrite = models.BooleanField(default=False, db_default=False)
+    #: Install by itself once the check finds nothing to review (the setup
+    #: wizard's packs, api.model_pack_install.auto_review).
+    auto_install = models.BooleanField(default=False, db_default=False)
+    #: pack.yaml ``requires``: the ids of the packs this one needs.
+    requires = models.JSONField(default=list, blank=True, db_default=[])
+    #: A pack installed from a bundle: the bundle's run, and its
+    #: bundle.yaml ``id``, ``name`` and ``version`` (kept when the run is
+    #: forgotten).
+    bundle = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="bundle_packs",
+    )
+    bundle_slug = models.CharField(max_length=100, blank=True, default="", db_default="")
+    bundle_name = models.CharField(max_length=200, blank=True, default="", db_default="")
+    bundle_version = models.CharField(max_length=50, blank=True, default="", db_default="")
+    error = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey(
+        "auth.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    installed_at = models.DateTimeField(null=True, blank=True)
+    installed_by = models.ForeignKey(
+        "auth.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["tenant", "slug", "-created_at"])]
+
+    def __str__(self) -> str:
+        label = self.name or self.slug or self.filename or str(self.id)
+        return f"{label} {self.version}".strip()
+
+
+#: What an accessory is (export spec §13): a cable plug, a transceiver
+#: (with its connector seated) or a power cord's plug.
+ACCESSORY_KIND_CHOICES = [
+    ("plug", "Plug"), ("transceiver", "Transceiver"), ("cord", "Cord"),
+    ("blanking", "Blanking panel"), ("cable-manager", "Cable manager"),
+    ("shelf", "Shelf"),
+]
+
+
+class AccessoryType(TimestampedModel):
+    """A part Danbyte seats in a cabled port on a 3D model - an RJ45 plug,
+    an SFP with its LC connector, a DAC head, a power cord (api.port_plugs,
+    docs/dcim/model-packs.md → Accessory types). Comes with a model pack
+    (``accessory-types/<Vendor>/<NAME>.yaml``) and is tenant-wide like
+    module types; a port takes the part whose ``fits`` names its type."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="accessory_types"
+    )
+    vendor = models.CharField(max_length=100, blank=True, default="")
+    name = models.CharField(max_length=100)
+    kind = models.CharField(max_length=16, choices=ACCESSORY_KIND_CHOICES, default="plug")
+    connector = models.CharField(
+        max_length=32, blank=True, default="",
+        help_text="The connector it ends in: rj45, lc, mpo, dac, iec-c13, usb-mini-b…",
+    )
+    fits = models.JSONField(
+        default=list, blank=True,
+        help_text="The interface, console port and power port type slugs it plugs into.",
+    )
+    # A real transceiver's vendor part numbers (``parts:`` in the pack), its
+    # standard and wavelength (export spec §13). A recorded transceiver
+    # whose part ID one of these names draws this part (api.port_plugs).
+    parts = models.JSONField(
+        default=list, blank=True, db_default=models.Value([], models.JSONField()),
+        help_text="The vendor part numbers this model stands for.",
+    )
+    standard = models.CharField(max_length=64, blank=True, default="", db_default="")
+    wavelength_nm = models.PositiveIntegerField(null=True, blank=True)
+    reach_m = models.PositiveIntegerField(null=True, blank=True)
+    # A cord's run (``cable:`` in the pack, export spec §13 v1.9):
+    # {profile: zipcord | round, jacket_mm, pitch_mm, min_bend_mm}, or null.
+    # Danbyte draws the cable from the part's ``cable`` empty with it.
+    cable = models.JSONField(null=True, blank=True, default=None)
+    # A rack part's height (blanking panels, cable managers, shelves; the
+    # export spec §14).
+    u_height = models.PositiveSmallIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(10)],
+    )
+    # A cable manager's inner channel ({kind, inner_w_mm, inner_d_mm}) from
+    # its model's ``path`` empty (api.rack_pathways.manager_pathway); a 0U
+    # one (no ``u_height``) is a vertical manager a rack's pathway can be.
+    pathway = models.JSONField(null=True, blank=True, default=None)
+    model_3d = models.FileField(
+        upload_to=device_model_path, blank=True, null=True, max_length=255,
+        help_text="The part's 3D model (binary glTF, .glb).",
+    )
+    # The pack that brought it: {name, version}.
+    pack_import = models.JSONField(null=True, blank=True, default=None, editable=False)
+    # The fields changed by hand since (``fits``, ``parts``, ``standard``,
+    # ``wavelength_nm``, ``reach_m``, ``cable``, ``model``): a pack re-import
+    # keeps them (api.port_plugs.apply_accessory).
+    hand_edited = models.JSONField(
+        default=list, blank=True, db_default=models.Value([], models.JSONField()),
+    )
+
+    class Meta:
+        ordering = ["vendor", "name"]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "vendor", "name"],
+                                    name="api_accessorytype_unique_name"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.vendor} {self.name}".strip()
+
+
+class PortPart(TimestampedModel):
+    """A port as a 3D part - an RJ45 jack, an SFP cage, an LC adapter, an
+    IEC inlet - that generated models place at every port of the types it
+    stands for (api.port_parts, docs/dcim/model-packs.md → Port parts).
+    Comes with a model pack (``port-parts/index.yaml``) and is tenant-wide
+    like accessory types; matched by name on re-import."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="port_parts")
+    name = models.CharField(max_length=64)
+    # The cut-out the face needs, [w, h] mm; how deep it runs behind the
+    # face; the usual centre-to-centre spacing when ganged, [x, y] mm.
+    opening_mm = models.JSONField(default=list)
+    depth_mm = models.FloatField(default=0.0)
+    pitch_mm = models.JSONField(default=list)
+    # Where a plug or transceiver seats, [z, y] mm from the opening's centre
+    # (z out of the face), or null: on the face plane.
+    seat_mm = models.JSONField(null=True, blank=True, default=None)
+    # The interface, console, power and patch port type slugs it stands for.
+    port_types = models.JSONField(default=list, blank=True)
+    # Its ``led:`` node names and its ``cover:`` nodes (a fibre adapter's
+    # dust caps, hidden while a plug is seated).
+    leds = models.JSONField(default=list, blank=True)
+    covers = models.JSONField(default=list, blank=True)
+    comments = models.TextField(blank=True, default="")
+    sha256 = models.CharField(max_length=64, blank=True, default="")
+    triangles = models.PositiveIntegerField(default=0)
+    # Its model's bounding box in its own frame, [[x, y, z], [x, y, z]] m.
+    box = models.JSONField(null=True, blank=True, default=None)
+    model_3d = models.FileField(
+        upload_to=device_model_path, blank=True, null=True, max_length=255,
+        help_text="The part's 3D model (binary glTF, .glb).",
+    )
+    # The pack that brought it: {pack: {name, version, id}, file}.
+    pack_import = models.JSONField(null=True, blank=True, default=None, editable=False)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "name"],
+                                    name="api_portpart_unique_name"),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
 class TopologyView(NumIdMixin, TimestampedModel):
     """A saved topology-map view: the filter set plus hand-tuned node
     positions, so a curated diagram survives reloads and re-layouts."""
@@ -4965,6 +6922,49 @@ def weight_kg(value, unit) -> float | None:
     if value is None or unit not in WEIGHT_TO_KG:
         return None
     return float(value) * WEIGHT_TO_KG[unit]
+
+
+class RackKit(TimestampedModel):
+    """A kit of parts the 3D room builds racks from (api.rack_kits, the
+    export spec §14): posts repeated per unit, beams and panels stretched to
+    the rack's size, doors, roof and base variants. Comes with a model pack
+    (``rack-kits/<Vendor>/<NAME>/kit.yaml``) and is tenant-wide like
+    accessory types; rack types and racks point at one by ``kit``."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="rack_kits")
+    vendor = models.CharField(max_length=100, blank=True, default="")
+    name = models.CharField(max_length=100)
+    frame = models.CharField(max_length=16, choices=FRAME_CHOICES, default="cabinet")
+    widths_mm = models.JSONField(default=list, blank=True)
+    depths_mm = models.JSONField(default=list, blank=True)
+    # {name: "#rrggbb"}: the base colours the FRAME material may take.
+    colours = models.JSONField(default=dict, blank=True)
+    # What the kit's model holds, read at import: {name: {stretch, ref_mm}}.
+    parts = models.JSONField(default=dict, blank=True)
+    # Its pathways, entries and 0U channels (api.rack_pathways.scan_pathways),
+    # read at import; null for a kit imported before Danbyte read them.
+    pathways = models.JSONField(null=True, blank=True, default=None)
+    model_3d = models.FileField(
+        upload_to=device_model_path, blank=True, null=True, max_length=255,
+        help_text="Every part of the kit, as named objects (.glb).",
+    )
+    model_3d_far = models.FileField(
+        upload_to=device_model_path, blank=True, null=True, max_length=255,
+        help_text="The far-off box (.glb).",
+    )
+    # The pack that brought it: {pack: {name, version}, file, far, triangles}.
+    pack_import = models.JSONField(null=True, blank=True, default=None, editable=False)
+
+    class Meta:
+        ordering = ["vendor", "name"]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "vendor", "name"],
+                                    name="api_rackkit_unique_name"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.vendor} {self.name}".strip()
 
 
 class Rack(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
@@ -5002,6 +7002,10 @@ class Rack(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         related_name="racks",
         help_text="Physical location within the site (building / floor / room).",
     )
+    room = models.ForeignKey(
+        "Room", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="racks",
+    )
     width = models.PositiveSmallIntegerField(
         choices=WIDTH_CHOICES, default=19, help_text="Rail-to-rail width, inches."
     )
@@ -5013,6 +7017,28 @@ class Rack(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     max_weight_unit = models.CharField(
         max_length=8, choices=DeviceType.WEIGHT_UNIT_CHOICES,
         blank=True, default="",
+    )
+    # A power budget: what the rack may draw (a cooling or contract limit),
+    # whatever its feeds could deliver. When set, rack capacity measures
+    # demand against it (api.capacity.rack_power).
+    max_power_w = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="Power budget in watts. When set, demand is measured "
+        "against it instead of the feeds.",
+    )
+    # What the rack's cooling takes and how much heat it removes (#434): the
+    # capability decides which hardware may be placed in it (api.cooling),
+    # the capacity is what its heat load is measured against
+    # (api.capacity.rack_cooling).
+    cooling_capability = models.CharField(
+        max_length=16, choices=COOLING_CAPABILITY_CHOICES, blank=True,
+        default="", db_default="",
+        help_text="What the rack's cooling takes. Blank: not recorded, so "
+        "nothing is checked.",
+    )
+    cooling_capacity_w = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="Heat the rack's cooling removes, in watts.",
     )
     u_height = models.PositiveSmallIntegerField(
         default=42, help_text="Height in rack units (U)."
@@ -5036,6 +7062,29 @@ class Rack(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         validators=[MinValueValidator(100), MaxValueValidator(3000)],
         help_text="Cabinet outer depth in millimetres (blank = 1000).",
     )
+    # The Look (api.rack_look): null takes the rack type's.
+    frame = models.CharField(max_length=16, choices=FRAME_CHOICES, null=True, blank=True)
+    rail_depth_mm = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        validators=[MinValueValidator(100), MaxValueValidator(2000)],
+        help_text="Front to rear rail distance in millimetres.",
+    )
+    front_door = models.CharField(max_length=16, choices=DOOR_CHOICES, null=True, blank=True)
+    rear_door = models.CharField(max_length=16, choices=DOOR_CHOICES, null=True, blank=True)
+    hinge = models.CharField(max_length=5, choices=HINGE_CHOICES, null=True, blank=True)
+    side_panels = models.BooleanField(null=True, blank=True)
+    top = models.CharField(max_length=8, choices=TOP_CHOICES, null=True, blank=True)
+    base = models.CharField(max_length=8, choices=BASE_CHOICES, null=True, blank=True)
+    colour = models.CharField(max_length=16, null=True, blank=True,
+                              validators=[validate_rack_colour])
+    kit = models.ForeignKey(
+        "RackKit", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="racks",
+    )
+    blanking_fill = models.BooleanField(
+        null=True, blank=True,
+        help_text="Draw blanking panels in empty units (3D only, never counted).",
+    )
     description = models.TextField(blank=True)
 
     class Meta:
@@ -5048,6 +7097,11 @@ class Rack(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
 
     def __str__(self) -> str:
         return self.name
+
+    def clean(self):
+        from .rooms import clean_room
+
+        clean_room(self)
 
 
 class RackType(NumIdMixin, TimestampedModel, TaggableMixin):
@@ -5097,7 +7151,54 @@ class RackType(NumIdMixin, TimestampedModel, TaggableMixin):
         max_length=8, choices=DeviceType.WEIGHT_UNIT_CHOICES,
         blank=True, default="",
     )
+    # The power budget and cooling a rack of this model starts with
+    # (Rack.max_power_w, Rack.cooling_capability, Rack.cooling_capacity_w).
+    max_power_w = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="Power budget in watts a rack of this model starts with.",
+    )
+    cooling_capability = models.CharField(
+        max_length=16, choices=COOLING_CAPABILITY_CHOICES, blank=True,
+        default="", db_default="",
+        help_text="What the cooling of this model takes.",
+    )
+    cooling_capacity_w = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="Heat the cooling of this model removes, in watts.",
+    )
+    # The Look (api.rack_look): what a rack of this model is drawn as.
+    frame = models.CharField(max_length=16, choices=FRAME_CHOICES, default="cabinet",
+                             db_default="cabinet")
+    rail_depth_mm = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        validators=[MinValueValidator(100), MaxValueValidator(2000)],
+        help_text="Front to rear rail distance in millimetres (blank = derived).",
+    )
+    front_door = models.CharField(max_length=16, choices=DOOR_CHOICES,
+                                  default="perforated", db_default="perforated")
+    rear_door = models.CharField(max_length=16, choices=DOOR_CHOICES,
+                                 default="split-perforated", db_default="split-perforated")
+    hinge = models.CharField(max_length=5, choices=HINGE_CHOICES, default="left",
+                             db_default="left")
+    side_panels = models.BooleanField(default=True, db_default=True)
+    top = models.CharField(max_length=8, choices=TOP_CHOICES, default="vented",
+                           db_default="vented")
+    base = models.CharField(max_length=8, choices=BASE_CHOICES, default="plinth",
+                            db_default="plinth")
+    colour = models.CharField(max_length=16, default="black", db_default="black",
+                              validators=[validate_rack_colour])
+    kit = models.ForeignKey(
+        "RackKit", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="rack_types",
+    )
+    blanking_fill = models.BooleanField(
+        default=False, db_default=False,
+        help_text="Draw blanking panels in empty units (3D only, never counted).",
+    )
     description = models.TextField(blank=True)
+    # The last model-pack import's meta block and the description it set
+    # (api.model_pack_update).
+    pack_state = models.JSONField(null=True, blank=True, default=None, editable=False)
 
     class Meta:
         ordering = ["name"]
@@ -5164,6 +7265,162 @@ class RackTypeAccessory(TimestampedModel):
             return self.rack_type.tenant_id
         except ObjectDoesNotExist:
             return None
+
+
+class RackPathway(TimestampedModel):
+    """A cable pathway of a rack or a rack type (api.rack_pathways,
+    docs/dcim/racks.md → Pathways): a vertical manager or channel, a
+    horizontal manager, a cable entry or a 0U channel.
+
+    With a ``key`` it overlays the pathway of that key the rack inherits
+    (from its kit, its frame's defaults or its type): its set fields replace
+    the inherited ones, blank and null inherit, and ``hidden`` hides or
+    shows it. Without one it is a pathway of its own. Exactly one of
+    ``rack`` and ``rack_type`` is set."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="rack_pathways")
+    rack = models.ForeignKey(
+        "Rack", on_delete=models.CASCADE, null=True, blank=True, related_name="pathways",
+    )
+    rack_type = models.ForeignKey(
+        RackType, on_delete=models.CASCADE, null=True, blank=True, related_name="pathways",
+    )
+    key = models.CharField(
+        max_length=100, blank=True, default="",
+        help_text="The inherited pathway this row changes; blank for one of its own.",
+    )
+    kind = models.CharField(max_length=12, choices=PATHWAY_KIND_CHOICES, blank=True, default="")
+    subkind = models.CharField(max_length=8, choices=PATHWAY_SUBKIND_CHOICES, blank=True,
+                               default="")
+    side = models.CharField(max_length=5, choices=PATHWAY_SIDE_CHOICES, blank=True, default="")
+    face = models.CharField(max_length=5, choices=PATHWAY_FACE_CHOICES, blank=True, default="")
+    surface = models.CharField(max_length=6, choices=PATHWAY_SURFACE_CHOICES, blank=True,
+                               default="", help_text="Where an entry is.")
+    u_from = models.PositiveSmallIntegerField(null=True, blank=True)
+    u_to = models.PositiveSmallIntegerField(null=True, blank=True)
+    offset_mm = models.PositiveSmallIntegerField(
+        null=True, blank=True, validators=[MaxValueValidator(500)],
+        help_text="A 0U channel's lower end above its first unit.",
+    )
+    depth_mm = models.PositiveSmallIntegerField(
+        null=True, blank=True, validators=[MaxValueValidator(3000)],
+        help_text="A 0U channel's distance behind the front rail.",
+    )
+    x_mm = models.SmallIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(-1500), MaxValueValidator(1500)],
+        help_text="An entry's centre right of the rack's centre, seen from the front.",
+    )
+    y_mm = models.PositiveSmallIntegerField(
+        null=True, blank=True, validators=[MaxValueValidator(3000)],
+        help_text="An entry's centre behind the rack's front.",
+    )
+    inner_w_mm = models.PositiveSmallIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(2000)],
+        help_text="Inner width, or an entry's opening width.",
+    )
+    inner_d_mm = models.PositiveSmallIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(2000)],
+        help_text="Inner depth, or an entry's opening height.",
+    )
+    fill_limit_pct = models.PositiveSmallIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(100)],
+        help_text="The usable share of the cross-section. Blank: 40 %.",
+    )
+    accessory_type = models.ForeignKey(
+        AccessoryType, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+        help_text="The cable manager model it is.",
+    )
+    device = models.ForeignKey(
+        "Device", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+        help_text="A horizontal manager's device in its units.",
+    )
+    name = models.CharField(max_length=64, blank=True, default="")
+    description = models.TextField(blank=True, default="")
+    hidden = models.BooleanField(
+        null=True, blank=True,
+        help_text="Hide (true) or show (false) the inherited pathway; null inherits.",
+    )
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=(models.Q(rack__isnull=False, rack_type__isnull=True)
+                           | models.Q(rack__isnull=True, rack_type__isnull=False)),
+                name="rackpathway_one_owner",
+            ),
+            models.UniqueConstraint(
+                fields=["rack", "key"], condition=~models.Q(key=""),
+                name="rackpathway_rack_key",
+            ),
+            models.UniqueConstraint(
+                fields=["rack_type", "key"], condition=~models.Q(key=""),
+                name="rackpathway_type_key",
+            ),
+            models.CheckConstraint(
+                condition=(models.Q(u_from__isnull=True) | models.Q(u_to__isnull=True)
+                           | models.Q(u_to__gte=models.F("u_from"))),
+                name="rackpathway_units_order",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        owner = self.rack if self.rack_id else self.rack_type
+        return f"{owner}: {self.name or self.key or self.kind}"
+
+
+class CableWay(TimestampedModel):
+    """A cable's way through one rack (api.cable_ways, docs/dcim/racks.md →
+    Cable ways): the ordered pathway hops from its port to the rack's entry
+    (``exit`` top / bottom / side) or, for both ends in one rack, to the far
+    port (``exit`` port). One per cable and rack.
+
+    ``hops`` is ``[{"pathway": <RackPathway id>, "key", "kind", "enter_u",
+    "leave_u"}]``: every hop names a real row of the rack (``pin`` makes one
+    for an inherited pathway), and its key, so a reset overlay still
+    resolves. ``points`` is the way's polyline in the rack's own millimetres
+    (x right of centre seen from the front, y behind the front, z above the
+    floor) and ``length_mm`` its in-rack length.
+
+    ``state``: *proposed* (worked out, not yet accepted; never counted),
+    *recorded*, or *dismissed* (no way here, don't propose one). ``source``:
+    *auto* (from the proposal engine) or *manual* (someone set the hops);
+    an auto way is replaced when the cable's ends change, a manual one
+    never is."""
+
+    END_CHOICES = [("A", "A"), ("B", "B"), ("AB", "Both")]
+    STATE_CHOICES = [("proposed", "Proposed"), ("recorded", "Recorded"),
+                     ("dismissed", "Dismissed")]
+    SOURCE_CHOICES = [("auto", "Automatic"), ("manual", "Manual")]
+    EXIT_CHOICES = [("port", "Far port"), ("top", "Roof"), ("bottom", "Floor"),
+                    ("side", "Side panel")]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="cable_ways")
+    cable = models.ForeignKey(Cable, on_delete=models.CASCADE, related_name="ways")
+    rack = models.ForeignKey("Rack", on_delete=models.CASCADE, related_name="cable_ways")
+    end = models.CharField(max_length=2, choices=END_CHOICES)
+    state = models.CharField(max_length=10, choices=STATE_CHOICES, default="recorded")
+    source = models.CharField(max_length=6, choices=SOURCE_CHOICES, default="manual")
+    exit = models.CharField(max_length=6, choices=EXIT_CHOICES, blank=True, default="")
+    hops = models.JSONField(default=list, blank=True)
+    points = models.JSONField(default=list, blank=True)
+    length_mm = models.PositiveIntegerField(null=True, blank=True)
+    reasons = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        ordering = ["cable", "end", "created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["cable", "rack"], name="cableway_one_per_rack"),
+        ]
+        indexes = [models.Index(fields=["rack", "state"])]
+
+    def __str__(self) -> str:
+        try:
+            return f"{self.cable} in {self.rack.name}"[:255]
+        except Exception:  # noqa: BLE001 - a row mid-cascade
+            return f"Cable way {self.pk}"
 
 
 # ─── Cabinets (DIN-rail enclosures, #277) ────────────────────────────────────
@@ -5269,6 +7526,10 @@ class Cabinet(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         "Location", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="cabinets",
     )
+    room = models.ForeignKey(
+        "Room", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="cabinets",
+    )
     role = models.ForeignKey(
         CabinetRole, on_delete=models.SET_NULL, null=True, blank=True,
         related_name="cabinets",
@@ -5314,8 +7575,18 @@ class Cabinet(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     def __str__(self) -> str:
         return self.name
 
+    def clean(self):
+        from .rooms import clean_room
 
-DIN_PROFILE_CHOICES = [("ts35", "TS 35"), ("ts15", "TS 15"), ("g32", "G 32")]
+        clean_room(self)
+
+
+#: The DIN rail profiles, in the order lists show them. s7-1500 and s7-300 are
+#: the Siemens SIMATIC mounting rails (6ES7590-1A..., 6ES7390-1A...).
+DIN_PROFILE_CHOICES = [
+    ("ts35", "TS 35"), ("ts15", "TS 15"), ("g32", "G 32"),
+    ("s7-1500", "S7-1500"), ("s7-300", "S7-300"),
+]
 _RAIL_MM = [MinValueValidator(0), MaxValueValidator(5000)]
 
 
@@ -5496,6 +7767,28 @@ class Platform(NumIdMixin, TimestampedModel, LifecycleMixin, TaggableMixin):
         related_name="+",
         help_text="Default config template for devices on this platform.",
     )
+    # The version operators want running (#395); devices and VMs on this
+    # platform whose software_version differs are off target.
+    target_version = models.CharField(max_length=64, blank=True, default="", db_default="")
+    # A regex that reads the running version out of SNMP sysDescr (#451),
+    # tried before the built-in extractors.
+    version_pattern = models.CharField(
+        max_length=255, blank=True, default="", db_default="",
+        validators=[validate_version_pattern],
+    )
+    #: The OS's SPDX licence expression, for the SBOM (``api.sbom``).
+    license = models.CharField(
+        max_length=255, blank=True, default="", db_default="",
+        validators=[validate_license_expression],
+    )
+    #: Package URL and CPE 2.3 templates for the SBOM ({version},
+    #: {os_version}; ``api.package_ids``); blank = none.
+    purl_template = models.CharField(
+        max_length=255, blank=True, default="", db_default="", validators=[validate_purl],
+    )
+    cpe_template = models.CharField(
+        max_length=255, blank=True, default="", db_default="", validators=[validate_cpe],
+    )
     description = models.TextField(blank=True)
 
     class Meta:
@@ -5508,6 +7801,326 @@ class Platform(NumIdMixin, TimestampedModel, LifecycleMixin, TaggableMixin):
 
     def __str__(self) -> str:
         return self.name
+
+
+# ─── Applications and installed software (#436) ─────────────────────────────
+
+
+class Application(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """Software a tenant runs - PostgreSQL, nginx, a Java runtime, an in-house
+    app. A catalog like Platform; ``parent`` nests entries into a domain →
+    process → application tree. The optional end-of-life product names the
+    catalog entry; each install's version picks the cycle."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="applications"
+    )
+    name = models.CharField(max_length=128)
+    slug = models.SlugField(max_length=128)
+    parent = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="children",
+    )
+    manufacturer = models.ForeignKey(
+        Manufacturer, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="applications",
+    )
+    #: The end-of-life source and product (``compliance.eol_sources``);
+    #: blank = not mapped. The cycles come from the installs' versions.
+    eol_source = models.CharField(max_length=32, blank=True, default="", db_default="")
+    eol_product = models.CharField(max_length=128, blank=True, default="", db_default="")
+    #: The SPDX licence expression every install inherits unless it sets its
+    #: own (``InstalledSoftware.license``); blank = unknown.
+    license = models.CharField(
+        max_length=255, blank=True, default="", db_default="",
+        validators=[validate_license_expression],
+    )
+    #: Package URL and CPE 2.3 templates for the SBOM ({version},
+    #: {os_version}; ``api.package_ids``); blank = none.
+    purl_template = models.CharField(
+        max_length=255, blank=True, default="", db_default="", validators=[validate_purl],
+    )
+    cpe_template = models.CharField(
+        max_length=255, blank=True, default="", db_default="", validators=[validate_cpe],
+    )
+    #: Package names discovery links to this application (#451):
+    #: ``"deb:nginx"``, ``"rpm:nginx"``, ``"deb:postgresql-*"``; a bare name
+    #: means every Linux package type. Exact names or a ``*`` glob, never a
+    #: regex (``api.package_names``).
+    package_names = models.JSONField(default=list, blank=True, db_default=[])
+    description = models.TextField(blank=True, default="", db_default="")
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "slug"], name="uniq_application_tenant_slug"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+    def path_names(self) -> list[str]:
+        """The names from the root down to this application."""
+        names, node, seen = [], self, set()
+        while node is not None and node.pk not in seen:
+            seen.add(node.pk)
+            names.append(node.name)
+            node = node.parent
+        return names[::-1]
+
+
+class InstalledSoftware(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """One application at one version on one device or virtual machine.
+
+    ``cycle`` is the end-of-life release cycle of the version: derived from
+    the application's product on save unless someone set it
+    (``cycle_manual``). ``eol_mapping`` is the shared (application, cycle)
+    mapping the Lifecycle page and the ``eol_status`` check read.
+    ``source`` and ``last_seen`` are kept for discovery."""
+
+    SOURCE_CHOICES = [
+        ("manual", "Manual"),
+        ("import", "Import"),
+        ("discovery", "Discovery"),
+        ("group", "Group"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="installed_software"
+    )
+    application = models.ForeignKey(
+        Application, on_delete=models.PROTECT, related_name="installs"
+    )
+    device = models.ForeignKey(
+        "Device", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="installed_software",
+    )
+    virtual_machine = models.ForeignKey(
+        "VirtualMachine", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="installed_software",
+    )
+    version = models.CharField(max_length=64, blank=True, default="", db_default="")
+    cycle = models.CharField(max_length=64, blank=True, default="", db_default="")
+    cycle_manual = models.BooleanField(default=False, db_default=False)
+    service = models.ForeignKey(
+        "Service", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="installed_software",
+    )
+    #: Dates someone entered; each wins over the mapping's.
+    release_date = models.DateField(null=True, blank=True)
+    end_of_support = models.DateField(null=True, blank=True)
+    source = models.CharField(max_length=10, choices=SOURCE_CHOICES, default="manual",
+                              db_default="manual")
+    last_seen = models.DateTimeField(null=True, blank=True)
+    #: The version discovery's package inventory reads for this install
+    #: (#451): kept current on every read, never written over ``version``
+    #: of an install a person made. Blank when no linked package is there.
+    observed_version = models.CharField(max_length=64, blank=True, default="",
+                                        db_default="", editable=False)
+    eol_mapping = models.ForeignKey(
+        "compliance.EolMapping", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="installs", editable=False,
+    )
+    #: The application group whose assignment made this install
+    #: (``source="group"``); cleared when the install stays after the group
+    #: goes (``api.applications.release_installs``).
+    group = models.ForeignKey(
+        "ApplicationGroup", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="installs",
+    )
+    #: An SPDX licence expression for this install only (a dual-licensed
+    #: product under its commercial licence); blank = the application's.
+    license = models.CharField(
+        max_length=255, blank=True, default="", db_default="",
+        validators=[validate_license_expression],
+    )
+    #: This install's own package URL and CPE, over the application's
+    #: templates; blank = the application's.
+    purl = models.CharField(
+        max_length=255, blank=True, default="", db_default="", validators=[validate_purl],
+    )
+    cpe = models.CharField(
+        max_length=255, blank=True, default="", db_default="", validators=[validate_cpe],
+    )
+    description = models.TextField(blank=True, default="", db_default="")
+
+    class Meta:
+        ordering = ["application__name", "version"]
+        verbose_name_plural = "installed software"
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(device__isnull=False, virtual_machine__isnull=True)
+                    | models.Q(device__isnull=True, virtual_machine__isnull=False)
+                ),
+                name="installedsoftware_one_parent",
+            ),
+            models.UniqueConstraint(
+                fields=["application", "device", "virtual_machine", "version"],
+                name="uniq_installedsoftware_app_parent_version",
+                nulls_distinct=False,
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.application} {self.version}".strip()
+
+    @property
+    def parent(self):
+        return self.device if self.device_id else self.virtual_machine
+
+    @property
+    def effective_license(self) -> str:
+        """The install's own licence, else its application's."""
+        return self.license or self.application.license
+
+    def _package_id(self, own: str, template: str, render) -> str:
+        parent = self.parent
+        os_version = getattr(parent, "software_version", "") or ""
+        return render(own or template, version=self.version, os_version=os_version)
+
+    @property
+    def effective_purl(self) -> str:
+        """The install's package URL, else its application's template
+        filled in; "" when none resolves (``api.package_ids``)."""
+        from .package_ids import render_purl
+
+        return self._package_id(self.purl, self.application.purl_template, render_purl)
+
+    @property
+    def effective_cpe(self) -> str:
+        """The install's CPE, else its application's template filled in."""
+        from .package_ids import render_cpe
+
+        return self._package_id(self.cpe, self.application.cpe_template, render_cpe)
+
+    def save(self, *args, **kwargs):
+        """Derive the cycle and point at the (application, cycle) mapping;
+        a mapping no install uses any more goes."""
+        from .applications import drop_unused_mappings, sync_install
+
+        with transaction.atomic():
+            before = None
+            if not self._state.adding:
+                before = (
+                    type(self).objects.filter(pk=self.pk)
+                    .values_list("eol_mapping_id", flat=True).first()
+                )
+            sync_install(self)
+            if kwargs.get("update_fields") is not None:
+                kwargs["update_fields"] = {
+                    *kwargs["update_fields"], "cycle", "eol_mapping"}
+            super().save(*args, **kwargs)
+            if before and before != self.eol_mapping_id:
+                drop_unused_mappings([before])
+
+
+class ApplicationGroup(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """A named set of applications - "RDS", "SCADA" - assigned to a device
+    or VM in one step. Assigning it records one install per member
+    (``api.applications.assign_group``); the inventory export names the
+    groups so automation can set the host up. A tenant catalog like
+    Application."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="application_groups"
+    )
+    name = models.CharField(max_length=128)
+    slug = models.SlugField(max_length=128)
+    description = models.TextField(blank=True, default="", db_default="")
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "slug"], name="uniq_applicationgroup_tenant_slug"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class ApplicationGroupMember(models.Model):
+    """One application of a group, with the version its installs start at
+    and its place in the group's order."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="+"
+    )
+    group = models.ForeignKey(
+        ApplicationGroup, on_delete=models.CASCADE, related_name="members"
+    )
+    application = models.ForeignKey(
+        Application, on_delete=models.CASCADE, related_name="group_memberships"
+    )
+    version = models.CharField(max_length=64, blank=True, default="", db_default="")
+    position = models.PositiveIntegerField(default=0, db_default=0)
+
+    class Meta:
+        ordering = ["position", "application__name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["group", "application"], name="uniq_applicationgroupmember"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.group} - {self.application}"
+
+
+class ApplicationGroupAssignment(models.Model):
+    """An application group on exactly one device or virtual machine. A plain
+    row - no tags, no custom fields - so it follows its host's site without
+    being a rack-move subject."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="+"
+    )
+    group = models.ForeignKey(
+        ApplicationGroup, on_delete=models.CASCADE, related_name="assignments"
+    )
+    device = models.ForeignKey(
+        "Device", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="application_group_assignments",
+    )
+    virtual_machine = models.ForeignKey(
+        "VirtualMachine", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="application_group_assignments",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["group__name"]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(device__isnull=False, virtual_machine__isnull=True)
+                    | models.Q(device__isnull=True, virtual_machine__isnull=False)
+                ),
+                name="applicationgroupassignment_one_parent",
+            ),
+            models.UniqueConstraint(
+                fields=["group", "device", "virtual_machine"],
+                name="uniq_applicationgroupassignment",
+                nulls_distinct=False,
+            ),
+        ]
+
+    def __str__(self) -> str:
+        host = self.device if self.device_id else self.virtual_machine
+        return f"{self.group} on {host}"
+
+    @property
+    def parent(self):
+        return self.device if self.device_id else self.virtual_machine
 
 
 class ProtocolPortsMixin(models.Model):
@@ -5616,6 +8229,11 @@ class ServiceTemplate(ProtocolPortsMixin, NumIdMixin, TimestampedModel, CustomFi
         max_length=4, choices=PROTOCOL_CHOICES, default="tcp"
     )
     ports = models.JSONField(default=list, help_text="List of port numbers.")
+    # The software behind the service (#436).
+    application = models.ForeignKey(
+        "Application", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="service_templates",
+    )
     description = models.TextField(blank=True)
 
     class Meta:
@@ -5710,6 +8328,12 @@ class NATRule(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         "IPAddress", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="nat_source",
     )
+    #: The egress port a rule applies on - "masquerade on mgmt0". On the
+    #: rule's device.
+    out_interface = models.ForeignKey(
+        "Interface", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="nat_rules_out",
+    )
 
     status = models.ForeignKey(
         "Status", on_delete=models.PROTECT, null=True, blank=True,
@@ -5722,6 +8346,329 @@ class NATRule(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
 
     def __str__(self) -> str:
         return self.name
+
+
+# ─── Application flows (#163) ────────────────────────────────────────────────
+
+
+def _flow_one_end(side: str) -> models.Q:
+    """Exactly one of the side's address, range, prefix or "any" is set."""
+    ip, rng, pfx, any_ = (f"{side}_ip", f"{side}_range", f"{side}_prefix", f"{side}_any")
+    return (
+        models.Q(**{f"{ip}__isnull": False, f"{rng}__isnull": True,
+                    f"{pfx}__isnull": True, any_: False})
+        | models.Q(**{f"{ip}__isnull": True, f"{rng}__isnull": False,
+                      f"{pfx}__isnull": True, any_: False})
+        | models.Q(**{f"{ip}__isnull": True, f"{rng}__isnull": True,
+                      f"{pfx}__isnull": False, any_: False})
+        | models.Q(**{f"{ip}__isnull": True, f"{rng}__isnull": True,
+                      f"{pfx}__isnull": True, any_: True})
+    )
+
+
+class ApplicationFlow(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """Traffic an application needs: from one end to another, on a protocol
+    and ports (#163). Documentation, like a NAT rule - nothing is pushed.
+
+    Each end is exactly one of an address, a range, a prefix, or "any".
+    Deleting the address, range or prefix an end names deletes the flow: a
+    flow with a missing end describes nothing. ``service`` is the
+    destination's service, when one is recorded."""
+
+    PROTOCOL_CHOICES = NATRule.PROTOCOL_CHOICES
+    DIRECTION_CHOICES = [
+        ("one-way", "One way"),
+        ("both", "Both ways"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="application_flows"
+    )
+    application = models.ForeignKey(
+        Application, on_delete=models.PROTECT, related_name="flows"
+    )
+    name = models.CharField(max_length=128)
+    description = models.TextField(blank=True, default="", db_default="")
+
+    source_ip = models.ForeignKey(
+        "IPAddress", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="flows_from",
+    )
+    source_range = models.ForeignKey(
+        "IPRange", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="flows_from",
+    )
+    source_prefix = models.ForeignKey(
+        "Prefix", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="flows_from",
+    )
+    source_any = models.BooleanField(default=False, db_default=False)
+
+    destination_ip = models.ForeignKey(
+        "IPAddress", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="flows_to",
+    )
+    destination_range = models.ForeignKey(
+        "IPRange", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="flows_to",
+    )
+    destination_prefix = models.ForeignKey(
+        "Prefix", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="flows_to",
+    )
+    destination_any = models.BooleanField(default=False, db_default=False)
+
+    protocol = models.CharField(
+        max_length=8, choices=PROTOCOL_CHOICES, default="tcp", db_default="tcp"
+    )
+    #: Ports and inclusive ranges, comma-separated: "443", "80, 443",
+    #: "8000-8100". Blank for ICMP and "any", or for every port.
+    ports = models.CharField(max_length=128, blank=True, default="", db_default="")
+    direction = models.CharField(
+        max_length=8, choices=DIRECTION_CHOICES, default="one-way", db_default="one-way"
+    )
+    status = models.ForeignKey(
+        "Status", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="application_flows",
+    )
+    service = models.ForeignKey(
+        "Service", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="application_flows",
+    )
+
+    # ── generated by a requirement ─────────────────────────────────────
+    #: The requirement that made the row (``api.flow_requirements``). Null
+    #: on a hand-made flow, and on one detached or kept after its
+    #: requirement stopped applying.
+    requirement = models.ForeignKey(
+        "ApplicationFlowRequirement", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="flows",
+    )
+    generated = models.BooleanField(default=False, db_default=False)
+    #: The name was made by a requirement and names the hosts at its ends.
+    #: It outlives a detach or release, so the name stays masked for a
+    #: reader who may not view an end (``api.flow_names``); renaming the
+    #: flow clears it.
+    name_generated = models.BooleanField(default=False, db_default=False)
+    #: Which pair of ends the row stands for, deterministic per requirement:
+    #: ``<source end>|<destination end>``.
+    binding_key = models.CharField(max_length=255, blank=True, default="", db_default="")
+    #: The installs that put each host end there.
+    source_install = models.ForeignKey(
+        "InstalledSoftware", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="flows_from",
+    )
+    destination_install = models.ForeignKey(
+        "InstalledSoftware", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="flows_to",
+    )
+    #: Fields someone changed on a generated row; the resolver leaves them.
+    overridden_fields = models.JSONField(
+        default=list, blank=True, db_default=models.Value([], models.JSONField()),
+    )
+
+    class Meta:
+        ordering = ["application__name", "name"]
+        constraints = [
+            models.CheckConstraint(
+                condition=_flow_one_end("source"), name="applicationflow_one_source",
+            ),
+            models.CheckConstraint(
+                condition=_flow_one_end("destination"),
+                name="applicationflow_one_destination",
+            ),
+            models.UniqueConstraint(
+                fields=["application", "name"], name="uniq_applicationflow_app_name",
+            ),
+            models.UniqueConstraint(
+                fields=["requirement", "binding_key"],
+                condition=models.Q(requirement__isnull=False),
+                name="uniq_applicationflow_requirement_key",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["tenant", "requirement"], name="appflow_tenant_req_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+    def end(self, side: str):
+        """``(kind, object)`` of one end - ``("ip", IPAddress)`` or
+        ``("any", None)``. ``side`` is ``source`` or ``destination``."""
+        for kind in ("ip", "range", "prefix"):
+            if getattr(self, f"{side}_{kind}_id"):
+                return kind, getattr(self, f"{side}_{kind}")
+        return "any", None
+
+
+def _requirement_one_end(side: str) -> models.Q:
+    """The side's kind names exactly the reference it uses: ``ip`` an
+    address, ``app`` an application, and so on; ``self`` and ``any`` none."""
+    refs = {"ip": f"{side}_ip", "range": f"{side}_range", "prefix": f"{side}_prefix",
+            "app": f"{side}_application"}
+    q = models.Q()
+    for kind in ("self", "app", "ip", "range", "prefix", "any"):
+        cond = models.Q(**{f"{side}_kind": kind})
+        for k, field in refs.items():
+            cond &= models.Q(**{f"{field}__isnull": k != kind})
+        q |= cond
+    return q
+
+
+class ApplicationFlowRequirement(TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """A flow an application needs, with ends that may be "the hosts of an
+    application" instead of fixed addresses. The resolver
+    (``api.flow_requirements``) documents it as one ``ApplicationFlow`` per
+    pair of addresses, and keeps those rows in step as installs and
+    addresses change. A tenant-wide catalog like ``Application``."""
+
+    END_KINDS = [
+        ("self", "This application"),
+        ("app", "Hosts of an application"),
+        ("ip", "Address"),
+        ("range", "Range"),
+        ("prefix", "Prefix"),
+        ("any", "Any"),
+    ]
+    HOST_KINDS = ("self", "app")
+    ADDRESS_CHOICES = [
+        ("primary", "Primary address"),
+        ("service", "Service address"),
+        ("role", "Addresses with a role"),
+        ("all", "Every address"),
+    ]
+    FAMILY_CHOICES = [("any", "Any"), ("ipv4", "IPv4"), ("ipv6", "IPv6")]
+    PAIRING_CHOICES = [("all", "Every host"), ("same_site", "Same site")]
+    STATE_CHOICES = [
+        ("pending", "Pending"),
+        ("resolved", "Resolved"),
+        ("partial", "Partial"),
+        ("unresolved", "Unresolved"),
+        ("idle", "Idle"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="application_flow_requirements"
+    )
+    application = models.ForeignKey(
+        Application, on_delete=models.PROTECT, related_name="flow_requirements"
+    )
+    name = models.CharField(max_length=96)
+    description = models.TextField(blank=True, default="", db_default="")
+
+    source_kind = models.CharField(max_length=8, choices=END_KINDS, default="self")
+    source_application = models.ForeignKey(
+        Application, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="required_as_source",
+    )
+    source_ip = models.ForeignKey(
+        "IPAddress", on_delete=models.CASCADE, null=True, blank=True, related_name="+",
+    )
+    source_range = models.ForeignKey(
+        "IPRange", on_delete=models.CASCADE, null=True, blank=True, related_name="+",
+    )
+    source_prefix = models.ForeignKey(
+        "Prefix", on_delete=models.CASCADE, null=True, blank=True, related_name="+",
+    )
+    source_address = models.CharField(
+        max_length=8, choices=ADDRESS_CHOICES, blank=True, default="",
+    )
+    source_address_role = models.ForeignKey(
+        "IPRole", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+
+    destination_kind = models.CharField(max_length=8, choices=END_KINDS, default="app")
+    destination_application = models.ForeignKey(
+        Application, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="required_as_destination",
+    )
+    destination_ip = models.ForeignKey(
+        "IPAddress", on_delete=models.CASCADE, null=True, blank=True, related_name="+",
+    )
+    destination_range = models.ForeignKey(
+        "IPRange", on_delete=models.CASCADE, null=True, blank=True, related_name="+",
+    )
+    destination_prefix = models.ForeignKey(
+        "Prefix", on_delete=models.CASCADE, null=True, blank=True, related_name="+",
+    )
+    destination_address = models.CharField(
+        max_length=8, choices=ADDRESS_CHOICES, blank=True, default="",
+    )
+    destination_address_role = models.ForeignKey(
+        "IPRole", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+
+    family = models.CharField(max_length=4, choices=FAMILY_CHOICES, default="any")
+    pairing = models.CharField(max_length=9, choices=PAIRING_CHOICES, default="all")
+    protocol = models.CharField(
+        max_length=8, choices=ApplicationFlow.PROTOCOL_CHOICES, default="tcp",
+    )
+    ports = models.CharField(max_length=128, blank=True, default="")
+    direction = models.CharField(
+        max_length=8, choices=ApplicationFlow.DIRECTION_CHOICES, default="one-way",
+    )
+    #: The status the generated flows carry (the application flow statuses).
+    status = models.ForeignKey(
+        "Status", on_delete=models.PROTECT, null=True, blank=True, related_name="+",
+    )
+
+    # Written by the resolver only.
+    state = models.CharField(max_length=10, choices=STATE_CHOICES, default="pending")
+    state_detail = models.CharField(max_length=255, blank=True, default="")
+    generated_count = models.PositiveIntegerField(default=0)
+    gap_count = models.PositiveIntegerField(default=0)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["application__name", "name"]
+        constraints = [
+            models.CheckConstraint(
+                condition=_requirement_one_end("source"),
+                name="appflowrequirement_one_source",
+            ),
+            models.CheckConstraint(
+                condition=_requirement_one_end("destination"),
+                name="appflowrequirement_one_destination",
+            ),
+            models.UniqueConstraint(
+                fields=["application", "name"], name="uniq_appflowrequirement_app_name",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class ApplicationFlowRequirementExclusion(models.Model):
+    """A pair of ends someone removed from a requirement on purpose - by
+    deleting or detaching its generated flow. The resolver skips it until
+    the exclusion goes (Restore)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="+")
+    requirement = models.ForeignKey(
+        ApplicationFlowRequirement, on_delete=models.CASCADE, related_name="exclusions",
+    )
+    binding_key = models.CharField(max_length=255)
+    label = models.CharField(max_length=255, blank=True, default="")
+    created_by = models.ForeignKey(
+        "auth.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["requirement", "binding_key"], name="uniq_appflowreq_exclusion",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.label or self.binding_key
 
 
 class DeviceTypeService(ProtocolPortsMixin, _ComponentTemplate):
@@ -5845,6 +8792,73 @@ class IPRange(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
             return None
         return int(e) - int(s) + 1
 
+    def placement_errors(self, tenant_id=None) -> dict:
+        """``{field: message}`` when the span is not inside its prefix, or
+        overlaps another range in the same tenant and VRF (#379). Empty
+        when it is fine, or when the addresses don't parse (the field
+        validation reports those).
+
+        DHCP exclusion ranges are carved out of a pool on purpose, so they
+        are never checked against, and never checked themselves."""
+        s, e = self._start_ip, self._end_ip
+        if s is None or e is None or s.version != e.version or int(e) < int(s):
+            return {}
+        if self.prefix_id:
+            net = self.prefix.network
+            if net is not None and (
+                s.version != net.version or s not in net or e not in net
+            ):
+                return {"start_address": (
+                    f"{self.start_address}–{self.end_address} is not inside "
+                    f"the prefix {self.prefix.cidr}."
+                )}
+        if not self._state.adding and self.dhcp_exclusions.exists():
+            return {}
+        tenant_id = tenant_id or self.tenant_id
+        if tenant_id is None:
+            return {}
+        vrf_id = self.prefix.vrf_id if self.prefix_id else self.vrf_id
+        others = IPRange.objects.filter(
+            tenant_id=tenant_id, dhcp_exclusions__isnull=True,
+        )
+        others = (
+            others.filter(vrf_id=vrf_id) if vrf_id else others.filter(vrf__isnull=True)
+        )
+        if not self._state.adding:
+            others = others.exclude(pk=self.pk)
+        for other in others.only("start_address", "end_address"):
+            os_, oe = other._start_ip, other._end_ip
+            if os_ is None or oe is None or os_.version != s.version:
+                continue
+            if int(s) <= int(oe) and int(e) >= int(os_):
+                return {"start_address": (
+                    f"{self.start_address}–{self.end_address} overlaps the range "
+                    f"{other.start_address}–{other.end_address} in this VRF."
+                )}
+        return {}
+
+    def clean(self):
+        # Model-level too: the CSV bulk importer runs full_clean, not the
+        # serializer. A row whose span and prefix are unchanged keeps saving,
+        # so a range stored before the check can still be edited.
+        super().clean()
+        if not self._state.adding:
+            was = (
+                IPRange.objects.filter(pk=self.pk)
+                .values("start_address", "end_address", "prefix_id", "vrf_id")
+                .first()
+            )
+            if was == {
+                "start_address": self.start_address, "end_address": self.end_address,
+                "prefix_id": self.prefix_id, "vrf_id": self.vrf_id,
+            }:
+                return
+        errors = self.placement_errors()
+        if errors:
+            from django.core.exceptions import ValidationError
+
+            raise ValidationError(errors)
+
 
 # ─── RIRs + Aggregates (top of the IP-space hierarchy) ───────────────────────
 class RIR(NumIdMixin, TimestampedModel):
@@ -5905,6 +8919,51 @@ class Aggregate(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     def __str__(self) -> str:
         return self.prefix
 
+    @staticmethod
+    def normalise_prefix(value) -> str:
+        """The canonical form an aggregate is stored in (#381): host bits
+        cleared, IPv6 compressed and lower case. ``2001:DB8::/32`` becomes
+        ``2001:db8::/32``, ``10.1.2.3/8`` becomes ``10.0.0.0/8``. Raises
+        ``ValueError`` for anything that isn't a network."""
+        return str(ipaddress.ip_network(str(value or "").strip(), strict=False))
+
+    def duplicate_of(self, tenant_id=None):
+        """Another aggregate of the tenant covering the same network, in
+        whatever form it was stored, or ``None``."""
+        net = self.network
+        tenant_id = tenant_id or self.tenant_id
+        if net is None or tenant_id is None:
+            return None
+        others = Aggregate.objects.filter(tenant_id=tenant_id).only("prefix")
+        if self.pk:
+            others = others.exclude(pk=self.pk)
+        for other in others:
+            if other.network == net:
+                return other
+        return None
+
+    def clean(self):
+        # Model-level so the CSV importer, which runs full_clean rather than
+        # the serializer, stores the same canonical form.
+        # A stored prefix that isn't being changed is left as it is: a
+        # pre-normalisation duplicate (see check_aggregates) stays editable.
+        super().clean()
+        from django.core.exceptions import ValidationError
+
+        if not self._state.adding and (
+            Aggregate.objects.filter(pk=self.pk, prefix=self.prefix).exists()
+        ):
+            return
+        try:
+            self.prefix = self.normalise_prefix(self.prefix)
+        except ValueError:
+            raise ValidationError({"prefix": "Enter a valid CIDR prefix."}) from None
+        other = self.duplicate_of()
+        if other is not None:
+            raise ValidationError(
+                {"prefix": f"{self.prefix} already exists as the aggregate {other.prefix}."}
+            )
+
     @property
     def network(self):
         try:
@@ -5926,7 +8985,11 @@ class Aggregate(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
 
     def utilisation_with(self, covered):
         """Utilisation with the covered address count supplied (the list page
-        sums it in SQL, once per page); ``None`` walks the prefixes here."""
+        sums it in SQL, once per page); ``None`` walks the prefixes here.
+
+        Covered space is the union of the prefixes inside the aggregate, in
+        every VRF: the same /25 in two VRFs, or a /25 inside a /24, covers
+        its addresses once (#381)."""
         net = self.network
         if net is None or net.version == 6:
             return None
@@ -5935,7 +8998,7 @@ class Aggregate(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
             return None
         if covered is not None:
             return min(100, int(round(100 * int(covered) / total)))
-        covered = 0
+        inside = []
         for p in (
             Prefix.objects.filter(tenant_id=self.tenant_id).only("cidr")
         ):
@@ -5944,9 +9007,10 @@ class Aggregate(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
                 continue
             try:
                 if pn.subnet_of(net):
-                    covered += pn.num_addresses
+                    inside.append(pn)
             except (TypeError, ValueError):
                 continue
+        covered = sum(n.num_addresses for n in ipaddress.collapse_addresses(inside))
         return min(100, int(round(100 * covered / total)))
 
 
@@ -6019,10 +9083,103 @@ class VLANGroup(NumIdMixin, TimestampedModel):
         return self.name
 
 
+class SecretBackedPSK(models.Model):
+    """A pre-shared key that lives in the deployment's secret store, never in
+    the row (#68, #168). The model holds only a reference; ``store_psk`` /
+    ``resolve_psk`` / ``clear_psk`` move the value in and out, and the reveal
+    is an audited action on the viewset. A key is a credential, and
+    credentials do not sit in a documentation database in plaintext - the
+    same arrangement DeviceCredential uses. Subclasses set ``psk_secret_prefix``
+    (the folder the key is filed under in the store).
+    """
+
+    psk_secret_prefix = ""
+
+    psk_secret_provider = models.CharField(
+        max_length=8, blank=True, default="",
+        help_text="Which secret store holds the PSK, stamped at write-time.",
+    )
+    psk_secret_path = models.CharField(
+        max_length=255, blank=True, default="",
+        help_text="Reference to the PSK inside that store. Empty: no PSK set.",
+    )
+
+    class Meta:
+        abstract = True
+
+    @property
+    def psk_set(self) -> bool:
+        return bool(self.psk_secret_path)
+
+    def store_psk(self, value: str) -> None:
+        """Write the PSK into the active store under ``<prefix>/<id>``,
+        stamping which provider took it. Fail-closed: raises
+        :class:`SecretStoreDisabled` when no store is configured, because the
+        alternative is a key sitting in the database in the clear."""
+        from monitoring.secret_store import write_managed
+
+        # Always re-derived: a path on the row, however it got there, never
+        # decides where the key is written (#315).
+        ref = f"{self.psk_secret_prefix}/{self.id}"
+        before = self.psk_secret_provider if self.psk_secret_path == ref else ""
+        self.psk_secret_provider = write_managed(before, self.tenant_id, ref, {"psk": value})
+        self.psk_secret_path = ref
+
+    def resolve_psk(self) -> str:
+        """Read the PSK back at use-time, from the store stamped on the row
+        while it is configured (#511). Only the reveal action calls this -
+        never list or detail serialization."""
+        from monitoring.secret_store import (
+            SecretStoreError,
+            read_managed,
+            require_secret_store,
+        )
+
+        if not self.psk_secret_path:
+            raise SecretStoreError("No PSK is set.")
+        require_secret_store()
+        value = read_managed(self.psk_secret_provider, self.tenant_id, self.psk_secret_path)
+        if value is None:
+            raise SecretStoreError(
+                f"No secret found at '{self.psk_secret_path}' in the "
+                "configured store."
+            )
+        return value.get("psk", "")
+
+    def clear_psk(self) -> None:
+        """Forget the PSK, removing it from the store as well as the reference.
+
+        Best-effort on the store side: if it is unreachable the reference still
+        goes, because leaving a row pointing at a key nobody can read is worse
+        than an orphaned entry an operator can prune. An external store's key
+        goes when the transaction commits (``monitoring.secret_refs``)."""
+        path, provider = self.psk_secret_path, self.psk_secret_provider
+        self.psk_secret_path = ""
+        self.psk_secret_provider = ""
+        from monitoring.secret_refs import discard_secret
+
+        discard_secret(self.tenant_id, path, provider)
+
+
 # ─── FHRP groups (VRRP / HSRP / GLBP / CARP) ─────────────────────────────────
-class FHRPGroup(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+class FHRPGroup(SecretBackedPSK, NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     """A First-Hop Redundancy Protocol group - VRRP/HSRP/GLBP/CARP - that shares
-    a virtual IP across the interfaces assigned to it."""
+    a virtual IP across the interfaces assigned to it. Its authentication key
+    lives in the secret store (#383), like an SSID's PSK; the API calls it
+    ``auth_key``."""
+
+    psk_secret_prefix = "fhrp-groups"
+
+    # Redeclared with a database default: the columns are new on an existing
+    # table, and the previous release's code inserts rows without them.
+    psk_secret_provider = models.CharField(
+        max_length=8, blank=True, default="", db_default="",
+        help_text="Which secret store holds the PSK, stamped at write-time.",
+    )
+    psk_secret_path = models.CharField(
+        max_length=255, blank=True, default="", db_default="",
+        help_text="Reference to the PSK inside that store. Empty: no PSK set.",
+    )
 
     PROTOCOL_CHOICES = [
         ("vrrp2", "VRRPv2"),
@@ -6052,7 +9209,6 @@ class FHRPGroup(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     auth_type = models.CharField(
         max_length=16, choices=AUTH_CHOICES, blank=True, default=""
     )
-    auth_key = models.CharField(max_length=255, blank=True, default="")
     virtual_ip = models.ForeignKey(
         IPAddress,
         on_delete=models.SET_NULL,
@@ -6301,6 +9457,9 @@ class Provider(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         max_length=64, blank=True, default="",
         help_text="Account number with this provider.",
     )
+    # Paints the provider's networks on the maps (#540); a network may set
+    # its own. Blank draws them neutral.
+    color = models.CharField(max_length=7, blank=True, default="", db_default="")
     portal_url = models.URLField(blank=True, default="")
     noc_email = models.EmailField(blank=True, default="")
     noc_phone = models.CharField(max_length=64, blank=True, default="")
@@ -6365,6 +9524,8 @@ class ProviderNetwork(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableM
         help_text="The provider's identifier for this network/service.",
     )
     description = models.CharField(max_length=255, blank=True, default="")
+    # Its own colour on the maps (#540); blank takes its provider's.
+    color = models.CharField(max_length=7, blank=True, default="", db_default="")
     comments = models.TextField(blank=True, default="")
 
     class Meta:
@@ -6378,6 +9539,13 @@ class ProviderNetwork(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableM
 
     def __str__(self) -> str:
         return self.name
+
+    @property
+    def effective_color(self) -> str:
+        """The colour the maps paint it: its own, else its provider's."""
+        if self.color:
+            return self.color
+        return self.provider.color if self.provider_id else ""
 
 
 class CircuitType(NumIdMixin, TimestampedModel):
@@ -6453,8 +9621,9 @@ class Circuit(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
 class CircuitTermination(TimestampedModel):
     """One end (A or Z) of a circuit. Lands on **either** one of your sites or
     a provider network (exactly one), and carries the per-side physical
-    details - speeds, cross-connect ID, patch-panel info. Tenant scope is
-    inherited via circuit."""
+    details - speeds, cross-connect ID, patch-panel info. On your side it is
+    cabled to a device port or bound to a VM interface (#432), at most one of
+    the two. Tenant scope is inherited via circuit."""
 
     SIDE_CHOICES = [("A", "A"), ("Z", "Z")]
 
@@ -6469,6 +9638,16 @@ class CircuitTermination(TimestampedModel):
     )
     provider_network = models.ForeignKey(
         ProviderNetwork, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="circuit_terminations",
+    )
+    # The VM interface the handoff lands on (#432) - a cloud router such as
+    # a CHR or pfSense whose virtual NIC takes the provider's link. A VM
+    # interface is never cabled, so this stands where the cable to a device
+    # port would: an end has one or the other, never both (the termination
+    # and cable serializers refuse the mix). SET_NULL: deleting the VM must
+    # not take the circuit's end with it.
+    vm_interface = models.ForeignKey(
+        VMInterface, on_delete=models.SET_NULL, null=True, blank=True,
         related_name="circuit_terminations",
     )
     port_speed_kbps = models.PositiveIntegerField(
@@ -6495,6 +9674,13 @@ class CircuitTermination(TimestampedModel):
                 fields=["circuit", "term_side"],
                 name="uniq_circuittermination_circuit_side",
             ),
+            # One circuit end per VM interface, as a device port takes one
+            # cable.
+            models.UniqueConstraint(
+                fields=["vm_interface"],
+                condition=models.Q(vm_interface__isnull=False),
+                name="uniq_circuittermination_vm_interface",
+            ),
             models.CheckConstraint(
                 name="circuittermination_exactly_one_endpoint",
                 check=(
@@ -6512,6 +9698,92 @@ class CircuitTermination(TimestampedModel):
         return f"{self.circuit.cid}/{self.term_side}: {self.endpoint}"
 
 
+# ─── Support & warranty coverage (#421) ──────────────────────────────────────
+# A vendor support contract covers devices; each device's coverage status is
+# derived at read time from the best of its contracts and its own hardware
+# warranty (api.support_coverage). Nothing ships pre-filled.
+
+
+class SupportContract(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """A support or maintenance contract with a manufacturer (or through a
+    reseller) that covers a set of devices until its end date.
+
+    Tenant-wide: a contract often spans sites. Its coverage rows
+    (:class:`SupportCoverage`) belong to each device's site."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="support_contracts"
+    )
+    manufacturer = models.ForeignKey(
+        Manufacturer, on_delete=models.PROTECT, related_name="support_contracts"
+    )
+    contract_number = models.CharField(max_length=128)
+    # Free text: service levels are vendor vocabulary (8x5xNBD, 24x7x4, SNT,
+    # P1 …) that drives no logic, so a catalog would only add a step.
+    service_level = models.CharField(max_length=64, blank=True, default="", db_default="")
+    start_date = models.DateField(null=True, blank=True)
+    end_date = models.DateField(
+        null=True, blank=True,
+        help_text="Last covered day. Blank = open-ended.",
+    )
+    reseller = models.CharField(max_length=128, blank=True, default="", db_default="")
+    cost = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    currency = models.CharField(max_length=3, blank=True, default="", db_default="")
+    portal_url = models.URLField(max_length=500, blank=True, default="", db_default="")
+    renewal_notes = models.TextField(blank=True, default="", db_default="")
+    description = models.CharField(max_length=255, blank=True, default="", db_default="")
+    #: Where "entering the warning window" and "expired" are announced.
+    notify_channels = models.ManyToManyField(
+        "monitoring.NotificationChannel", blank=True, related_name="support_contracts"
+    )
+    #: The last state announced to the channels ("" · expiring · expired), so
+    #: each change is sent once. Bookkeeping, never written by the API.
+    notified_state = models.CharField(max_length=8, blank=True, default="", db_default="")
+
+    class Meta:
+        ordering = ["end_date", "contract_number"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "manufacturer", "contract_number"],
+                name="uniq_supportcontract_tenant_mfr_number",
+            )
+        ]
+        indexes = [models.Index(fields=["tenant", "end_date"])]
+
+    def __str__(self) -> str:
+        return self.contract_number
+
+
+class SupportCoverage(TimestampedModel):
+    """One device covered by one support contract."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="support_coverage"
+    )
+    contract = models.ForeignKey(
+        SupportContract, on_delete=models.CASCADE, related_name="coverage"
+    )
+    device = models.ForeignKey(
+        "Device", on_delete=models.CASCADE, related_name="support_coverage"
+    )
+
+    class Meta:
+        ordering = ["contract", "device"]
+        verbose_name_plural = "support coverage"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["contract", "device"], name="uniq_supportcoverage_contract_device"
+            )
+        ]
+
+    def __str__(self) -> str:
+        # The device alone: this is the change log's title for the row, and a
+        # site user who may see the coverage may not see the contract.
+        return f"Coverage of {self.device}"
+
+
 # ─── Power ───────────────────────────────────────────────────────────────────
 class PowerPanel(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     """An electrical distribution panel within a site - the source that power
@@ -6523,6 +9795,11 @@ class PowerPanel(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin)
     )
     site = models.ForeignKey(
         Site, on_delete=models.PROTECT, related_name="power_panels"
+    )
+    location = models.ForeignKey(
+        "Location", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="power_panels",
+        help_text="Where in the site the panel is (building / floor / room).",
     )
     name = models.CharField(max_length=128)
     comments = models.TextField(blank=True, default="")
@@ -6589,6 +9866,184 @@ class PowerFeed(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
         return self.name
 
 
+# ─── Cooling ─────────────────────────────────────────────────────────────────
+class CoolingSource(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """A cooling unit or plant within a site - a chiller, a CRAH, an in-row
+    unit - the source that cooling feeds run from (#434). Mirrors
+    :class:`PowerPanel`."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="cooling_sources"
+    )
+    site = models.ForeignKey(
+        Site, on_delete=models.PROTECT, related_name="cooling_sources"
+    )
+    location = models.ForeignKey(
+        "Location", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="cooling_sources",
+        help_text="Where in the site the unit is (building / floor / room).",
+    )
+    name = models.CharField(max_length=128)
+    type = models.CharField(
+        max_length=16, choices=COOLING_SOURCE_TYPE_CHOICES, default="other"
+    )
+    status = models.ForeignKey(
+        "Status", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="cooling_sources",
+    )
+    fluid = models.CharField(
+        max_length=16, choices=COOLING_FLUID_CHOICES, blank=True, default=""
+    )
+    rated_capacity_w = models.PositiveIntegerField(
+        null=True, blank=True, help_text="Heat the unit removes, in watts."
+    )
+    redundancy_group = models.CharField(
+        max_length=64, blank=True, default="",
+        help_text="Units that back each other up share a group (N+1, A/B).",
+    )
+    device = models.ForeignKey(
+        Device, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="cooling_sources",
+        help_text="The device that monitors or is the unit.",
+    )
+    comments = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "site", "name"],
+                name="uniq_coolingsource_tenant_site_name",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class CoolingFeed(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """A cooling loop from a source to a rack - one feed is the loop's supply
+    and return. Carries the loop's capacity and a utilisation ceiling, like a
+    :class:`PowerFeed`; its site is its source's."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="cooling_feeds"
+    )
+    source = models.ForeignKey(
+        CoolingSource, on_delete=models.PROTECT, related_name="cooling_feeds"
+    )
+    rack = models.ForeignKey(
+        Rack, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="cooling_feeds",
+    )
+    name = models.CharField(max_length=128)
+    status = models.ForeignKey(
+        "Status", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="cooling_feeds",
+    )
+    type = models.CharField(
+        max_length=16, choices=COOLING_FEED_TYPE_CHOICES, default="primary"
+    )
+    rated_capacity_w = models.PositiveIntegerField(
+        null=True, blank=True, help_text="Heat the loop carries away, in watts."
+    )
+    flow_rate_lpm = models.DecimalField(
+        max_digits=6, decimal_places=1, null=True, blank=True,
+        help_text="Litres per minute.",
+    )
+    supply_temp_c = models.DecimalField(
+        max_digits=4, decimal_places=1, null=True, blank=True, help_text="°C."
+    )
+    return_temp_c = models.DecimalField(
+        max_digits=4, decimal_places=1, null=True, blank=True, help_text="°C."
+    )
+    connector = models.CharField(max_length=64, blank=True, default="")
+    max_utilization = models.PositiveSmallIntegerField(
+        default=80, validators=[MinValueValidator(1), MaxValueValidator(100)],
+        help_text="Share of the rated capacity a rack may load, as a percent.",
+    )
+    comments = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "source", "name"],
+                name="uniq_coolingfeed_tenant_source_name",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+class _CoolingComponent(TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """What a device's cooling intake and outflow share (#434). A hose is a
+    reference between them, not a cable: the cable model stays for signal
+    and power. Tenant scope inherited via device."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=64)
+    label = models.CharField(max_length=64, blank=True, default="", db_default="")
+    connector = models.CharField(
+        max_length=16, blank=True, default="", db_default="",
+        choices=COOLING_CONNECTOR_CHOICES,
+    )
+    diameter_mm = models.PositiveSmallIntegerField(null=True, blank=True)
+    max_flow_lpm = models.DecimalField(
+        max_digits=6, decimal_places=1, null=True, blank=True,
+        validators=[MinValueValidator(0)], help_text="Litres per minute.",
+    )
+    description = models.CharField(max_length=255, blank=True, default="", db_default="")
+
+    class Meta:
+        abstract = True
+
+    def __str__(self) -> str:
+        return f"{self.device.name}:{self.name}"
+
+
+class CoolingIntake(_CoolingComponent):
+    """Where coolant enters a device (#434). Fed by a cooling feed, or by an
+    outflow on another device (a CDU) - one or the other, never both."""
+
+    device = models.ForeignKey(
+        Device, on_delete=models.CASCADE, related_name="cooling_intakes"
+    )
+    cooling_feed = models.ForeignKey(
+        CoolingFeed, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="intakes",
+    )
+    outflow = models.ForeignKey(
+        "CoolingOutflow", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="intakes",
+        help_text="An outflow on another device - a CDU - that feeds this intake.",
+    )
+
+    class Meta:
+        unique_together = ("device", "name")
+        ordering = [natural("name")]
+
+
+class CoolingOutflow(_CoolingComponent):
+    """Where coolant leaves a device (#434) - a CDU's secondary ports.
+    ``intake`` names the intake on the same device that feeds it."""
+
+    device = models.ForeignKey(
+        Device, on_delete=models.CASCADE, related_name="cooling_outflows"
+    )
+    intake = models.ForeignKey(
+        CoolingIntake, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="outflows",
+        help_text="The intake on this device that feeds the outflow.",
+    )
+
+    class Meta:
+        unique_together = ("device", "name")
+        ordering = [natural("name")]
+
+
 # ─── Wireless ────────────────────────────────────────────────────────────────
 class WirelessLANGroup(NumIdMixin, TimestampedModel):
     """An organisational grouping of wireless LANs (a campus, a tenant-zone…).
@@ -6612,88 +10067,6 @@ class WirelessLANGroup(NumIdMixin, TimestampedModel):
 
     def __str__(self) -> str:
         return self.name
-
-
-class SecretBackedPSK(models.Model):
-    """A pre-shared key that lives in the deployment's secret store, never in
-    the row (#68, #168). The model holds only a reference; ``store_psk`` /
-    ``resolve_psk`` / ``clear_psk`` move the value in and out, and the reveal
-    is an audited action on the viewset. A key is a credential, and
-    credentials do not sit in a documentation database in plaintext - the
-    same arrangement DeviceCredential uses. Subclasses set ``psk_secret_prefix``
-    (the folder the key is filed under in the store).
-    """
-
-    psk_secret_prefix = ""
-
-    psk_secret_provider = models.CharField(
-        max_length=8, blank=True, default="",
-        help_text="Which secret store holds the PSK, stamped at write-time.",
-    )
-    psk_secret_path = models.CharField(
-        max_length=255, blank=True, default="",
-        help_text="Reference to the PSK inside that store. Empty: no PSK set.",
-    )
-
-    class Meta:
-        abstract = True
-
-    @property
-    def psk_set(self) -> bool:
-        return bool(self.psk_secret_path)
-
-    def store_psk(self, value: str) -> None:
-        """Write the PSK into the active store under ``<prefix>/<id>``,
-        stamping which provider took it. Fail-closed: raises
-        :class:`SecretStoreDisabled` when no store is configured, because the
-        alternative is a key sitting in the database in the clear."""
-        from core.models import DeploymentSettings
-        from monitoring.secret_store import require_secret_store
-
-        store = require_secret_store()
-        # Always re-derived: a path on the row, however it got there, never
-        # decides where the key is written (#315).
-        self.psk_secret_path = f"{self.psk_secret_prefix}/{self.id}"
-        self.psk_secret_provider = (
-            DeploymentSettings.load().secrets_provider or ""
-        ).strip()
-        store.put(self.tenant_id, self.psk_secret_path, {"psk": value})
-
-    def resolve_psk(self) -> str:
-        """Read the PSK back at use-time. Only the reveal action calls this -
-        never list or detail serialization."""
-        from monitoring.secret_store import SecretStoreError, require_secret_store
-
-        if not self.psk_secret_path:
-            raise SecretStoreError("No PSK is set.")
-        store = require_secret_store()
-        value = store.get(self.tenant_id, self.psk_secret_path)
-        if value is None:
-            raise SecretStoreError(
-                f"No secret found at '{self.psk_secret_path}' in the "
-                "configured store."
-            )
-        return value.get("psk", "")
-
-    def clear_psk(self) -> None:
-        """Forget the PSK, removing it from the store as well as the reference.
-
-        Best-effort on the store side: if it is unreachable the reference still
-        goes, because leaving a row pointing at a key nobody can read is worse
-        than an orphaned entry an operator can prune."""
-        path = self.psk_secret_path
-        self.psk_secret_path = ""
-        self.psk_secret_provider = ""
-        if not path:
-            return
-        from monitoring.secret_store import SecretStoreError, active_secret_store
-
-        try:
-            store = active_secret_store()
-            if store is not None:
-                store.delete(self.tenant_id, path)
-        except SecretStoreError:
-            pass
 
 
 class WirelessLAN(SecretBackedPSK, NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
@@ -6931,6 +10304,36 @@ class TunnelTermination(TimestampedModel):
         related_name="tunnel_terminations",
         help_text="The underlay / public IP this tunnel end rides on.",
     )
+    # ── WireGuard: meaningful on a ``wireguard`` tunnel only. The private key
+    # never enters Danbyte; ``private_key_ref`` names where it lives (a
+    # ``<keychain:NAME>`` placeholder or a path on the box).
+    listen_port = models.PositiveIntegerField(
+        null=True, blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(65535)],
+    )
+    public_key = models.CharField(max_length=44, blank=True, default="", db_default="")
+    private_key_ref = models.CharField(
+        max_length=255, blank=True, default="", db_default="",
+    )
+    #: The addresses behind this end, as CIDRs. Every other end prints them
+    #: in its peer block for this end (WireGuard's own meaning).
+    allowed_ips = models.JSONField(
+        default=list, blank=True, db_default=models.Value([], models.JSONField()),
+    )
+    #: The port the far end dials to reach this end, when NAT makes it differ
+    #: from ``listen_port``. Null = ``listen_port``.
+    endpoint_port = models.PositiveIntegerField(
+        null=True, blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(65535)],
+    )
+    persistent_keepalive = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+    )
+
+    WIREGUARD_FIELDS = (
+        "listen_port", "public_key", "private_key_ref", "allowed_ips",
+        "endpoint_port", "persistent_keepalive",
+    )
 
     class Meta:
         ordering = ["created_at"]
@@ -6950,6 +10353,40 @@ class TunnelTermination(TimestampedModel):
 
     def __str__(self) -> str:
         return f"{self.tunnel.name}: {self.point}"
+
+    def has_wireguard(self) -> bool:
+        return bool(
+            self.listen_port or self.public_key or self.private_key_ref
+            or self.allowed_ips or self.endpoint_port or self.persistent_keepalive
+        )
+
+    def clean(self):
+        """WireGuard values: only on a WireGuard tunnel, keys in their shape,
+        and never a private key in ``private_key_ref``."""
+        from django.core.exceptions import ValidationError
+
+        from .wireguard import (
+            normalize_allowed_ips,
+            validate_private_key_ref,
+            validate_public_key,
+        )
+
+        self.public_key = (self.public_key or "").strip()
+        self.private_key_ref = (self.private_key_ref or "").strip()
+        self.allowed_ips = normalize_allowed_ips(self.allowed_ips)
+        if self.has_wireguard() and self.tunnel_id and (
+            self.tunnel.encapsulation != "wireguard"
+        ):
+            raise ValidationError(
+                {"public_key": "WireGuard settings need a WireGuard tunnel."}
+            )
+        if self.public_key:
+            validate_public_key(self.public_key)
+        if self.private_key_ref:
+            validate_private_key_ref(
+                self.private_key_ref,
+                tenant_id=self.tunnel.tenant_id if self.tunnel_id else None,
+            )
 
 
 class L2VPN(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
@@ -7135,6 +10572,38 @@ class Region(NumIdMixin, TimestampedModel):
             node = node.parent
 
 
+class LocationType(NumIdMixin, TimestampedModel):
+    """What kind of place a location is ("Building", "Floor", "Hall",
+    "Manhole"…). An editable tenant catalog - nothing is seeded; behaviour
+    never keys off a type, it only names and colours locations."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="location_types"
+    )
+    name = models.CharField(max_length=64)
+    slug = models.SlugField(max_length=64)
+    color = models.CharField(max_length=7, blank=True, default="")
+    icon = models.CharField(
+        max_length=48,
+        blank=True,
+        default="",
+        help_text="Lucide icon name (e.g. building, layers, door-closed).",
+    )
+    description = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "slug"], name="uniq_locationtype_tenant_slug"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
 class Location(NumIdMixin, TimestampedModel):
     """A physical location *within a site* - a self-nesting tree (e.g.
     Building A → Floor 2 → Room 210). Racks/devices can hang off these."""
@@ -7166,6 +10635,14 @@ class Location(NumIdMixin, TimestampedModel):
         help_text="Lucide icon name (e.g. building, layers, door-closed).",
     )
     description = models.TextField(blank=True, default="")
+    location_type = models.ForeignKey(
+        LocationType, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="locations",
+    )
+    code = models.CharField(
+        max_length=32, blank=True, default="", db_default="",
+        help_text="Short code the location is known by (e.g. A1, B2).",
+    )
 
     class Meta:
         ordering = [natural("site__name"), natural("name")]
@@ -7178,6 +10655,20 @@ class Location(NumIdMixin, TimestampedModel):
 
     def __str__(self) -> str:
         return self.name
+
+    @property
+    def display_color(self) -> str:
+        """The colour a location is drawn in: its own, else its type's."""
+        if self.color:
+            return self.color
+        return self.location_type.color if self.location_type_id else ""
+
+    @property
+    def display_icon(self) -> str:
+        """The icon a location is drawn with: its own, else its type's."""
+        if self.icon:
+            return self.icon
+        return self.location_type.icon if self.location_type_id else ""
 
     def clean(self):
         from django.core.exceptions import ValidationError
@@ -7195,11 +10686,62 @@ class Location(NumIdMixin, TimestampedModel):
             node = node.parent
 
 
+class Room(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """A room inside a location (Region → Site → Location → Room). Devices,
+    racks and cabinets name the room they stand in; the room's site is its
+    location's. Locations nested as rooms before this existed stay as they
+    are."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="rooms"
+    )
+    location = models.ForeignKey(
+        Location, on_delete=models.PROTECT, related_name="rooms"
+    )
+    name = models.CharField(max_length=128)
+    # Derived from the name when left blank (the API suffixes a clash).
+    slug = models.SlugField(max_length=128, blank=True)
+    code = models.CharField(
+        max_length=32, blank=True, default="", db_default="",
+        help_text="The room's number or code on the door (e.g. 210, B1-07).",
+    )
+    status = models.ForeignKey(
+        "Status", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="rooms",
+    )
+    color = models.CharField(max_length=7, blank=True, default="", db_default="")
+    description = models.TextField(blank=True, default="", db_default="")
+
+    class Meta:
+        ordering = [natural("location__name"), natural("name")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "location", "slug"],
+                name="uniq_room_tenant_location_slug",
+            ),
+            models.UniqueConstraint(
+                fields=["tenant", "location", "name"],
+                name="uniq_room_tenant_location_name",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+    def clean(self):
+        if not self.slug:
+            from django.utils.text import slugify
+
+            self.slug = slugify(self.name)[:128]
+
+
 # ─── Config Contexts (layered JSON merged onto devices/VMs) ──────────────────
 class ConfigContext(NumIdMixin, TimestampedModel):
     """A named blob of JSON data that is merged onto devices/VMs whose
     attributes match this context's criteria. Higher ``weight`` wins on
-    conflicting keys. Empty criteria for a dimension = matches everything."""
+    conflicting keys. Empty criteria for a dimension = matches everything.
+    A device/VM's own ``local_context_data`` is merged after every context."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     tenant = models.ForeignKey(
@@ -7225,6 +10767,11 @@ class ConfigContext(NumIdMixin, TimestampedModel):
     )
     platforms = models.ManyToManyField(
         "Platform", blank=True, related_name="config_contexts"
+    )
+    # The context's tenant's own tags only (never deployment-global ones);
+    # a device/VM matches when it carries any of them.
+    tags = models.ManyToManyField(
+        "core.Tag", blank=True, related_name="config_contexts"
     )
 
     class Meta:
@@ -7263,8 +10810,20 @@ class ExportTemplate(NumIdMixin, TimestampedModel):
     as_attachment = models.BooleanField(default=True)
     #: Where the rendered file lands on the device (``/etc/frr/frr.conf``).
     #: What a bundle keys its files by; blank falls back to the template's
-    #: name and extension.
+    #: name and extension. Ending in ``/`` makes it a directory: the template
+    #: writes one file per ``{% file "name" %}`` block, each at ``<dir><name>``.
     target_path = models.CharField(max_length=255, blank=True, default="", db_default="")
+    #: The CLI check on a render (#465, ``api.cli_lint``): ``""`` picks the
+    #: family from the platforms using this template, ``off`` skips it.
+    lint_family = models.CharField(
+        max_length=16, blank=True, default="", db_default="",
+        choices=[("", "Auto"), ("off", "Off"), ("ios", "Cisco IOS / IOS-XE")],
+    )
+    #: Rendered lines the CLI check leaves alone: ``fnmatch`` patterns, or a
+    #: plain prefix (the commands its vocabulary does not know).
+    ignore_lint_patterns = models.JSONField(
+        default=list, blank=True, db_default=models.Value([], models.JSONField()),
+    )
 
     class Meta:
         ordering = ["name"]
@@ -7278,6 +10837,11 @@ class ExportTemplate(NumIdMixin, TimestampedModel):
     def bundle_path(self) -> str:
         """The path this file is keyed by in a bundle render."""
         return self.target_path or f"{self.name}.{self.file_extension or 'txt'}"
+
+    @property
+    def is_directory(self) -> bool:
+        """A target path ending in ``/``: this template renders several files."""
+        return (self.target_path or "").endswith("/")
 
     def __str__(self) -> str:
         return self.name
@@ -7482,24 +11046,137 @@ class FloorTileType(NumIdMixin, TimestampedModel):
         return self.name
 
 
+#: The most cells a floor plan's grid has a side: 1.2 km at the default
+#: 600 mm cell, a site at 1 m cells. Drawing and routing scale with what is
+#: on a plan, not with its cells (docs/features/floor-plans.md).
+FLOOR_PLAN_MAX_GRID = 2048
+
+
+class FloorPlanStack(TimestampedModel, TaggableMixin):
+    """A floor plan as an operator sees it: one building or hall and its
+    floors, in order. Each floor is a ``FloorPlan`` (the canvas); the stack
+    only groups and orders them. Shown in the UI as "Floor plan"."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="floor_plan_stacks"
+    )
+    # The site the floor plan maps. Every floor plan has one; its location
+    # is optional - a site-wide floor plan (a campus map with many buildings)
+    # has none. A set location belongs to this site. Required by the API and
+    # set by save(); nullable in the database only so a process still on the
+    # previous release can insert during an upgrade (api 0231).
+    site = models.ForeignKey(
+        Site, on_delete=models.CASCADE, null=True, related_name="floor_plan_stacks"
+    )
+    location = models.ForeignKey(
+        Location, on_delete=models.CASCADE, null=True, blank=True,
+        related_name="floor_plan_stacks",
+    )
+    name = models.CharField(max_length=128)
+    description = models.TextField(blank=True, default="", db_default="")
+    # Aligned floors (building levels): the floors share one footprint and
+    # coordinate frame (each nudged by its ``align_*`` offset), sit at real
+    # heights (``elevation_mm``, else computed from the floors below) and
+    # render together as one building in 3D. Off: floors are independent
+    # canvases, as they always were.
+    aligned = models.BooleanField(default=False, db_default=False)
+
+    class Meta:
+        ordering = [natural("name")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "location", "name"],
+                name="uniq_floorplanstack_tenant_location_name",
+            ),
+            # Site-wide floor plans: unique by name per site.
+            models.UniqueConstraint(
+                fields=["tenant", "site", "name"],
+                condition=models.Q(location__isnull=True),
+                name="uniq_floorplanstack_tenant_site_name_sitewide",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+    def save(self, *args, **kwargs):
+        # Callers that name only a location (older scripts, imports) get its
+        # site.
+        if self.site_id is None and self.location_id is not None:
+            self.site_id = self.location.site_id
+        super().save(*args, **kwargs)
+
+
+def _map_upload_to(instance, filename: str) -> str:
+    """Map snapshots live in ``floor-plans/maps/`` under a random name: a
+    new render never reuses a cached URL."""
+    ext = os.path.splitext(filename)[1].lower()[:8] or ".png"
+    return f"floor-plans/maps/{uuid.uuid4().hex}{ext}"
+
+
+class FloorPlanMap(TimestampedModel):
+    """A Site map snapshot under one or more floors: the base layer
+    (api/floor_plan_layers.py). The floors of one building (the levels of an
+    aligned floor plan) share one row, so the picture is stored once and
+    belongs to the building, not to whichever level is the ground; a
+    single floor has its own. ``bbox`` is the box rendered, the box of the
+    geo anchor of every floor that shows it. The floor's own picture or CAD
+    drawing is drawn over it."""
+
+    BASEMAPS = [("map", "Map"), ("sat", "Satellite")]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="floor_plan_maps"
+    )
+    site = models.ForeignKey(
+        Site, on_delete=models.CASCADE, related_name="floor_plan_maps"
+    )
+    image = models.ImageField(upload_to=_map_upload_to, max_length=255)
+    # [south, west, north, east] in degrees.
+    bbox = models.JSONField(null=True, blank=True)
+    zoom = models.PositiveSmallIntegerField(null=True, blank=True)
+    basemap = models.CharField(max_length=8, choices=BASEMAPS, default="map")
+    attribution = models.CharField(max_length=512, blank=True, default="")
+    captured_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-captured_at"]
+
+    def __str__(self) -> str:
+        return f"Map of {self.site}" if self.site_id else "Map"
+
+
 class FloorPlan(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
-    """The physical layout of a Location (a room/floor): a grid of placed
-    tiles, optionally over an uploaded blueprint image."""
+    """One floor of a floor plan: the physical layout of a Location as a grid
+    of placed tiles, optionally over an uploaded blueprint image. ``stack``
+    is the floor plan it is a floor of; ``name`` is the floor's own name
+    ("B1", "Ground", "2")."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     tenant = models.ForeignKey(
         Tenant, on_delete=models.CASCADE, related_name="floor_plans"
     )
+    # Always its floor plan's (stack's) site. ``location`` is null on a
+    # site-wide floor: its area links, pickers and placement span the site.
+    site = models.ForeignKey(
+        Site, on_delete=models.CASCADE, null=True, related_name="floor_plans"
+    )
     location = models.ForeignKey(
-        Location, on_delete=models.CASCADE, related_name="floor_plans"
+        Location, on_delete=models.CASCADE, null=True, blank=True,
+        related_name="floor_plans",
     )
     name = models.CharField(max_length=128)
     grid_width = models.PositiveSmallIntegerField(
-        default=24, validators=[MinValueValidator(1), MaxValueValidator(512)]
+        default=24,
+        validators=[MinValueValidator(1), MaxValueValidator(FLOOR_PLAN_MAX_GRID)],
     )
     grid_height = models.PositiveSmallIntegerField(
-        default=16, validators=[MinValueValidator(1), MaxValueValidator(512)]
+        default=16,
+        validators=[MinValueValidator(1), MaxValueValidator(FLOOR_PLAN_MAX_GRID)],
     )
+
     background_image = models.ImageField(
         upload_to="floor-plans/",
         blank=True,
@@ -7526,18 +11203,274 @@ class FloorPlan(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     # same trick as TopologyView.state, so it evolves without migrations.
     state = models.JSONField(default=dict, blank=True)
     description = models.TextField(blank=True, default="")
+    # The floor plan this is a floor of. RESTRICT: a stack goes only with its
+    # floors (the stack endpoint deletes them first; a location or tenant
+    # delete takes both). Null only for a plan outside any stack.
+    stack = models.ForeignKey(
+        FloorPlanStack, on_delete=models.RESTRICT, null=True, blank=True,
+        related_name="floors",
+    )
+    # Sort key inside the stack, lowest first (negative for basements is fine).
+    floor_order = models.SmallIntegerField(default=0, db_default=0)
+    # Height of the floor (its finished floor level) above the site's
+    # reference level. Null on a floor of an aligned stack: computed from the
+    # floors below (api/floor_stacks.stack_elevations).
+    elevation_mm = models.IntegerField(null=True, blank=True)
+    # The slab under this floor: a storey is the floor below's ceiling plus
+    # this floor's slab.
+    slab_mm = models.PositiveSmallIntegerField(
+        default=300, db_default=300, validators=[MaxValueValidator(5000)],
+    )
+    # On an aligned stack: this floor's offset against the stack's frame, in
+    # its own cells (dx, dy) and degrees (rotation about the grid's centre).
+    align_dx = models.FloatField(default=0, db_default=0)
+    align_dy = models.FloatField(default=0, db_default=0)
+    align_rot = models.FloatField(default=0, db_default=0)
+    # "grid": tiles on whole cells at quarter turns, never stacked (the plan
+    # as it always was). "free": any position, size and angle, objects may
+    # overlap. Back to grid only through snap-all.
+    LAYOUT_MODES = [("grid", "Grid"), ("free", "Free")]
+    layout_mode = models.CharField(
+        max_length=8, choices=LAYOUT_MODES, default="grid", db_default="grid"
+    )
+    # Snapshots (api/floor_plan_snapshots.py). "plan": a canvas holding its
+    # own objects. "view": a live view of ``crop`` of ``source`` - it holds
+    # nothing; its contents are the source's objects inside the crop, and an
+    # edit made through it is an edit of those. A copy is a "plan" whose
+    # ``source`` is provenance only. The API refuses to delete a plan that
+    # views still show; SET_NULL covers the cascades that bypass it.
+    KINDS = [("plan", "Plan"), ("view", "View")]
+    kind = models.CharField(max_length=8, choices=KINDS, default="plan", db_default="plan")
+    source = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="snapshots",
+    )
+    # {"x", "y", "w", "h"} in whole cells of the source.
+    crop = models.JSONField(null=True, blank=True)
+    snapshot_at = models.DateTimeField(null=True, blank=True)
+    # A live view made from a room, location or area drawn on its source
+    # follows it: its crop is the area's bounding box in whole cells plus
+    # ``source_margin`` cells, worked out on every read. Deleting the area
+    # freezes ``crop`` where it last was (floor_plan_snapshots).
+    source_area = models.ForeignKey(
+        "FloorPlanArea", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="views",
+    )
+    source_margin = models.PositiveSmallIntegerField(default=0, db_default=0)
+    # The geo anchor of a plan made from the Site map
+    # (api/floor_plan_geo.py): the box of the map its grid spans,
+    # [south, west, north, east] in degrees, linear in Web Mercator across
+    # the grid; the metres one cell is there; the basemap and tile zoom of
+    # the background rendered for it, and when that was captured (null: no
+    # map background). Null ``geo_bbox``: a plan with no tie to the map.
+    geo_bbox = models.JSONField(null=True, blank=True)
+    geo_mpc = models.FloatField(null=True, blank=True)
+    geo_zoom = models.PositiveSmallIntegerField(null=True, blank=True)
+    geo_basemap = models.CharField(
+        max_length=8, blank=True, default="", db_default="",
+        choices=[("", "None"), ("map", "Map"), ("sat", "Satellite")],
+    )
+    geo_captured_at = models.DateTimeField(null=True, blank=True)
+    # Two background layers, drawn in this order: the base map (a Site map
+    # snapshot, shared by the levels of one building) and the floor's own
+    # picture (``background_image``) or CAD drawing over it. ``map_shown``
+    # null is the default: shown, except on a basement (a level below
+    # ground of an aligned floor plan); True or False is set by hand.
+    base_map = models.ForeignKey(
+        FloorPlanMap, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="floors",
+    )
+    map_opacity = models.PositiveSmallIntegerField(
+        default=60, db_default=60, validators=[MaxValueValidator(100)],
+        help_text="Percent.",
+    )
+    map_shown = models.BooleanField(null=True, blank=True)
+    background_shown = models.BooleanField(default=True, db_default=True)
 
     class Meta:
         ordering = ["name"]
         constraints = [
+            # A floor name is unique inside its floor plan, so two buildings
+            # under one location can each have a "1".
+            models.UniqueConstraint(
+                fields=["stack", "name"],
+                condition=models.Q(stack__isnull=False),
+                name="uniq_floorplan_stack_name",
+            ),
             models.UniqueConstraint(
                 fields=["tenant", "location", "name"],
-                name="uniq_floorplan_tenant_location_name",
-            )
+                condition=models.Q(stack__isnull=True),
+                name="uniq_floorplan_unstacked_location_name",
+            ),
+            models.UniqueConstraint(
+                fields=["tenant", "site", "name"],
+                condition=models.Q(stack__isnull=True, location__isnull=True),
+                name="uniq_floorplan_unstacked_site_name",
+            ),
         ]
 
     def __str__(self) -> str:
         return self.name
+
+    def save(self, *args, **kwargs):
+        # The site follows the stack, else the location (callers that name
+        # only a location keep working).
+        if self.site_id is None:
+            if self.stack_id is not None:
+                self.site_id = self.stack.site_id
+            elif self.location_id is not None:
+                self.site_id = self.location.site_id
+        # Every new plan is a floor of some floor plan: one created without a
+        # stack (an import, an older script) gets a stack of its own, named
+        # after it.
+        if self._state.adding and self.stack_id is None and self.tenant_id \
+                and self.site_id:
+            self.stack = FloorPlanStack.objects.create(
+                tenant_id=self.tenant_id, site_id=self.site_id,
+                location_id=self.location_id,
+                name=unique_stack_name(
+                    self.tenant_id, self.location_id, self.name, site_id=self.site_id
+                ),
+            )
+        super().save(*args, **kwargs)
+
+
+def unique_stack_name(tenant_id, location_id, base: str, exclude=None, *,
+                      site_id=None) -> str:
+    """``base``, or ``base 2``, ``base 3``… - the first name no floor plan
+    (stack) at that location has yet; with no location, no site-wide floor
+    plan of ``site_id``."""
+    maxlen = FloorPlanStack._meta.get_field("name").max_length
+    base = (base or "Floor plan")[:maxlen]
+    if location_id is not None:
+        taken = FloorPlanStack.objects.filter(tenant_id=tenant_id, location_id=location_id)
+    else:
+        taken = FloorPlanStack.objects.filter(
+            tenant_id=tenant_id, site_id=site_id, location__isnull=True
+        )
+    if exclude is not None:
+        taken = taken.exclude(pk=exclude)
+    names = set(taken.values_list("name", flat=True))
+    name, n = base, 2
+    while name in names:
+        suffix = f" {n}"
+        name = base[: maxlen - len(suffix)] + suffix
+        n += 1
+    return name
+
+
+def _cad_upload_to(instance, filename: str) -> str:
+    """Every file of a plan's drawing lives in ``floor-plans/cad/<plan id>/``,
+    under a random name: the media view finds the plan from the folder, and a
+    new upload never reuses a cached URL."""
+    ext = os.path.splitext(filename)[1].lower()[:8]
+    return f"floor-plans/cad/{instance.floor_plan_id}/{uuid.uuid4().hex}{ext}"
+
+
+class FloorPlanDrawing(TimestampedModel):
+    """A CAD drawing (DXF, or DWG through a converter) as a floor plan's
+    background. One per plan. The upload is processed by an RQ job
+    (``api/cad_render.py``) into a sanitised, layered SVG plus the drawing's
+    units, extents and layers; ``placement`` holds how the plan shows it."""
+
+    SOURCE_KINDS = [("dxf", "DXF"), ("dwg", "DWG")]
+    STATUS_CHOICES = [("queued", "Queued"), ("ready", "Ready"), ("failed", "Failed")]
+    SCALE_SOURCES = [
+        ("units", "Drawing units"), ("calibration", "Calibration"),
+        ("override", "Units override"), ("assumed", "Assumed"),
+    ]
+    # The units an operator may say the drawing is in, when the file's
+    # $INSUNITS is wrong or missing: cad_engine's names and their scale.
+    UNITS_OVERRIDES = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "in": 25.4, "ft": 304.8}
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="floor_plan_drawings"
+    )
+    floor_plan = models.OneToOneField(
+        FloorPlan, on_delete=models.CASCADE, related_name="drawing"
+    )
+    source = models.FileField(upload_to=_cad_upload_to, max_length=255)
+    source_name = models.CharField(max_length=255, blank=True, default="")
+    source_kind = models.CharField(max_length=8, choices=SOURCE_KINDS)
+    source_bytes = models.PositiveBigIntegerField(default=0)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default="queued")
+    error = models.TextField(blank=True, default="")
+    # $INSUNITS as read ("mm", "in", ... or "unitless") and the scale it gives.
+    units = models.CharField(max_length=16, blank=True, default="")
+    units_mm_per_unit = models.FloatField(null=True, blank=True)
+    # The units the operator says the drawing is in ("" = trust the file);
+    # wins over the file's units, loses to a calibration.
+    units_override = models.CharField(
+        max_length=8, blank=True, default="", db_default="",
+        choices=[(k, k) for k in UNITS_OVERRIDES],
+    )
+    # Two points in drawing units and the real distance between them; wins
+    # over the units when set. {"a": [x, y], "b": [x, y], "distance_mm": n}.
+    calibration = models.JSONField(null=True, blank=True)
+    # {"min_x", "min_y", "max_x", "max_y"} in drawing units.
+    extents = models.JSONField(null=True, blank=True)
+    # [{"name", "color", "on", "frozen", "entity_count", "kinds"}]
+    layers = models.JSONField(default=list, blank=True)
+    rendered = models.FileField(upload_to=_cad_upload_to, max_length=255, blank=True)
+    rendered_bytes = models.PositiveIntegerField(default=0)
+    rendered_elements = models.PositiveIntegerField(default=0)
+    # The simplification steps the render needed to fit the caps, in order.
+    simplified = models.JSONField(default=list, blank=True)
+    # What was left out: {"external": n, "infinite": n}.
+    skipped = models.JSONField(default=dict, blank=True)
+    # {"x_mm", "y_mm", "rotation", "opacity", "hidden_layers", "hide_text"}
+    placement = models.JSONField(default=dict, blank=True)
+    # Server renders with a set of layers left out, by key (the large-drawing
+    # path): {key: {"status", "file", "bytes", "elements", "error", ...}}.
+    variants = models.JSONField(default=dict, blank=True)
+    # {"min_x", "min_y", "max_x", "max_y"} in drawing units: a snapshot's copy
+    # renders only this part of the file (cad_engine --clip).
+    clip = models.JSONField(null=True, blank=True)
+    processed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["floor_plan"]
+
+    def __str__(self) -> str:
+        return f"{self.floor_plan} drawing"
+
+    @property
+    def mm_per_unit(self) -> float:
+        """The scale in effect: calibration, else the units override, else
+        the file's units, else 1 (the drawing is assumed to be in
+        millimetres until told otherwise)."""
+        cal = self.calibration if isinstance(self.calibration, dict) else None
+        if cal and cal.get("mm_per_unit"):
+            return float(cal["mm_per_unit"])
+        if self.units_override in self.UNITS_OVERRIDES:
+            return self.UNITS_OVERRIDES[self.units_override]
+        return float(self.units_mm_per_unit or 1.0)
+
+    @property
+    def scale_source(self) -> str:
+        cal = self.calibration if isinstance(self.calibration, dict) else None
+        if cal and cal.get("mm_per_unit"):
+            return "calibration"
+        if self.units_override in self.UNITS_OVERRIDES:
+            return "override"
+        return "units" if self.units_mm_per_unit else "assumed"
+
+
+def DELETE_BARE_TILE_ELSE_SET_NULL(collector, field, sub_objs, using):
+    """``on_delete`` for a floor-plan tile's link FKs (#573).
+
+    A tile with no tile type and no role draws from its link alone, so it
+    goes with the linked object (``floorplantile_type_or_link`` forbids a
+    tile with neither). A typed tile stays on the plan with its link
+    nulled. Part of the delete collector, so it holds on every path - a
+    single or bulk delete, admin, a site or tenant cascade - and each
+    removed tile is logged by the audit ``post_delete`` like any delete.
+    """
+    bare = sub_objs.filter(tile_type__isnull=True, role_type__isnull=True)
+    typed = sub_objs.exclude(tile_type__isnull=True, role_type__isnull=True)
+    models.CASCADE(collector, field, bare, using)
+    models.SET_NULL(collector, field, typed, using)
 
 
 class FloorPlanTile(TimestampedModel):
@@ -7558,7 +11491,6 @@ class FloorPlanTile(TimestampedModel):
         ("reserved", "Reserved"),
         ("decommissioning", "Decommissioning"),
     ]
-    ORIENTATION_CHOICES = [(0, "0°"), (90, "90°"), (180, "180°"), (270, "270°")]
     # link_kind → FK field name; exactly the reference-kind approach the
     # topology map + CableSerializer use.
     LINK_FIELDS = {
@@ -7567,6 +11499,7 @@ class FloorPlanTile(TimestampedModel):
         "device": "device",
         "powerpanel": "power_panel",
         "powerfeed": "power_feed",
+        "coolingsource": "cooling_source",
         "floorplan": "linked_floor_plan",
     }
 
@@ -7574,13 +11507,14 @@ class FloorPlanTile(TimestampedModel):
     floor_plan = models.ForeignKey(
         FloorPlan, on_delete=models.CASCADE, related_name="tiles"
     )
-    x = models.PositiveSmallIntegerField()
-    y = models.PositiveSmallIntegerField()
-    width = models.PositiveSmallIntegerField(
-        default=1, validators=[MinValueValidator(1), MaxValueValidator(512)]
+    # Cell units. Whole cells on a grid plan; any value on a free one.
+    x = models.FloatField(validators=[MinValueValidator(0)])
+    y = models.FloatField(validators=[MinValueValidator(0)])
+    width = models.FloatField(
+        default=1, validators=[MinValueValidator(0.01), MaxValueValidator(512)]
     )
-    height = models.PositiveSmallIntegerField(
-        default=1, validators=[MinValueValidator(1), MaxValueValidator(512)]
+    height = models.FloatField(
+        default=1, validators=[MinValueValidator(0.01), MaxValueValidator(512)]
     )
     tile_type = models.ForeignKey(
         FloorTileType,
@@ -7596,8 +11530,9 @@ class FloorPlanTile(TimestampedModel):
         blank=True,
         related_name="floor_tiles",
     )
+    # Degrees. Quarter turns on a grid plan; any whole degree on a free one.
     orientation = models.PositiveSmallIntegerField(
-        choices=ORIENTATION_CHOICES, default=0
+        default=0, validators=[MaxValueValidator(359)]
     )
     label = models.CharField(max_length=64, blank=True, default="")
     color = models.CharField(max_length=7, blank=True, default="")
@@ -7607,42 +11542,49 @@ class FloorPlanTile(TimestampedModel):
     link_kind = models.CharField(max_length=16, blank=True, default="")
     rack = models.ForeignKey(
         Rack,
-        on_delete=models.SET_NULL,
+        on_delete=DELETE_BARE_TILE_ELSE_SET_NULL,
         null=True,
         blank=True,
         related_name="floor_tiles",
     )
     cabinet = models.ForeignKey(
         "Cabinet",
-        on_delete=models.SET_NULL,
+        on_delete=DELETE_BARE_TILE_ELSE_SET_NULL,
         null=True,
         blank=True,
         related_name="floor_tiles",
     )
     device = models.ForeignKey(
         Device,
-        on_delete=models.SET_NULL,
+        on_delete=DELETE_BARE_TILE_ELSE_SET_NULL,
         null=True,
         blank=True,
         related_name="floor_tiles",
     )
     power_panel = models.ForeignKey(
         PowerPanel,
-        on_delete=models.SET_NULL,
+        on_delete=DELETE_BARE_TILE_ELSE_SET_NULL,
         null=True,
         blank=True,
         related_name="floor_tiles",
     )
     power_feed = models.ForeignKey(
         PowerFeed,
-        on_delete=models.SET_NULL,
+        on_delete=DELETE_BARE_TILE_ELSE_SET_NULL,
+        null=True,
+        blank=True,
+        related_name="floor_tiles",
+    )
+    cooling_source = models.ForeignKey(
+        CoolingSource,
+        on_delete=DELETE_BARE_TILE_ELSE_SET_NULL,
         null=True,
         blank=True,
         related_name="floor_tiles",
     )
     linked_floor_plan = models.ForeignKey(
         FloorPlan,
-        on_delete=models.SET_NULL,
+        on_delete=DELETE_BARE_TILE_ELSE_SET_NULL,
         null=True,
         blank=True,
         related_name="linked_from_tiles",
@@ -7671,17 +11613,51 @@ class FloorPlanTile(TimestampedModel):
         help_text="Pan-tilt-zoom: coverage renders as a full 360° ring "
                   "(radius = reach) instead of a fixed cone.",
     )
+    DISPLAY_CHOICES = [("icon", "Icon"), ("photo", "Photo")]
+    # How a device or rack tile draws: its coloured box, or its photo (the
+    # object's first image, else its device type's front image). A tile
+    # without a photo draws as an icon whatever this says.
+    display = models.CharField(
+        max_length=8, choices=DISPLAY_CHOICES, default="icon", db_default="icon"
+    )
+    # Stacking order on a free plan, where tiles may overlap.
+    z = models.SmallIntegerField(default=0, db_default=0)
+    # A riser: where cables leave this floor for another (a shaft, a sleeve
+    # through the slab). It pairs with one riser tile on another floor of
+    # the site - ``riser_to`` on either side names the other - and a cable
+    # with an end on each floor is routed to it on both (api/cable_routing).
+    riser = models.BooleanField(default=False, db_default=False)
+    riser_to = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="riser_from",
+    )
+    # The vertical run between the two floors. Blank: from the floors'
+    # elevations, else their ceiling heights (cable_routing.riser_vertical_mm).
+    riser_height_mm = models.PositiveIntegerField(
+        null=True, blank=True, validators=[MaxValueValidator(200000)],
+    )
 
     class Meta:
         ordering = ["y", "x"]
         indexes = [models.Index(fields=["floor_plan"])]
         constraints = [
             models.CheckConstraint(
-                name="floorplantile_exactly_one_type",
-                # Exactly one of tile_type / role_type.
+                name="floorplantile_type_or_link",
+                # Exactly one of tile_type / role_type - or neither on a tile
+                # linked to an object, which draws from that object.
                 check=(
                     models.Q(tile_type__isnull=False, role_type__isnull=True)
                     | models.Q(tile_type__isnull=True, role_type__isnull=False)
+                    | models.Q(
+                        models.Q(tile_type__isnull=True, role_type__isnull=True),
+                        models.Q(rack__isnull=False)
+                        | models.Q(cabinet__isnull=False)
+                        | models.Q(device__isnull=False)
+                        | models.Q(power_panel__isnull=False)
+                        | models.Q(power_feed__isnull=False)
+                        | models.Q(cooling_source__isnull=False)
+                        | models.Q(linked_floor_plan__isnull=False),
+                    )
                 ),
             ),
             models.CheckConstraint(
@@ -7694,9 +11670,11 @@ class FloorPlanTile(TimestampedModel):
                             f"{f}__isnull": True
                             for f in [
                                 "rack",
+                                "cabinet",
                                 "device",
                                 "power_panel",
                                 "power_feed",
+                                "cooling_source",
                                 "linked_floor_plan",
                             ]
                         }
@@ -7713,6 +11691,7 @@ class FloorPlanTile(TimestampedModel):
                                         "device",
                                         "power_panel",
                                         "power_feed",
+                                        "cooling_source",
                                         "linked_floor_plan",
                                     ]
                                     if other != set_field
@@ -7725,6 +11704,7 @@ class FloorPlanTile(TimestampedModel):
                             "device",
                             "power_panel",
                             "power_feed",
+                            "cooling_source",
                             "linked_floor_plan",
                         ]
                     ],
@@ -7853,6 +11833,10 @@ class FloorPlanTray(TimestampedModel):
         Cable, blank=True, related_name="trays",
         help_text="The physical cables routed through this tray.",
     )
+    capacity = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="How many cables the run holds. Blank: no limit is known.",
+    )
 
     class Meta:
         ordering = ["name"]
@@ -7863,10 +11847,13 @@ class FloorPlanTray(TimestampedModel):
 
 
 class FloorPlanRaisedFloorArea(TimestampedModel):
-    """A raised-floor region of a plan: a rectangle of grid cells standing on
-    pedestals with a cable plenum underneath. Rooms are rarely uniformly
-    raised - the DC pad is, the adjoining corridor isn't - so the raised
-    floor is per-area, and an L-shaped pad is simply two rectangles.
+    """A raised-floor region of a plan standing on pedestals with a cable
+    plenum underneath: a rectangle of grid cells, or - when ``points`` is
+    set - a polygon in cell units (a hall turned on the plan, an L-shaped
+    pad). Rooms are rarely uniformly raised - the DC pad is, the adjoining
+    corridor isn't - so the raised floor is per-area. A polygon's
+    ``x``/``y``/``width``/``height`` are the whole cells it covers, kept for
+    readers that only need a box.
 
     The plenum depth drives two things: how deep underfloor trays/cables sit
     (in the 3D room and in route-length estimation's vertical-drop term), and
@@ -7891,6 +11878,9 @@ class FloorPlanRaisedFloorArea(TimestampedModel):
         help_text="Void depth under the finished floor - how far below 0 the "
         "structural slab sits here.",
     )
+    # [[x, y], ...] in cell units, rounded to 0.001 cell; empty = the
+    # rectangle above.
+    points = models.JSONField(default=list, blank=True, db_default=[])
     label = models.CharField(max_length=64, blank=True, default="")
     color = models.CharField(max_length=7, blank=True, default="")
 
@@ -7903,9 +11893,14 @@ class FloorPlanRaisedFloorArea(TimestampedModel):
 
 
 class FloorPlanWall(TimestampedModel):
-    """A wall drawn on a floor plan: a polyline on the same half-cell lattice
-    trays use, so a wall can run along the boundary BETWEEN two tiles or down
-    the centreline OF a tile. ``openings`` are door/passage spans along the
+    """A wall drawn on a floor plan: a polyline in cell units. Drawn by hand
+    its points sit on the half-cell lattice trays use, so a wall can run
+    along the boundary BETWEEN two tiles or down the centreline OF a tile;
+    a wall made from an area's outline follows that outline exactly (any
+    point within the grid, to 0.001 cell). ``source_area`` is the area it
+    was made from while the two stay linked: the area carries its walls
+    when it moves, and the editor offers to rebuild them when it is
+    reshaped. ``openings`` are door/passage spans along the
     polyline's segments; v1 doors are pure geometry (no per-door metadata),
     so they live as JSON on the wall - one PATCH keeps wall + doors atomic,
     exactly how a tray keeps its whole geometry in ``points``.
@@ -7918,18 +11913,33 @@ class FloorPlanWall(TimestampedModel):
         FloorPlan, on_delete=models.CASCADE, related_name="walls"
     )
     label = models.CharField(max_length=64, blank=True, default="")
-    # [[x, y], …] in cell units snapped to the half-cell lattice.
+    # [[x, y], …] in cell units, rounded to 0.001 cell.
     points = models.JSONField(default=list)
+    source_area = models.ForeignKey(
+        "FloorPlanArea", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="linked_walls",
+        help_text="The area this wall was made from, while linked to it.",
+    )
     height_mm = models.PositiveSmallIntegerField(
         null=True, blank=True,
         validators=[MinValueValidator(200), MaxValueValidator(20000)],
         help_text="Blank = full height (the plan's ceiling).",
     )
+    thickness_mm = models.PositiveSmallIntegerField(
+        null=True, blank=True,
+        validators=[MinValueValidator(20), MaxValueValidator(2000)],
+        help_text="Blank = the standard 100 mm.",
+    )
     color = models.CharField(max_length=7, blank=True, default="")
-    # [{"seg": int, "from": float, "to": float, "height_mm": int|null}, …] -
-    # spans along segment ``seg`` measured in cell units from its start
-    # vertex; null height renders a standard 2100 mm door.
+    # [{"seg": int, "from": float, "to": float, "height_mm": int|null,
+    #   "hinge"?: "start"|"end", "side"?: "left"|"right"}, …] - spans along
+    # segment ``seg`` measured in cell units from its start vertex; null
+    # height renders a standard 2100 mm door. ``hinge`` and ``side`` give a
+    # door its leaf and swing; without them it is a plain opening.
     openings = models.JSONField(default=list, blank=True)
+    # An outer wall of the building: what "Copy outer walls" takes to a new
+    # level and what outlines the slab in the 3D building.
+    exterior = models.BooleanField(default=False, db_default=False)
 
     class Meta:
         ordering = ["label"]
@@ -7937,6 +11947,269 @@ class FloorPlanWall(TimestampedModel):
 
     def __str__(self) -> str:
         return self.label or f"wall ({len(self.points or [])} pts)"
+
+
+class AreaType(NumIdMixin, TimestampedModel):
+    """What a plain floor-plan area is ("Parking", "Fence", "Road",
+    "Gate"…): an editable tenant catalog with a colour, a fill pattern and
+    an icon. Nothing is seeded; behaviour never keys off a type, it only
+    names and draws the areas. A type applies to areas linked to neither a
+    room nor a location - those wear their room's or location's colour."""
+
+    PATTERNS = [
+        ("solid", "Solid"),
+        ("hatched", "Hatched"),
+        ("crosshatched", "Cross-hatched"),
+        ("dotted", "Dotted"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="area_types"
+    )
+    name = models.CharField(max_length=64)
+    slug = models.SlugField(max_length=64)
+    color = models.CharField(max_length=7, blank=True, default="")
+    pattern = models.CharField(max_length=16, choices=PATTERNS, default="solid")
+    icon = models.CharField(
+        max_length=48,
+        blank=True,
+        default="",
+        help_text="Lucide icon name (e.g. car, fence, trees).",
+    )
+    description = models.TextField(blank=True, default="")
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "slug"], name="uniq_areatype_tenant_slug"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class FloorPlanArea(TimestampedModel):
+    """A room, a location or a plain area drawn on one floor: a rectangle
+    (turned about its centre) or a polygon, in cell units. Its colour is the
+    linked room's or location's, else its own, else its area type's (plain
+    areas only). Drawn under the tiles, over the background and zone tiles;
+    areas may overlap (a cage in a hall)."""
+
+    SHAPES = [("rect", "Rectangle"), ("polygon", "Polygon")]
+    BORDERS = [("solid", "Solid"), ("dashed", "Dashed"), ("none", "None")]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    floor_plan = models.ForeignKey(
+        FloorPlan, on_delete=models.CASCADE, related_name="areas"
+    )
+    shape = models.CharField(max_length=8, choices=SHAPES, default="rect")
+    # The rectangle's box (top-left, unturned); a polygon's bounding box.
+    x = models.FloatField(default=0)
+    y = models.FloatField(default=0)
+    width = models.FloatField(default=1)
+    height = models.FloatField(default=1)
+    rotation = models.FloatField(
+        default=0, help_text="Degrees about the centre (rectangles only)."
+    )
+    # [[x, y], ...] in cell units (polygons only).
+    points = models.JSONField(default=list, blank=True)
+    room = models.ForeignKey(
+        Room, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="floor_plan_areas",
+    )
+    location = models.ForeignKey(
+        Location, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="floor_plan_areas",
+    )
+    label = models.CharField(
+        max_length=64, blank=True, default="",
+        help_text="Shown in place of the linked room's or location's name.",
+    )
+    # What a plain area is (parking, fence…); never set while a room or a
+    # location is linked - those wear the linked object's colour.
+    area_type = models.ForeignKey(
+        AreaType, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="areas",
+    )
+    color = models.CharField(max_length=7, blank=True, default="")
+    fill_opacity = models.PositiveSmallIntegerField(
+        default=15, validators=[MaxValueValidator(100)], help_text="Percent."
+    )
+    border = models.CharField(max_length=8, choices=BORDERS, default="solid")
+    show_name = models.BooleanField(default=True)
+    # How the name is drawn, over the plan's default (state.area_names):
+    # {"position", "size", "color", "plate"}, each optional - a key left
+    # out inherits. Validated by the serializer (api.serializers.area_name_style).
+    name_style = models.JSONField(default=dict, blank=True, db_default={})
+    z = models.SmallIntegerField(default=0, help_text="Draw order among areas.")
+    locked = models.BooleanField(default=False)
+    # The floor plan a click on the area opens in View (any floor, snapshot
+    # or live view the writer may view); a reader who may not view it reads
+    # null and ``opens_hidden``.
+    opens = models.ForeignKey(
+        FloorPlan, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="opened_by_areas",
+    )
+
+    class Meta:
+        ordering = ["z", "created_at"]
+        indexes = [models.Index(fields=["floor_plan"])]
+        constraints = [
+            models.CheckConstraint(
+                name="floorplanarea_room_or_location",
+                check=models.Q(room__isnull=True) | models.Q(location__isnull=True),
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.label or (str(self.room) if self.room_id else "") or (
+            str(self.location) if self.location_id else ""
+        ) or (self.area_type.name if self.area_type_id else "") or "Area"
+
+
+class FloorPlanLabel(TimestampedModel):
+    """Free text on a floor ("North side", "Loading dock"). Its size is the
+    text height on the floor in millimetres, so it scales with the plan."""
+
+    WEIGHTS = [("normal", "Normal"), ("bold", "Bold")]
+    ALIGNS = [("left", "Left"), ("center", "Center"), ("right", "Right")]
+    # Palette tokens the client maps to theme colours; blank = the ink.
+    COLORS = [
+        ("", "Default"), ("muted", "Muted"), ("red", "Red"), ("amber", "Amber"),
+        ("green", "Green"), ("blue", "Blue"), ("violet", "Violet"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    floor_plan = models.ForeignKey(
+        FloorPlan, on_delete=models.CASCADE, related_name="labels"
+    )
+    text = models.TextField()
+    x = models.FloatField(default=0)
+    y = models.FloatField(default=0)
+    # Null = sized to the text.
+    width = models.FloatField(null=True, blank=True)
+    height = models.FloatField(null=True, blank=True)
+    rotation = models.FloatField(default=0)
+    font_mm = models.PositiveSmallIntegerField(
+        default=300, validators=[MinValueValidator(20), MaxValueValidator(5000)],
+        help_text="Text height on the floor, in millimetres.",
+    )
+    weight = models.CharField(max_length=8, choices=WEIGHTS, default="normal")
+    align = models.CharField(max_length=8, choices=ALIGNS, default="left")
+    color = models.CharField(max_length=16, choices=COLORS, blank=True, default="")
+    plate = models.BooleanField(default=False)
+    # The plate's fill, from the same palette; blank = the theme's
+    # background. The text reads over it unless its own colour is set.
+    plate_color = models.CharField(
+        max_length=16, choices=COLORS, blank=True, default="", db_default=""
+    )
+    z = models.SmallIntegerField(default=0)
+    locked = models.BooleanField(default=False)
+    # The floor plan a click on the label opens in View (see FloorPlanArea).
+    opens = models.ForeignKey(
+        FloorPlan, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="opened_by_labels",
+    )
+    # A back label: the id of the area or label (on another plan) whose
+    # Back button made it. It opens that shape's plan; turning the button
+    # off deletes it. Copies and clones drop it.
+    pair_id = models.UUIDField(null=True, blank=True, db_index=True)
+    # Shown only in this live view of the plan: a back label made for a
+    # view lives on the view's source inside its crop, but is the view's
+    # own button, so neither the source nor its other views draw it.
+    shown_in = models.ForeignKey(
+        FloorPlan, on_delete=models.CASCADE, null=True, blank=True,
+        related_name="view_only_labels",
+    )
+
+    class Meta:
+        ordering = ["z", "created_at"]
+        indexes = [models.Index(fields=["floor_plan"])]
+
+    def __str__(self) -> str:
+        return (self.text or "").splitlines()[0][:64] if self.text else "Label"
+
+
+class FloorPlanCablePath(TimestampedModel):
+    """Where one cable runs on one floor plan: its stored, documented route.
+
+    One row per cable per plan. ``legs`` holds the geometry in the plan's
+    cell units, one leg per far tile (a breakout cable has several)::
+
+        [{"from": {"end": "A", "tile": id, "device": id, "at": [x, y]},
+          "to":   {"end": "B", "tile": id, "device": id, "at": [x, y]},
+          "points": [[x, y], ...],                  # the centreline
+          "trays": [{"id": id, "entry": [x, y], "exit": [x, y],
+                     "elevation_mm": 2700}, ...],   # in travel order
+          "waypoints": [[x, y], ...]}]              # free points, untrayed
+
+    ``from``/``to`` record the tile each end was routed from and its centre
+    then: a tile moved since, or a device now in another rack, makes the
+    path out of date. ``stale`` is also set when a tray it rides changes.
+    The length breakdown is in millimetres; ``length_mm`` is the total the
+    tenant's length rules give (slack, service loops, round-up step).
+
+    Scoped through its plan: ``tenant`` is the plan's (and the cable's).
+    Tray membership (``FloorPlanTray.cables``) stays the record of what is
+    in a tray; ``api/cable_routing.py`` keeps the two in step."""
+
+    KIND_CHOICES = [
+        ("trays", "Through trays"),
+        ("manual", "Manual"),
+        ("direct", "Direct"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="+")
+    floor_plan = models.ForeignKey(
+        FloorPlan, on_delete=models.CASCADE, related_name="cable_paths"
+    )
+    cable = models.ForeignKey(
+        Cable, on_delete=models.CASCADE, related_name="floor_plan_paths"
+    )
+    kind = models.CharField(max_length=16, choices=KIND_CHOICES, default="trays")
+    legs = models.JSONField(default=list, blank=True)
+    # Tray ids in the order the cable travels them, every leg together.
+    tray_order = models.JSONField(default=list, blank=True)
+    # The tiles the ends were routed from - what a tile's move or removal
+    # looks its paths up by.
+    tile_ids = models.JSONField(default=list, blank=True)
+    run_mm = models.PositiveIntegerField(default=0)
+    drop_a_mm = models.PositiveIntegerField(default=0)
+    drop_b_mm = models.PositiveIntegerField(default=0)
+    # Level changes between trays, and the service loops.
+    extra_mm = models.PositiveIntegerField(default=0)
+    slack_mm = models.PositiveIntegerField(default=0)
+    length_mm = models.PositiveIntegerField(default=0)
+    computed_at = models.DateTimeField(null=True, blank=True)
+    stale = models.BooleanField(default=False, db_default=False)
+    # A cable between floors: this floor's part runs from its end here to
+    # ``riser`` (a riser tile of this plan), and the far floor's row to the
+    # riser paired with it. ``riser_mm`` is the vertical run between them;
+    # both rows carry the cable's whole length, slack and service loops.
+    riser = models.ForeignKey(
+        FloorPlanTile, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="riser_paths",
+    )
+    riser_mm = models.PositiveIntegerField(default=0, db_default=0)
+
+    class Meta:
+        ordering = ["floor_plan", "created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["floor_plan", "cable"], name="floorplancablepath_one_per_plan"
+            ),
+        ]
+        indexes = [models.Index(fields=["cable"])]
+
+    def __str__(self) -> str:
+        try:
+            return f"{self.cable} on {self.floor_plan.name}"[:255]
+        except Exception:  # noqa: BLE001 - a row mid-cascade
+            return f"Cable path {self.pk}"
 
 
 class CableRoute(TimestampedModel):
@@ -7969,6 +12242,69 @@ class CableRoute(TimestampedModel):
 
     def __str__(self) -> str:
         return self.name
+
+
+class SiteMapOutline(TimestampedModel):
+    """A building (or any location) drawn on the geographic Site map: a
+    polygon of [lat, lng] points, usually linked to the Location it outlines.
+    Its colour is its own override, else the location type's, else the
+    location's; its label its own, else the location's code, else its name."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="site_map_outlines"
+    )
+    site = models.ForeignKey(
+        Site, on_delete=models.CASCADE, related_name="map_outlines"
+    )
+    location = models.ForeignKey(
+        Location, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="map_outlines",
+    )
+    # [[lat, lng], …] decimal degrees, 6 dp; 3 to 500 points, a simple ring.
+    points = models.JSONField(default=list)
+    label = models.CharField(
+        max_length=64, blank=True, default="",
+        help_text="Shown in place of the location's code or name.",
+    )
+    color = models.CharField(max_length=7, blank=True, default="")
+    z = models.SmallIntegerField(default=0, help_text="Draw order among outlines.")
+    locked = models.BooleanField(default=False)
+    # The floor plan "Open floor plan" opens, in place of the location's
+    # first floor.
+    opens = models.ForeignKey(
+        "FloorPlan", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="opened_by_outlines",
+    )
+
+    class Meta:
+        ordering = ["z", "created_at"]
+        indexes = [models.Index(fields=["tenant", "site"])]
+
+    def __str__(self) -> str:
+        return self.display_label or "Outline"
+
+    @property
+    def display_color(self) -> str:
+        """Its own colour, else its location type's, else its location's."""
+        if self.color:
+            return self.color
+        loc = self.location if self.location_id else None
+        if loc is None:
+            return ""
+        if loc.location_type_id and loc.location_type.color:
+            return loc.location_type.color
+        return loc.color or ""
+
+    @property
+    def display_label(self) -> str:
+        """Its own label, else its location's code, else its name."""
+        if self.label:
+            return self.label
+        loc = self.location if self.location_id else None
+        if loc is None:
+            return ""
+        return loc.code or loc.name
 
 
 class SearchEntry(models.Model):
@@ -8030,3 +12366,412 @@ class SearchEntry(models.Model):
 
     def __str__(self) -> str:
         return f"{self.object_type}:{self.title}"
+
+
+class PanelLayout(TimestampedModel):
+    """What a floor plan's detail panel shows for a device, rack or cabinet:
+    an ordered list of sections and fields (``api.panel_layouts``).
+
+    A layout applies to one scope: a device type, device role or device
+    profile; a rack type or rack role; a cabinet type or cabinet role; or
+    ``default`` - the tenant's own default for that kind. The most specific
+    match wins (type, then role, then profile, then the default); with no
+    row at all the panel uses the built-in default in code. ``scope_id``
+    names the scoped object (null for ``default``).
+
+    ``items`` is ``[{"section": "Label"} | {"field": "key"}, ...]`` - a
+    field key is a built-in attribute, a computed block (``monitoring``,
+    ``ports``, ``ips``, ``cables``, ``devices``) or ``cf:<custom field
+    key>``.
+
+    ``callout`` is the at most three field keys a callout on the 2D plan
+    adds under the object's name when its plain name will not sit cleanly
+    by its tile (``api.panel_layouts.CALLOUT_FIELDS``)."""
+
+    KIND_CHOICES = [("device", "Device"), ("rack", "Rack"), ("cabinet", "Cabinet")]
+    SCOPE_CHOICES = [
+        ("default", "Default"),
+        ("device_type", "Device type"),
+        ("device_role", "Device role"),
+        ("profile", "Device profile"),
+        ("rack_type", "Rack type"),
+        ("rack_role", "Rack role"),
+        ("cabinet_type", "Cabinet type"),
+        ("cabinet_role", "Cabinet role"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="panel_layouts"
+    )
+    object_kind = models.CharField(max_length=16, choices=KIND_CHOICES)
+    scope = models.CharField(max_length=16, choices=SCOPE_CHOICES, default="default")
+    scope_id = models.UUIDField(null=True, blank=True)
+    items = models.JSONField(default=list, blank=True)
+    callout = models.JSONField(
+        default=list, blank=True, db_default=models.Value([], models.JSONField())
+    )
+
+    class Meta:
+        ordering = ["object_kind", "scope", "created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "object_kind", "scope", "scope_id"],
+                name="uniq_panellayout_tenant_kind_scope",
+                nulls_distinct=False,
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.get_object_kind_display()} panel · {self.get_scope_display()}"
+
+
+# ─── Device dependencies (#450) ─────────────────────────────────────────────
+
+
+class DependencyMedium(_LabeledChoice):
+    """What a dependency runs over - Ethernet, fibre, radio, a VPN (#450).
+
+    An editable per-tenant catalog seeded with six rows
+    (``api.dependency_media_seeds``) so a new tenant can record dependencies
+    straight away; each row can be renamed, recoloured or deleted. ``icon``
+    and ``line_style`` style the dependency on the maps. A medium in use is
+    not deleted (``PROTECT``): the user moves its dependencies first."""
+
+    LINE_STYLE_CHOICES = [
+        ("solid", "Solid"),
+        ("dashed", "Dashed"),
+        ("dotted", "Dotted"),
+    ]
+
+    icon = models.CharField(max_length=64, blank=True, default="", db_default="")
+    line_style = models.CharField(
+        max_length=8, choices=LINE_STYLE_CHOICES, default="solid", db_default="solid",
+    )
+
+    class Meta(_LabeledChoice.Meta):
+        verbose_name = "dependency medium"
+        verbose_name_plural = "dependency media"
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "slug"],
+                                    name="uniq_dependencymedium_tenant_slug"),
+        ]
+
+
+class DeviceDependency(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """The downstream device depends on the upstream one (#450).
+
+    ``kind="peer"`` records a link between equals instead: drawn and listed,
+    never followed by the impact walk. A peer is stored with the lower UUID
+    as ``upstream`` so the pair reads the same whichever way it was entered.
+
+    Dependencies of one downstream that share a non-empty
+    ``redundancy_group`` back each other: the downstream is down only when
+    the whole group is. An ungrouped dependency is a group of its own.
+
+    The database refuses a self-reference, a second relation between the
+    same two devices in either direction (which also refuses a two-node
+    cycle and a peer beside a dependency), and a grouped peer. Longer cycles
+    are refused by ``api.dependencies.save_dependency``."""
+
+    KIND_DEPENDENCY = "dependency"
+    KIND_PEER = "peer"
+    KIND_CHOICES = [
+        (KIND_DEPENDENCY, "Dependency"),
+        (KIND_PEER, "Peer"),
+    ]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="device_dependencies"
+    )
+    upstream = models.ForeignKey(
+        "Device", on_delete=models.CASCADE, related_name="dependents"
+    )
+    downstream = models.ForeignKey(
+        "Device", on_delete=models.CASCADE, related_name="dependencies"
+    )
+    kind = models.CharField(
+        max_length=16, choices=KIND_CHOICES, default=KIND_DEPENDENCY,
+        db_default=KIND_DEPENDENCY,
+    )
+    medium = models.ForeignKey(
+        DependencyMedium, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="dependencies",
+    )
+    #: Dependencies of one downstream sharing a group back each other.
+    redundancy_group = models.CharField(max_length=64, blank=True, default="", db_default="")
+    description = models.CharField(max_length=200, blank=True, default="", db_default="")
+    comments = models.TextField(blank=True, default="", db_default="")
+
+    class Meta:
+        ordering = ["downstream__name", "upstream__name"]
+        verbose_name = "device dependency"
+        verbose_name_plural = "device dependencies"
+        constraints = [
+            models.CheckConstraint(
+                condition=~models.Q(upstream=models.F("downstream")),
+                name="devdep_no_self",
+            ),
+            models.UniqueConstraint(
+                Least("upstream", "downstream"),
+                Greatest("upstream", "downstream"),
+                "tenant",
+                name="devdep_one_per_pair",
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(kind="peer") | models.Q(redundancy_group=""),
+                name="devdep_peer_no_group",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["tenant", "upstream"], name="devdep_tenant_up_idx"),
+            models.Index(fields=["tenant", "downstream"], name="devdep_tenant_down_idx"),
+            models.Index(fields=["tenant", "kind"], name="devdep_tenant_kind_idx"),
+        ]
+
+    def __str__(self) -> str:
+        arrow = "↔" if self.kind == self.KIND_PEER else "→"
+        up = getattr(self.upstream, "name", "?") if self.upstream_id else "?"
+        down = getattr(self.downstream, "name", "?") if self.downstream_id else "?"
+        return f"{up} {arrow} {down}"
+
+    def normalise(self) -> None:
+        """A peer keeps the lower UUID upstream and no group."""
+        if self.kind != self.KIND_PEER:
+            return
+        self.redundancy_group = ""
+        if (self.upstream_id and self.downstream_id
+                and str(self.upstream_id) > str(self.downstream_id)):
+            up, down = self.upstream, self.downstream
+            self.upstream, self.downstream = down, up
+
+
+# ─── Stored list summaries (#527, #535) ──────────────────────────────────────
+#
+# Derived data the big lists page, filter, facet and sort on in SQL - what was
+# worked out per row in Python before. Each is rebuilt from its sources, never
+# adjusted by deltas (api.list_summaries); never edited, never change-logged.
+
+
+class ListSummaryDirty(models.Model):
+    """One summary row to rebuild: a MAC key (``kind="mac"``) or a device id
+    (``kind="port"``) whose sources changed. Written in the same transaction
+    as the change, so a rolled-back write leaves no mark and a committed one
+    is never lost; worked off by the background job and by the list itself
+    before it reads."""
+
+    id = models.BigAutoField(primary_key=True)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="+")
+    kind = models.CharField(max_length=16)
+    key = models.CharField(max_length=64)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "kind", "key"], name="list_summary_dirty_uniq"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.kind} {self.key}"
+
+
+class ListSummaryState(models.Model):
+    """Where a tenant's summary of one kind stands: ``built_at`` once a full
+    build has finished (until then the list says it is still building), and
+    the build's ``cursor`` so an interrupted one resumes where it stopped."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="+")
+    kind = models.CharField(max_length=16)
+    built_at = models.DateTimeField(null=True, blank=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    cursor = models.CharField(max_length=64, blank=True, default="")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "kind"], name="list_summary_state_uniq"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.kind} summary of {self.tenant_id}"
+
+
+class MacSummary(models.Model):
+    """One row of the MAC list (#527): a MAC value Danbyte records in a
+    tenant - on a device or VM interface, paired with an IP, or as a MAC
+    object - keyed as the list groups them (trimmed, lower case). Holds what
+    the list filters, counts and sorts on: how many rows of each source
+    carry it, its vendor (an object's override, the OUI resolution) and
+    where the network learned it. What a row shows is read live for the
+    page (api.mac_views)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="+")
+    key = models.CharField(max_length=64)
+    #: The key's 12 hex digits when it is a whole MAC, else blank - what the
+    #: learned sightings are matched by.
+    hex = models.CharField(max_length=12, blank=True, default="")
+    interfaces = models.PositiveIntegerField(default=0)
+    vm_interfaces = models.PositiveIntegerField(default=0)
+    ips = models.PositiveIntegerField(default=0)
+    mac_objects = models.PositiveIntegerField(default=0)
+    #: The first MAC object's vendor override (by number), else blank.
+    vendor_override = models.CharField(max_length=255, blank=True, default="")
+    #: The OUI resolution (api.oui.vendors_for), blank when nothing matches.
+    oui_vendor = models.CharField(max_length=255, blank=True, default="")
+    oui_source = models.CharField(max_length=16, blank=True, default="")
+    #: Where the network learned it (monitoring.mac_location.locate).
+    learned_device = models.ForeignKey(
+        "Device", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    learned_interface = models.ForeignKey(
+        "Interface", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    learned_port = models.CharField(max_length=128, blank=True, default="")
+    refreshed_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "key"], name="mac_summary_tenant_key"),
+        ]
+        indexes = [
+            models.Index(fields=["tenant", "hex"], name="mac_summary_tenant_hex"),
+        ]
+
+    def __str__(self) -> str:
+        return self.key
+
+
+
+class DevicePortStat(models.Model):
+    """A device's port counts by kind and state (#535) - what
+    ``api.port_utilization.port_kinds`` counts, stored so the Port
+    utilization list sorts and pages on them. Connected includes marked, as
+    there. The headline (with or without virtual interfaces, by the
+    setting) is summed at read. No row: the device has no counted port."""
+
+    device = models.OneToOneField(
+        "Device", on_delete=models.CASCADE, primary_key=True, related_name="port_stat"
+    )
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="+")
+    if_total = models.PositiveIntegerField(default=0)
+    if_connected = models.PositiveIntegerField(default=0)
+    if_reserved = models.PositiveIntegerField(default=0)
+    if_marked = models.PositiveIntegerField(default=0)
+    virt_total = models.PositiveIntegerField(default=0)
+    virt_connected = models.PositiveIntegerField(default=0)
+    virt_reserved = models.PositiveIntegerField(default=0)
+    virt_marked = models.PositiveIntegerField(default=0)
+    fp_total = models.PositiveIntegerField(default=0)
+    fp_connected = models.PositiveIntegerField(default=0)
+    fp_reserved = models.PositiveIntegerField(default=0)
+    fp_marked = models.PositiveIntegerField(default=0)
+    refreshed_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["tenant"], name="device_port_stat_tenant")]
+
+    def __str__(self) -> str:
+        return f"Ports of {self.device_id}"
+
+
+
+class LifecycleEntry(models.Model):
+    """One row of the Lifecycle page (#436, #535): a device's hardware, OS
+    or support coverage, a VM's OS, or an installed application. A database
+    view (``api_lifecycle_entry``, ``api.lifecycle_view``) over the devices,
+    VMs and installs, each value picked from its source's own tables - never
+    stale, nothing to keep up. The effective dates, days left, window and
+    status are worked out at read (``api.lifecycle_list``)."""
+
+    id = models.CharField(max_length=64, primary_key=True)
+    tenant = models.ForeignKey(Tenant, on_delete=models.DO_NOTHING, related_name="+")
+    kind = models.CharField(max_length=16)
+    source = models.CharField(max_length=16)
+    device = models.ForeignKey("Device", on_delete=models.DO_NOTHING, null=True,
+                               related_name="+")
+    virtual_machine = models.ForeignKey("VirtualMachine", on_delete=models.DO_NOTHING,
+                                        null=True, related_name="+")
+    install = models.ForeignKey("InstalledSoftware", on_delete=models.DO_NOTHING, null=True,
+                                related_name="+")
+    #: The device's or VM's name, site and role.
+    name = models.CharField(max_length=255)
+    site = models.ForeignKey("Site", on_delete=models.DO_NOTHING, null=True, related_name="+")
+    role = models.ForeignKey("DeviceRole", on_delete=models.DO_NOTHING, null=True,
+                             related_name="+")
+    #: The device type's manufacturer (every row of a device), or the
+    #: application's (a software row).
+    manufacturer = models.ForeignKey("Manufacturer", on_delete=models.DO_NOTHING, null=True,
+                                     related_name="+")
+    #: The device type, platform or application, and its name (an
+    #: application's with the version).
+    item_id = models.UUIDField(null=True)
+    item_name = models.CharField(max_length=255, null=True)
+    application = models.ForeignKey("Application", on_delete=models.DO_NOTHING, null=True,
+                                    related_name="+")
+    version = models.CharField(max_length=255, blank=True)
+    #: The dates someone entered, and the mapping that fills what is blank.
+    entered_start = models.DateField(null=True)
+    entered_end = models.DateField(null=True)
+    mapping = models.ForeignKey("compliance.EolMapping", on_delete=models.DO_NOTHING,
+                                null=True, related_name="+")
+    #: Coverage rows: the warranty, the device's latest contract end
+    #: (9999-12-31 for an open-ended one) and the contract with it.
+    warranty_end = models.DateField(null=True)
+    cov_contract_end = models.DateField(null=True)
+    cov_contract = models.ForeignKey("SupportContract", on_delete=models.DO_NOTHING, null=True,
+                                     related_name="+")
+
+    class Meta:
+        managed = False
+        db_table = "api_lifecycle_entry"
+
+    def __str__(self) -> str:
+        return self.id
+
+
+class InventoryEntry(models.Model):
+    """One row of the Inventory page (docs/dcim/stock.md): an inventory item
+    (in a port, loose on a device, or in stock) or an installed module. A
+    database view (``api_inventory_entry``, ``api.inventory_view``) over the
+    two tables - never stale, nothing to keep up. A module and the stock
+    item it becomes share one id (``api.stock``), so a unit is one row."""
+
+    id = models.UUIDField(primary_key=True)
+    #: ``item`` (an InventoryItem) or ``module`` (an installed Module).
+    source = models.CharField(max_length=16)
+    tenant = models.ForeignKey(Tenant, on_delete=models.DO_NOTHING, related_name="+")
+    #: ``port``, ``bay``, ``device`` or ``stock``.
+    home = models.CharField(max_length=16)
+    device = models.ForeignKey("Device", on_delete=models.DO_NOTHING, null=True,
+                               related_name="+")
+    site = models.ForeignKey("Site", on_delete=models.DO_NOTHING, null=True, related_name="+")
+    location = models.ForeignKey("Location", on_delete=models.DO_NOTHING, null=True,
+                                 related_name="+")
+    interface = models.ForeignKey("Interface", on_delete=models.DO_NOTHING, null=True,
+                                  related_name="+")
+    module_bay = models.ForeignKey("ModuleBay", on_delete=models.DO_NOTHING, null=True,
+                                   related_name="+")
+    module_type = models.ForeignKey("ModuleType", on_delete=models.DO_NOTHING, null=True,
+                                    related_name="+")
+    name = models.CharField(max_length=255)
+    kind = models.CharField(max_length=16)
+    manufacturer = models.ForeignKey("Manufacturer", on_delete=models.DO_NOTHING, null=True,
+                                     related_name="+")
+    part_id = models.CharField(max_length=128)
+    serial_number = models.CharField(max_length=255)
+    asset_tag = models.CharField(max_length=128)
+    status = models.ForeignKey("Status", on_delete=models.DO_NOTHING, null=True,
+                               related_name="+")
+    description = models.CharField(max_length=255)
+    created_at = models.DateTimeField()
+    updated_at = models.DateTimeField()
+
+    class Meta:
+        managed = False
+        db_table = "api_inventory_entry"
+
+    def __str__(self) -> str:
+        return self.name

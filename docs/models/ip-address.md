@@ -41,6 +41,17 @@ UniqueConstraint(
 
 Same IP in two VRFs is fine.
 
+## Site scope
+
+An address belongs to its own `site`, else its prefix's. A permission limited
+to sites reaches an address in another site's prefix no more than it reaches
+the prefix. Only an address with no site in a site-less prefix is shared.
+
+The API row and the export show `prefix`, `assigned_device`,
+`assigned_interface`, `switch`, `switch_interface`, `assigned_vm` and
+`assigned_vm_interface` only when the caller may view that row; otherwise the
+field is `null`.
+
 `vrf` is never set directly - it always mirrors `prefix.vrf`. Saving the address
 re-derives it, and moving the **prefix** into another VRF carries its addresses
 with it. To move an address between VRFs, point it at a prefix in the target VRF.
@@ -94,7 +105,9 @@ use it.
 - Must fall inside its parent prefix's CIDR - enforced in
   `IPAddressSerializer.validate()` (the SPA/API path): rejected with a 400 if the
   address isn't a member of the selected prefix's network, or if its family
-  (v4/v6) doesn't match.
+  (v4/v6) doesn't match. Judged when the address or prefix changes, in any
+  spelling: an address stored outside its prefix still saves from its form.
+  The *Allocate only from ranges* check follows the same rule.
 - Must not collide with another IP in the same `(tenant, vrf)` - DB-level unique
   constraint (failsafe).
 
@@ -102,6 +115,60 @@ use it.
 network portion from the prefix CIDR (the fully-fixed leading octets, e.g.
 `10.0.10.0/24` → `10.0.10.`) so the operator types only the host part. See
 `networkPrefill()` in `frontend/src/components/ip-form.tsx`.
+
+## Addresses a device or VM uses
+
+`GET /api/ips/?device=<id>` lists every address the device uses:
+
+- assigned to the device,
+- assigned to one of its interfaces,
+- its primary, OOB or secondary address, even when that address is assigned
+  to another object.
+
+`?virtual_machine=<id>` does the same for a VM: assigned to the VM, to one of
+its interfaces, or its primary address. Each address is listed once. A device
+or VM outside the active tenant lists nothing.
+
+`?assigned_vm=` and `?assigned_interface=` keep their narrower meaning: the
+address's own assignment only.
+
+The device and VM `ip_count`, the **IPs** tab and the Overview's **IP
+addresses** count use the same set (`api/ip_usage.py`).
+`GET /api/devices/<id>/ips/` returns it too. A device or VM list counts its
+page in one query, so a list costs the same however many addresses the
+tenant holds.
+
+## PRTG sensors
+
+With the PRTG integration on, an address PRTG reaches a device on gets a
+**Sensors** tab listing that device's PRTG sensors - see
+[Where sensors show up](../features/prtg.md#where-sensors-show-up). Its
+sensors and channels can be pinned to the address's Overview
+([Pinned sensors](../features/prtg.md#pinned-sensors)).
+
+## The IP address list's Tree
+
+The IP address list has the same **Filters** / **Tree** rail as the prefix
+list ([Browse by tree](../features/prefix-crud.md#browse-by-tree)). Pick a
+VRF and a prefix in the tree and the list shows the addresses inside that
+prefix - on it or on any prefix below it. With the tree open and nothing
+picked, it shows the VRF's addresses. The pick is `?within=<id>`, kept as a
+**Within …** chip when you switch back to Filters. Prefixes you may not view
+are left out of the tree as on the prefix list.
+
+A prefix's **IPs** tab has the same switch, with the tree showing the
+branch around that prefix for moving between prefix pages - see
+[On a prefix's page](../features/prefix-crud.md#on-a-prefixs-page).
+
+## API filters
+
+`GET /api/ips/` narrows by `search`, `dns_name`, `prefix`, `vrf` (`global`
+for the global table), `within` (a prefix id: the addresses on that prefix
+or on any prefix inside it; empty when you may not view it), `site`,
+`status`, `role`, `assigned_interface`, `assigned_vm`, `device`,
+`virtual_machine`, `monitoring_excluded` and `scope`, and by tag:
+`?tag=<slug>` and `?tag_id=<id>`, each repeatable, every tag named
+required. See [Filtering by tag](../reference/api.md#filtering-by-tag).
 
 ## Related
 

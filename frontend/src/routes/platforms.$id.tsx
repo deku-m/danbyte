@@ -1,22 +1,29 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useQuery } from "@tanstack/react-query"
-import { Pencil, Trash2 } from "lucide-react"
 import { useCallback, useState } from "react"
 
 import { api, type Platform } from "@/lib/api"
-import { Button } from "@/components/ui/button"
 import { QueryError } from "@/components/query-error"
 import { PlatformDeleteDialog } from "@/components/platform-delete-dialog"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { KvCard } from "@/components/kv-card"
 import type { KvRow } from "@/components/kv-card"
 import { EmbeddedDeviceTable } from "@/components/embedded-device-table"
+import { EmbeddedVmTable } from "@/components/embedded-tables"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
 import { LifecycleBadge } from "@/components/cells/lifecycle-cell"
 import { LifecycleCard } from "@/components/lifecycle-card"
+import { EolCard } from "@/components/eol-card"
+import { EolBadge } from "@/components/cells/eol-cell"
+import { Loading } from "@/components/loading"
+import { dash } from "@/components/cells/dash"
 import { useMe } from "@/lib/use-me"
+import { VulnerabilityMappingCard } from "@/components/vulnerabilities/mapping-card"
+import { VulnerabilitiesTab } from "@/components/vulnerabilities/vulnerabilities-tab"
+import { useVulnSettings } from "@/components/vulnerabilities/use-vuln-settings"
 
 export const Route = createFileRoute("/platforms/$id")({
   component: PlatformDetail,
@@ -28,8 +35,7 @@ function PlatformDetail() {
     queryKey: ["platform", id],
     queryFn: () => api<Platform>(`/api/platforms/${id}/`),
   })
-  if (q.isLoading)
-    return <p className="p-6 text-sm text-muted-foreground">Loading…</p>
+  if (q.isLoading) return <Loading />
   if (q.isError)
     return (
       <div className="p-6">
@@ -42,12 +48,13 @@ function PlatformDetail() {
 
 function Body({ platform: p }: { platform: Platform }) {
   const [tab, setTab] = useUrlTab<
-    "overview" | "devices" | "journal" | "history"
+    "overview" | "devices" | "vms" | "vulnerabilities" | "journal" | "history"
   >("overview")
   const nav = useNavigate()
   const [deleting, setDeleting] = useState<Platform | null>(null)
   const goBack = useCallback(() => nav({ to: "/platforms" }), [nav])
   const { canDo, humanIds } = useMe()
+  const vuln = useVulnSettings()
 
   const rows: KvRow[] = [
     ...(humanIds && p.numid != null
@@ -59,6 +66,46 @@ function Body({ platform: p }: { platform: Platform }) {
         ]
       : []),
     { label: "Devices", value: <span className="num">{p.device_count}</span> },
+    {
+      label: "Virtual machines",
+      value: <span className="num">{p.vm_count}</span>,
+    },
+    {
+      label: "Target version",
+      value: p.target_version ? (
+        <span className="font-mono">{p.target_version}</span>
+      ) : (
+        dash
+      ),
+    },
+    {
+      label: "Version pattern",
+      value: p.version_pattern ? (
+        <span className="font-mono break-all">{p.version_pattern}</span>
+      ) : (
+        dash
+      ),
+    },
+    {
+      label: "License",
+      value: p.license ? <span className="font-mono">{p.license}</span> : dash,
+    },
+    {
+      label: "Package URL",
+      value: p.purl_template ? (
+        <span className="font-mono break-all">{p.purl_template}</span>
+      ) : (
+        dash
+      ),
+    },
+    {
+      label: "CPE",
+      value: p.cpe_template ? (
+        <span className="font-mono break-all">{p.cpe_template}</span>
+      ) : (
+        dash
+      ),
+    },
   ]
 
   return (
@@ -67,31 +114,25 @@ function Body({ platform: p }: { platform: Platform }) {
       backLabel="Platforms"
       title={p.name}
       presence={{ type: "platform", id: p.id }}
-      actions={
-        <>
-          {canDo("platform", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/platforms/$id/edit" params={{ id: p.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("platform", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(p)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canDo("platform", "change") && (
+          <EditButton to="/platforms/$id/edit" params={{ id: p.id }} />
+        )
+      }
+      remove={
+        canDo("platform", "delete") && (
+          <DeleteButton onClick={() => setDeleting(p)} />
+        )
       }
       hero={
         <DetailHero
           title={p.name}
-          badges={<LifecycleBadge state={p.lifecycle_state} />}
+          badges={
+            <>
+              <LifecycleBadge state={p.lifecycle_state} />
+              {p.eol && p.eol.status !== "unknown" && <EolBadge info={p.eol} />}
+            </>
+          }
           subtitle={
             p.manufacturer && (
               <Link
@@ -109,6 +150,10 @@ function Body({ platform: p }: { platform: Platform }) {
       tabs={[
         { value: "overview", label: "Overview" },
         { value: "devices", label: "Devices", count: p.device_count },
+        { value: "vms", label: "Virtual machines", count: p.vm_count },
+        ...(vuln.enabled
+          ? [{ value: "vulnerabilities", label: "Vulnerabilities" }]
+          : []),
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -119,11 +164,28 @@ function Body({ platform: p }: { platform: Platform }) {
         <div className="max-w-xl space-y-6">
           <KvCard title="Platform" rows={rows} />
           <LifecycleCard item={p} title="OS lifecycle" />
+          <EolCard platform={p} canEdit={canDo("platform", "change")} />
+          <VulnerabilityMappingCard
+            subject="platform"
+            object={p}
+            canEdit={canDo("platform", "change")}
+          />
         </div>
       </DetailTab>
       <DetailTab value="devices">
         <EmbeddedDeviceTable filter={{ platform: p.id }} />
       </DetailTab>
+      <DetailTab value="vms">
+        <EmbeddedVmTable
+          filter={{ platform: p.id }}
+          emptyText="No virtual machines run this platform."
+        />
+      </DetailTab>
+      {vuln.enabled && (
+        <DetailTab value="vulnerabilities">
+          <VulnerabilitiesTab kind="platform" id={p.id} />
+        </DetailTab>
+      )}
       <DetailTab value="journal">
         <JournalPanel objectType="api.platform" objectId={p.id} />
       </DetailTab>

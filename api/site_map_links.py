@@ -42,12 +42,23 @@ MAX_LINKS = 50
 _PANEL_KINDS = ("front_port", "rear_port")
 
 
+def _include(request) -> set:
+    raw = request.query_params.get("include") or ""
+    return {token.strip() for token in raw.split(",")}
+
+
 def include_capacity(request) -> bool:
     """``?include=capacity`` - the map page asks for it; the dashboard and
     site-page mini maps share the same endpoints without it, and pay
     nothing for it."""
-    raw = request.query_params.get("include") or ""
-    return "capacity" in {token.strip() for token in raw.split(",")}
+    return "capacity" in _include(request)
+
+
+def include_dependencies(request) -> bool:
+    """``?include=dependencies`` on ``/api/site-map/connections/`` - the
+    map page asks for it while its Dependencies layer is on (#450); see
+    ``api.dependency_maps.site_map_lines``."""
+    return "dependencies" in _include(request)
 
 
 def _positions(kind, port) -> int:
@@ -280,7 +291,8 @@ class LinkFigures:
         ends, speeds, hidden = [], [], False
         for term in (term_a, term_z):
             ref = {
-                "site_id": str(term.site_id),
+                # A provider network end (#466) sits at no site.
+                "site_id": str(term.site_id) if term.site_id else None,
                 "termination": {
                     "id": str(term.id),
                     "side": term.term_side,
@@ -288,7 +300,11 @@ class LinkFigures:
                     "upstream_speed_kbps": term.upstream_speed_kbps,
                 },
             }
-            if self.walker is None:
+            if term.vm_interface_id is not None:
+                # Bound to a VM interface (#432): no cable to walk.
+                ref.update(self._vm_end(term.vm_interface, term.site_id))
+                ref["site_id"] = str(term.site_id) if term.site_id else None
+            elif self.walker is None:
                 ref.update(device=None, port=None, restricted=True)
             else:
                 end = self.walker.circuit_end(term.id)
@@ -322,6 +338,9 @@ class LinkFigures:
                 "port": _port_ref("interface", iface, interface_kbps(iface.speed)),
                 "restricted": False,
             }
+        return self._vm_end(vmi, site_id)
+
+    def _vm_end(self, vmi, site_id) -> dict:
         if not self.visible.vm(vmi.vm_id):
             return _hidden_end(str(site_id))
         return {

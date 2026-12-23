@@ -3,13 +3,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
 import {
-  api,
   type FrontPort,
   type FrontPortWritePayload,
-  type Paginated,
   type RearPort,
   type TagOption,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import {
   FormSection,
   FormCheckbox,
@@ -18,6 +17,7 @@ import {
   FormSelect,
   FormText,
   useFieldErrors,
+  FormCombobox,
 } from "@/components/forms"
 import { TagMultiSelect } from "@/components/cells/tag-multi-select"
 import { NameRangeHint } from "@/components/name-range-hint"
@@ -109,13 +109,12 @@ export function FrontPortForm({
 
   const rearPorts = useQuery({
     queryKey: ["rear-ports-picker", deviceId],
-    queryFn: () =>
-      api<Paginated<RearPort>>(`/api/rear-ports/?device=${deviceId}`),
+    queryFn: () => apiAll<RearPort>(`/api/rear-ports/?device=${deviceId}`),
     staleTime: 60_000,
   })
   const tags = useQuery({
     queryKey: ["tags-picker"],
-    queryFn: () => api<Paginated<TagOption>>("/api/tags/"),
+    queryFn: () => apiAll<TagOption>("/api/tags/"),
     staleTime: 10 * 60_000,
   })
 
@@ -265,7 +264,7 @@ export function FrontPortForm({
           />
         <NameRangeHint name={name} editing={isEdit} noun="front ports" />
         <div className="grid gap-3 @md:grid-cols-2">
-          <FormSelect
+          <FormCombobox
             label="Rear port"
             required
             value={rearPortId}
@@ -279,6 +278,8 @@ export function FrontPortForm({
               label: `${r.name} (${r.positions}p)`,
             }))}
             error={fieldErrors.rear_port_id}
+            searchPlaceholder="Search rear ports…"
+            emptyText="No rear ports."
           />
           <FormSelect
             label={showFibres ? "Start strand" : "Strand"}

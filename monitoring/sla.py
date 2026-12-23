@@ -480,8 +480,17 @@ def _circuit_addresses(circuit_ids) -> dict:
         assigned_interface_id__in=wanted
     ).values_list("pk", "assigned_interface_id"):
         by_iface[str(iface_id)].append(ip_id)
-    return {cid: [ip for i in sorted(ids) for ip in by_iface.get(i, [])]
-            for cid, ids in ifaces.items()}
+    out = {cid: [ip for i in sorted(ids) for ip in by_iface.get(i, [])]
+           for cid, ids in ifaces.items()}
+    # An end bound to a VM interface (#432) has no cable to trace: the
+    # addresses are that interface's own.
+    for circuit_id, ip_id in IPAddress.objects.filter(
+        assigned_vm_interface__circuit_terminations__circuit_id__in=circuit_ids
+    ).order_by("pk").values_list(
+        "assigned_vm_interface__circuit_terminations__circuit_id", "pk"
+    ):
+        out.setdefault(circuit_id, []).append(ip_id)
+    return out
 
 
 def _prefix_addresses(prefixes) -> dict:
@@ -521,9 +530,10 @@ def _prefix_addresses(prefixes) -> dict:
     return out
 
 
-def member_ip_ids(agreement_ids) -> set:
+def member_ip_ids(agreement_ids, tenant=None) -> set:
     """The addresses whose checks count for these agreements' members now -
-    what a dashboard or view scoped to an SLA narrows to."""
+    what a dashboard or view scoped to an SLA narrows to. ``tenant`` keeps
+    out agreements of any other tenant an id may name."""
     import uuid as _uuid
 
     from .models import SlaAgreement
@@ -536,7 +546,10 @@ def member_ip_ids(agreement_ids) -> set:
             continue
     now = timezone.now()
     out: set = set()
-    for agreement in SlaAgreement.objects.filter(pk__in=ids):
+    agreements = SlaAgreement.objects.filter(pk__in=ids)
+    if tenant is not None:
+        agreements = agreements.filter(tenant=tenant)
+    for agreement in agreements:
         members = resolve_members(agreement, now - timedelta(seconds=1), now)
         objects = _objects(members)
         for ips in _addresses(members, objects).values():
@@ -590,15 +603,28 @@ def _maintenance(agreement, start, end, members, objects) -> dict:
     for otype, ids in by_type.items():
         q |= Q(object_type=otype, object_id__in=ids)
     windows = defaultdict(list)
-    for otype, oid, s, e in (
+    recurring = defaultdict(list)
+    for otype, oid, s, e, event_id, rec in (
         EventImpact.objects.filter(q, tenant_id=agreement.tenant_id,
                                    event__kind="maintenance", event__starts_at__lt=end)
         .exclude(level="no_impact")
         .exclude(event__status__slug__in=_NOT_MAINTENANCE)
         .filter(Q(event__ends_at__isnull=True) | Q(event__ends_at__gt=start))
-        .values_list("object_type", "object_id", "event__starts_at", "event__ends_at")
+        .values_list("object_type", "object_id", "event__starts_at", "event__ends_at",
+                     "event_id", "event__recurrence")
     ):
-        windows[(otype, oid)].append((s, e or end))
+        if rec:
+            recurring[event_id].append((otype, oid))
+        else:
+            windows[(otype, oid)].append((s, e or end))
+    if recurring:
+        # A recurring event excuses its occurrences, not its validity span.
+        from .models import MaintenanceEvent
+
+        for event in MaintenanceEvent.objects.filter(pk__in=recurring):
+            spans = event.occurrences(start, end)
+            for key in recurring[event.pk]:
+                windows[key].extend(spans)
     out = {}
     for key, targets in target_of.items():
         spans = [w for t in targets for w in windows.get(t, [])]

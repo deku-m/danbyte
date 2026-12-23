@@ -21,10 +21,13 @@ import { AppSidebar } from "@/components/app-sidebar"
 import { ChatDock } from "@/components/chat/chat-dock-panel"
 import { ChatDockProvider } from "@/components/chat/chat-dock"
 import { SiteHeader } from "@/components/site-header"
-import { OnboardingWizard } from "@/components/onboarding-wizard"
+import { SetupWizard } from "@/components/setup/setup-wizard"
+import { GettingStartedDialog } from "@/components/setup/checklist"
+import { WhatsNew } from "@/components/whats-new/whats-new-dialog"
 import { UpdatePrompt } from "@/components/update-prompt"
 import { PresenceProvider } from "@/lib/presence-context"
 import { ErrorBoundary } from "@/components/error-boundary"
+import { IntegrationGate } from "@/components/integration-gate"
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster } from "@/components/ui/sonner"
@@ -123,6 +126,14 @@ export const Route = createRootRoute({
   component: AppLayout,
 })
 
+// Routes reachable without a session (see AppLayout).
+const PUBLIC_ROUTES = new Set([
+  "/login",
+  "/set-password",
+  "/forgot-password",
+  "/reset-password",
+])
+
 // AppLayout - every page hangs off this. Sidebar + header + outlet.
 // The SidebarProvider exposes a context that SidebarTrigger consumes,
 // so the toggle button in the header collapses/expands the sidebar.
@@ -138,7 +149,7 @@ function AppLayout() {
   // Routes reachable without a session - rendered bare, no sidebar, and the
   // auth guard never bounces them to /login. (Public share links were removed;
   // no /share/* exemption remains - every data route requires a session.)
-  const isPublic = pathname === "/login" || pathname === "/set-password"
+  const isPublic = PUBLIC_ROUTES.has(pathname)
 
   useEffect(() => {
     // The deployment name is the tab-title SUFFIX; each page prepends what
@@ -184,7 +195,7 @@ function AppLayout() {
     }
   }, [isLoading, me.is_authenticated, isPublic, pathname, navigate])
 
-  // Public routes (login, set-password) render bare (no sidebar chrome).
+  // Public routes (sign-in and password pages) render bare (no sidebar chrome).
   if (isPublic) return <Outlet />
 
   // SECURITY: never render an app page until we *know* the caller is
@@ -228,12 +239,21 @@ function AppLayout() {
                 extension mutating React's DOM on unmount) recovers the moment
                 the user navigates, instead of dead-until-refresh. */}
               <ErrorBoundary resetKey={pathname}>
-                <Outlet />
+                {/* An integration's pages while it is switched off: an
+                    empty state, not the API's 404 (#429). */}
+                <IntegrationGate pathname={pathname}>
+                  <Outlet />
+                </IntegrationGate>
               </ErrorBoundary>
             </div>
-            {/* First-run setup wizard - self-gates on a fresh tenant, renders
-              nothing otherwise. Mounted once here so it overlays any page. */}
-            <OnboardingWizard me={me} />
+            {/* First-time setup wizard - opens by itself on a fresh install
+              or tenant, else on request. Mounted once here so it overlays any
+              page; the getting-started list opens the same way. */}
+            <SetupWizard me={me} />
+            <GettingStartedDialog />
+            {/* Release highlights after an update - waits for the shell, the
+              setup wizard and any other dialog. */}
+            <WhatsNew me={me} />
           </SidebarInset>
           {/* Docked beside the app rather than over it, so the page stays
             usable while the assistant is open. */}

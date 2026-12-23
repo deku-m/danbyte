@@ -4,12 +4,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
-import type {
-  Paginated,
-  SiteOption,
-  SiteSettingsPayload,
-  TenantSettings,
-} from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import type { SiteOption, SiteSettingsPayload, TenantSettings } from "@/lib/api"
 import { useMe } from "@/lib/use-me"
 import { useSettingsScopes } from "@/components/settings/use-settings-scopes"
 import { useUrlEnum } from "@/lib/use-url-state"
@@ -17,7 +13,7 @@ import { openingScope } from "@/lib/settings-catalog"
 import { apiErrorToast } from "@/lib/api-toast"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Field, FormSelect } from "@/components/forms"
+import { Field, FormCombobox } from "@/components/forms"
 import { SegmentedTabs } from "@/components/segmented-tabs"
 import { QueryError } from "@/components/query-error"
 import {
@@ -26,6 +22,7 @@ import {
   SettingsHeader,
 } from "@/components/settings/settings-card"
 import { SmtpFields } from "@/components/settings/smtp-fields"
+import { EmailPreviewFrame } from "@/components/settings/email-preview-frame"
 import { useDeploymentSettings } from "@/components/settings/use-deployment-settings"
 
 export const Route = createFileRoute("/settings/email")({
@@ -165,7 +162,6 @@ function DeploymentEmail() {
 function TemplatesCard({ enabled }: { enabled: boolean }) {
   const [to, setTo] = useState("")
   const [key, setKey] = useState<string | null>(null)
-  const [height, setHeight] = useState(480)
 
   const templates = useQuery({
     queryKey: ["email-templates"],
@@ -209,23 +205,7 @@ function TemplatesCard({ enabled }: { enabled: boolean }) {
             items={list.map((t) => ({ value: t.key, label: t.label }))}
           />
         )}
-        {current && (
-          // Same origin, so the frame can report its height; sandboxed with
-          // nothing allowed, since a mail has nothing to run.
-          <iframe
-            key={current}
-            title="Email preview"
-            src={`/api/deployment/email/templates/${current}/`}
-            sandbox=""
-            className="w-full rounded-md border border-border bg-muted/30"
-            style={{ height }}
-            onLoad={(e) => {
-              const doc = e.currentTarget.contentDocument
-              if (doc)
-                setHeight(Math.max(320, doc.documentElement.scrollHeight))
-            }}
-          />
-        )}
+        {current && <EmailPreviewFrame key={current} template={current} />}
         <div className="flex flex-wrap items-end gap-2">
           <Field label="Recipient" className="min-w-64 flex-1">
             <Input
@@ -353,7 +333,7 @@ function SiteEmail() {
 
   const sitesQ = useQuery({
     queryKey: ["sites-picker"],
-    queryFn: () => api<Paginated<SiteOption>>("/api/sites/"),
+    queryFn: () => apiAll<SiteOption>("/api/sites/"),
     staleTime: 10 * 60_000,
   })
   const sites = (sitesQ.data?.results ?? []).filter(
@@ -415,11 +395,13 @@ function SiteEmail() {
   return (
     <div className="space-y-4">
       <div className="max-w-xs">
-        <FormSelect
+        <FormCombobox
           label="Site"
           value={siteId ?? ""}
           onChange={(v) => setSiteId(v)}
           options={sites.map((s) => ({ value: s.id, label: s.name }))}
+          searchPlaceholder="Search sites…"
+          emptyText="No sites."
         />
       </div>
 

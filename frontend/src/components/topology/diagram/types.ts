@@ -13,6 +13,7 @@ import type { EdgeLag } from "../lag-bundles"
 import type { Nub } from "./anchors"
 import type { CardBox } from "./card-layout"
 import type { PhotoShown } from "./photo-anchors"
+import type { ImpactMark } from "../what-if"
 
 // The Diagram tab's shared vocabulary: what the pure layout core (card
 // fields, card layout, anchors, link geometry) hands the renderers and the
@@ -52,7 +53,8 @@ export type SideCount = Record<Side, number>
 /**
  * Where a link end attaches to its node.
  * - `side`: `off` px along the side from its start (the left end of T/B,
- *   the top end of L/R). `port` names the interface; `id` its handle id.
+ *   the top end of L/R). `port` names the interface; `id` its handle id;
+ *   `text` is what the port prints when that is not its name (#541).
  *   `cap`: the side is on a photo taking its cables at its edge - the
  *   sides are the image's, and the node's box has this many px of
  *   caption under it. A line off the bottom leaves under the caption;
@@ -72,6 +74,7 @@ export type Anchor =
       side: Side
       off: number
       port?: string
+      text?: string
       id?: string
       cap?: number
     }
@@ -81,6 +84,7 @@ export type Anchor =
       fy: number
       exit: "T" | "B"
       port: string
+      text?: string
       stub?: true
     }
   | { k: "junction"; dir: Dir }
@@ -103,7 +107,8 @@ export interface End {
 
 /** One line of text placed on a card, card-relative. */
 export interface PlacedText {
-  /** Already cut to fit, with an ellipsis. */
+  /** As drawn: a card line already cut to fit, with an ellipsis; a name
+   * row whole (names wrap, never cut). */
   text: string
   size: number
   weight: Weight
@@ -210,6 +215,9 @@ export type LinkData = {
    * key in a saved view. */
   pairKey: string
   line: LineType
+  /** Where `line` comes from when an end's device or band sets it
+   * (line-source.ts); absent: the link's own line or the view's. */
+  lineFrom?: { kind: "device" | "band"; id: string }
   a: Anchor[]
   b: Anchor[]
   /** Cyclical: how the arc was asked for. `always`: the link's own line
@@ -251,6 +259,8 @@ export type DiagramEdgeData = LinkData & {
   ghost?: TopoEdge["data"]
   /** BGP overlay: the sessions between the pair. */
   bgp?: TopoEdge["data"]
+  /** Dependency overlay (#450): the dependency row. */
+  dependency?: TopoEdge["data"]
   /** Grouped map: the aggregated group edge. */
   group?: unknown
   /** Hovered or selected: labels show at every zoom. */
@@ -263,6 +273,8 @@ export type DiagramEdgeData = LinkData & {
 export type DiagramCardData = TopoNode["data"] & {
   /** Search miss or outside the spotlight. */
   dimmed?: boolean
+  /** "What if this fails?" (#450): its ring, merged in by the canvas. */
+  impact?: ImpactMark
   /** The device's monitoring state, merged in outside the build so a
    * refresh never re-lays the map out. */
   monitor?: CheckStatus | null
@@ -286,6 +298,8 @@ export type DiagramCardData = TopoNode["data"] & {
 export interface DiagramLinkRef {
   pairKey: string
   arc?: 1 | -1
+  /** The line it takes from an end's device or band, and which. */
+  inherited?: { line: LineType; kind: "device" | "band"; id: string }
 }
 
 /** The per-link override key: the two device ids, sorted, joined by "|". */

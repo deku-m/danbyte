@@ -3,22 +3,21 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
 import {
-  api,
   type Aggregate,
   type AggregateWritePayload,
-  type Paginated,
   type RIROption,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { CustomFieldInputs } from "@/components/custom-field-inputs"
 import {
   FormDate,
   FormFooter,
   FormSection,
-  FormSelect,
   FormTags,
   FormText,
   FormTextarea,
   useFieldErrors,
+  FormCombobox,
 } from "@/components/forms"
 import { useSaveObject } from "@/lib/save-object"
 
@@ -62,7 +61,7 @@ export function AggregateForm({
 
   const rirs = useQuery({
     queryKey: ["rirs-picker"],
-    queryFn: () => api<Paginated<RIROption>>("/api/rirs/?picker=1"),
+    queryFn: () => apiAll<RIROption>("/api/rirs/?picker=1"),
     staleTime: 10 * 60_000,
   })
 
@@ -127,7 +126,7 @@ export function AggregateForm({
         />
 
         <div className="grid gap-3 @md:grid-cols-2">
-          <FormSelect
+          <FormCombobox
             label="RIR"
             required
             value={rirId}
@@ -138,6 +137,8 @@ export function AggregateForm({
             }))}
             placeholder="Select a RIR"
             error={fieldErrors.rir_id}
+            searchPlaceholder="Search RIRs…"
+            emptyText="No RIRs."
           />
           <FormDate
             label="Date added"

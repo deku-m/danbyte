@@ -5,8 +5,8 @@ import { useState } from "react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type {
-  Paginated,
   ZabbixConnection,
   ZabbixSyncResult,
   ZabbixTestResult,
@@ -65,7 +65,7 @@ function ZabbixPage() {
 
   const connections = useQuery({
     queryKey: ["zabbix-connections"],
-    queryFn: () => api<Paginated<ZabbixConnection>>("/api/zabbix/connections/"),
+    queryFn: () => apiAll<ZabbixConnection>("/api/zabbix/connections/"),
   })
   const all = connections.data?.results ?? []
   const conn = all.find((c) => c.id === selectedId) ?? all.at(0)
@@ -141,7 +141,7 @@ function ZabbixPage() {
     <ListPageShell
       title="Zabbix"
       count={connections.data ? all.length : undefined}
-      actions={
+      add={
         canAdd && (
           <Button size="sm" onClick={() => setAdding(true)}>
             <Plus className="h-3.5 w-3.5" /> Add connection
@@ -378,6 +378,10 @@ function ConnectionCard({
       ) : (
         <Badge variant="secondary">Off</Badge>
       ),
+    },
+    {
+      label: "Server time zone",
+      value: conn.server_timezone || "Same as each event",
     },
     {
       label: "Last window sync",

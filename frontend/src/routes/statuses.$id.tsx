@@ -1,7 +1,6 @@
-import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
+import { createFileRoute, useNavigate } from "@tanstack/react-router"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useQuery } from "@tanstack/react-query"
-import { Pencil, Trash2 } from "lucide-react"
 import { useCallback, useState } from "react"
 
 import {
@@ -11,8 +10,8 @@ import {
   type Status,
 } from "@/lib/api"
 import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
 import { ColorBadge } from "@/components/cells/color-badge"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { KvCard, dash, type KvRow } from "@/components/kv-card"
 import { QueryError } from "@/components/query-error"
@@ -64,6 +63,7 @@ function Body({ status: s }: { status: Status }) {
     s.requires_note && "Requires note",
     s.suppresses_alerts && "Suppresses alerts",
     s.is_closed && "Closes the event",
+    s.is_planned && "Planned",
   ].filter(Boolean) as string[]
 
   return (
@@ -72,27 +72,10 @@ function Body({ status: s }: { status: Status }) {
       backLabel="Statuses"
       title={s.name}
       presence={{ type: "ipstatus", id: s.id }}
-      actions={
-        <>
-          {canEdit && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/statuses/$id/edit" params={{ id: s.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDelete && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(s)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canEdit && <EditButton to="/statuses/$id/edit" params={{ id: s.id }} />
       }
+      remove={canDelete && <DeleteButton onClick={() => setDeleting(s)} />}
       hero={
         <DetailHero
           title={<ColorBadge name={s.name} color={s.color || undefined} />}
@@ -120,10 +103,10 @@ function Body({ status: s }: { status: Status }) {
         <EmbeddedIpTable filter={{ status: s.id }} />
       </DetailTab>
       <DetailTab value="journal">
-        <JournalPanel objectType="api.ipstatus" objectId={s.id} />
+        <JournalPanel objectType="api.status" objectId={s.id} />
       </DetailTab>
       <DetailTab value="history">
-        <ChangeLogPanel objectType="api.ipstatus" objectId={s.id} />
+        <ChangeLogPanel objectType="api.status" objectId={s.id} />
       </DetailTab>
 
       <IpStatusDeleteDialog
@@ -168,6 +151,7 @@ function IpStatusOverview({ status: s }: { status: Status }) {
     { label: "Requires note", value: s.requires_note ? "Yes" : "No" },
     { label: "Suppresses alerts", value: s.suppresses_alerts ? "Yes" : "No" },
     { label: "Closes the event", value: s.is_closed ? "Yes" : "No" },
+    { label: "Planned", value: s.is_planned ? "Yes" : "No" },
   ]
   const applies: KvRow[] = [
     { label: "Available to", value: chipsValue(s.available_to) },

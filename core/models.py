@@ -2,6 +2,7 @@ import re
 import uuid
 
 from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from taggit.managers import TaggableManager
 from taggit.models import GenericUUIDTaggedItemBase, TagBase
@@ -74,6 +75,19 @@ class Tag(TagBase):
                 name="uniq_tag_tenant_name",
             ),
         ]
+
+    def clean(self):
+        super().clean()
+        from core.tags import tag_clash_message, tag_name_clash
+
+        clash = tag_name_clash(self.name, tenant=self.tenant, exclude_pk=self.pk)
+        if clash is not None:
+            raise ValidationError({"name": tag_clash_message(clash)})
+
+    @property
+    def is_global(self) -> bool:
+        """Deployment-global: no tenant, so every tenant sees it."""
+        return self.tenant_id is None
 
     @property
     def text_color(self) -> str:
@@ -516,6 +530,12 @@ class DeploymentSettings(TimestampedModel):
         help_text="KV v2 mount path secrets are written under.",
     )
     vault_verify_tls = models.BooleanField(default=True)
+    # An http:// address sends the token and every secret unencrypted, so it
+    # takes this explicit opt-in (#569).
+    vault_allow_http = models.BooleanField(
+        default=False, db_default=False,
+        help_text="Allow a plain http:// Vault address.",
+    )
 
     # Azure Key Vault connection (used only when secrets_provider == "azure").
     # The client secret is a secret and lives in ``secrets["azure_client_secret"]``,
@@ -582,6 +602,37 @@ class DeploymentSettings(TimestampedModel):
     map_satellite_attribution = models.CharField(
         max_length=512, blank=True, default="",
     )
+    # Street basemap kind (#467). Raster = the tile URL above, labels baked
+    # into the images. Vector = tiles the browser draws with the style that
+    # ships with Danbyte, so it can pick the label language. The column
+    # default is raster, so an upgraded install keeps what it had; load()
+    # gives a brand-new install vector.
+    MAP_BASEMAP_CHOICES = [("raster", "Raster tiles"), ("vector", "Vector tiles")]
+    map_basemap = models.CharField(
+        max_length=8, choices=MAP_BASEMAP_CHOICES, default="raster", db_default="raster",
+    )
+    map_vector_url = models.URLField(
+        blank=True, default="", db_default="",
+        help_text="TileJSON (Shortbread schema) or MapLibre style URL. Blank = "
+        "the OpenStreetMap Foundation's Shortbread vector tiles.",
+    )
+    map_vector_attribution = models.CharField(
+        max_length=512, blank=True, default="", db_default="",
+        help_text="Attribution HTML for the vector tiles. Blank = the "
+        "OpenStreetMap attribution.",
+    )
+    MAP_LABEL_CHOICES = [
+        ("en", "English"),
+        ("en_local", "English and local"),
+        ("browser", "Browser language"),
+        ("browser_local", "Browser language and local"),
+        ("local", "Local"),
+    ]
+    map_label_language = models.CharField(
+        max_length=16, choices=MAP_LABEL_CHOICES, default="en", db_default="en",
+        help_text="Default label language of the vector basemap; each user "
+        "can override it in their preferences.",
+    )
 
     # ─── site separation (opt-in, off by default) ────────────────────────
     # Its own override group on TenantSettings (like the floor-plan popover):
@@ -633,6 +684,16 @@ class DeploymentSettings(TimestampedModel):
         help_text="Allow the in-browser SSH terminal. Off by default: enabling "
         "it lets holders of the device 'connect' verb open a shell to a device "
         "through Danbyte. Sessions verify the host key and are audited.",
+    )
+
+    # ─── built-in discovery (#451) ─────────────────────────────────────────
+    # The deployment switch while DANBYTE_DISCOVERY_ENABLED is unset; the
+    # environment wins when it is set (discovery.gate). Off by default; each
+    # tenant still turns its own Discovery integration on.
+    discovery_enabled = models.BooleanField(
+        default=False, db_default=False,
+        help_text="Allow built-in discovery on this deployment (unless "
+        "DANBYTE_DISCOVERY_ENABLED decides).",
     )
 
     # ─── scheduled email digest (opt-in, off by default) ──────────────────
@@ -788,6 +849,20 @@ class DeploymentSettings(TimestampedModel):
     # Ids of the post-upgrade steps (core/upgrade_notes.py) an admin marked
     # done. A fresh install starts with everything up to its version.
     upgrade_notes_done = models.JSONField(default=list, blank=True)
+    # When each release first ran here: {"0.21.0": "<ISO time>"}, keyed by
+    # release (a 0.21.0-devN build counts as 0.21.0). Written once per
+    # release after migrate (core.whats_new.record_first_run); a user who
+    # joined after a release first ran never sees its highlights.
+    version_first_seen = models.JSONField(default=dict, blank=True, db_default={})
+    # "Show what's new after updates": off, the highlights dialog never opens
+    # by itself for anyone; the user menu still opens it.
+    whats_new_enabled = models.BooleanField(default=True, db_default=True)
+
+    # ─── first-time setup (core/setup.py) ────────────────────────────────
+    # When a deployment admin completed or skipped the setup wizard. Null on
+    # a fresh install, which is what opens the wizard; the migration that
+    # added it marks every install that already had data as complete.
+    setup_completed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         verbose_name = "deployment settings"
@@ -802,16 +877,32 @@ class DeploymentSettings(TimestampedModel):
 
     @classmethod
     def load(cls) -> "DeploymentSettings":
-        obj, created = cls.objects.get_or_create(pk=1)
-        if created:
+        obj = cls.objects.filter(pk=1).first()
+        if obj is None:
             # First run: nothing to do "after upgrading" to the version we
             # were installed at. An upgraded install keeps [] from the
-            # migration, so its notes stay pending.
-            from .upgrade_notes import ids_up_to
-            from .version import system_version
+            # migration, so its notes stay pending. Created with it in one
+            # write, not created and then updated.
+            # Same rule for the basemap (#467): a new install starts on vector
+            # tiles; an upgraded one has its row and keeps raster.
+            # The release it starts on first ran now, so nobody joining
+            # later is shown highlights from before the install.
+            from django.utils import timezone
 
-            obj.upgrade_notes_done = ids_up_to(system_version()["version"])
-            obj.save(update_fields=["upgrade_notes_done"])
+            from .upgrade_notes import ids_up_to
+            from .version import release_core, system_version
+
+            version = system_version()["version"]
+            obj, _ = cls.objects.get_or_create(
+                pk=1,
+                defaults={
+                    "upgrade_notes_done": ids_up_to(version),
+                    "map_basemap": "vector",
+                    "version_first_seen": {
+                        release_core(version): timezone.now().isoformat(),
+                    },
+                },
+            )
         return obj
 
 
@@ -913,6 +1004,50 @@ class SavedFilter(TimestampedModel):
 
     def __str__(self) -> str:
         return self.name
+
+
+class SavedFilterDefault(TimestampedModel):
+    """The saved view a list opens with (#523): one per list, per person
+    (``user`` set) or for the whole tenant (``user`` empty - everyone without
+    a default of their own). A personal default is a preference like the
+    filter itself; the tenant's is change-logged.
+
+    The view must be one its readers can open: your own or a shared one for
+    yourself, a shared one for the tenant. Unsharing a view drops the defaults
+    other people had on it (``core.saved_filters``)."""
+
+    from django.conf import settings as _settings
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        "core.Tenant", on_delete=models.CASCADE, related_name="saved_filter_defaults"
+    )
+    object_type = models.SlugField(max_length=64)
+    #: Empty: the tenant's default.
+    user = models.ForeignKey(
+        _settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="saved_filter_defaults",
+    )
+    saved_filter = models.ForeignKey(
+        SavedFilter, on_delete=models.CASCADE, related_name="defaults"
+    )
+
+    class Meta:
+        ordering = ["object_type"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "object_type", "user"],
+                name="uniq_saved_filter_default",
+                nulls_distinct=False,
+            ),
+        ]
+
+    def __str__(self) -> str:
+        whose = self.user.get_username() if self.user_id else "tenant"
+        return f"{self.object_type} default ({whose})"
 
 
 class BookmarkFolder(TimestampedModel):
@@ -1209,11 +1344,139 @@ class TenantSettings(TimestampedModel):
     # Fernet-encrypted {"password": smtp, "ldap_bind_password": ...}.
     secrets = EncryptedJSONField(default=dict, blank=True)
 
+    # ─── rack capacity levels ──────────────────────────────────────────────
+    # Where space, power and port fill turns amber and red on the racks
+    # table, the rack page, floor plans and the site Capacity tab. Tenant
+    # only - there is no deployment value to inherit. Read through
+    # ``core.effective_settings.capacity_thresholds``.
+    capacity_warn_pct = models.PositiveSmallIntegerField(
+        default=80, db_default=80,
+        validators=[MinValueValidator(1), MaxValueValidator(100)],
+        help_text="Above this share of capacity a rack is filling up.",
+    )
+    capacity_critical_pct = models.PositiveSmallIntegerField(
+        default=95, db_default=95,
+        validators=[MinValueValidator(1), MaxValueValidator(100)],
+        help_text="Above this share a rack is full.",
+    )
+
+    # ─── support coverage (#421) ───────────────────────────────────────────
+    # Coverage ending within this many days reads as Expiring. Tenant only,
+    # like the capacity levels. Read through
+    # ``core.effective_settings.coverage_warning_days``.
+    coverage_warning_days = models.PositiveSmallIntegerField(
+        default=90, db_default=90,
+        validators=[MinValueValidator(1), MaxValueValidator(730)],
+        help_text="Coverage ending within this many days reads as Expiring.",
+    )
+
+    # ─── floor-plan cable lengths ──────────────────────────────────────────
+    # The rules a cable's length is worked out from its route by. Tenant
+    # only, like the capacity levels. Read through
+    # ``core.effective_settings.cable_length_rules``.
+    cable_slack_pct = models.PositiveSmallIntegerField(
+        default=10, db_default=10,
+        validators=[MaxValueValidator(100)],
+        help_text="Added to a route's length for dressing and termination.",
+    )
+    cable_service_loop_mm = models.PositiveIntegerField(
+        default=0, db_default=0,
+        validators=[MaxValueValidator(20000)],
+        help_text="A service loop left at each end, in millimetres.",
+    )
+    cable_length_step_mm = models.PositiveIntegerField(
+        default=500, db_default=500,
+        validators=[MaxValueValidator(10000)],
+        help_text="Lengths round up to a multiple of this. 0: to the millimetre.",
+    )
+    cable_standalone_height_mm = models.PositiveIntegerField(
+        default=0, db_default=0,
+        validators=[MaxValueValidator(20000)],
+        help_text="Port height of a device standing on its own tile, in millimetres.",
+    )
+    # ─── cable ways in racks (api.cable_ways) ───────────────────────────────
+    # Whether a worked-out way through a rack waits to be accepted (propose)
+    # or is recorded straight away (record). Tenant only. Read through
+    # ``core.effective_settings.cable_ways_mode``.
+    CABLE_WAYS_CHOICES = [("propose", "Propose"), ("record", "Record automatically")]
+    cable_ways_mode = models.CharField(
+        max_length=8, choices=CABLE_WAYS_CHOICES, default="propose", db_default="propose",
+        help_text="Propose a cable's way through a rack, or record it automatically.",
+    )
+
+    # ─── document file types (#545) ─────────────────────────────────────────
+    # Extensions a document upload may have on top of the built-in list
+    # (api.document_files), lowercase without the dot. Tenant only. A refused
+    # type (executables, scripts, HTML, SVG) is never accepted, listed or not.
+    document_extra_extensions = models.JSONField(
+        default=list, blank=True, db_default=models.Value([], models.JSONField()),
+        help_text="File extensions documents may have besides the built-in ones.",
+    )
+
+    # ─── stored device configs (integrations.DeviceConfigVersion) ──────────
+    # How long a device's stored config versions are kept. Either, both or
+    # neither; empty keeps everything. The newest version per device is never
+    # deleted. Tenant only. Applied daily by ``prune_stored_configs``.
+    config_retention_days = models.PositiveIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(36500)],
+        help_text="Delete stored config versions older than this many days.",
+    )
+    config_retention_versions = models.PositiveIntegerField(
+        null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(10000)],
+        help_text="Keep at most this many stored config versions per device.",
+    )
+
     # ─── first-run onboarding ──────────────────────────────────────────────
     # Per-tenant bookkeeping (like digest_last_run) - not an inheritable
     # override. Set once the first-run wizard is completed or skipped, so it
     # never pops up again for this tenant.
     onboarding_dismissed = models.BooleanField(default=False)
+    # What the setup wizard asked the tenant (core/setup.py): ``interests``
+    # (the Use step, tailors the getting-started list), ``netbox_import``
+    # (adds the import to the list) and ``checklist_dismissed`` (ids of the
+    # users who closed the getting-started list in this tenant).
+    onboarding_state = models.JSONField(default=dict, blank=True, db_default={})
+
+    # ─── report cover page (api/reports/cover.py) ───────────────────────────
+    # The look of every PDF report's cover in this tenant. The uploaded
+    # image is kept in the row, not under /media/: media is served without
+    # a session, and an upload may be an SVG (sanitised, but still never
+    # served from the app's origin).
+    COVER_STYLE_CHOICES = [
+        ("waves", "Waves"),
+        ("plain", "Plain colour"),
+        ("upload", "Your upload"),
+        ("none", "None"),
+    ]
+    report_cover_style = models.CharField(
+        max_length=10, choices=COVER_STYLE_CHOICES, default="waves", db_default="waves",
+        help_text="The full-page background behind the cover's text.",
+    )
+    report_cover_horizon = models.CharField(
+        max_length=7, default="#063d66", db_default="#063d66",
+        help_text="The darkest colour of the waves; the plain background's colour.",
+    )
+    report_cover_wave = models.CharField(
+        max_length=7, default="#0b6fb0", db_default="#0b6fb0",
+        help_text="The waves' mid tones.",
+    )
+    report_cover_crest = models.CharField(
+        max_length=7, default="#ffffff", db_default="#ffffff",
+        help_text="The light the crests catch.",
+    )
+    report_cover_image = models.BinaryField(
+        blank=True, default=b"", db_default=b"", editable=False,
+        help_text="The uploaded cover image: PNG, JPEG or sanitised SVG.",
+    )
+    report_cover_image_type = models.CharField(
+        max_length=20, blank=True, default="", db_default="", editable=False,
+    )
+
+    # The starter sensitivity labels (api/sensitivity.py) are seeded once:
+    # a label the tenant deletes stays deleted on the next bootstrap.
+    sensitivity_labels_seeded = models.BooleanField(
+        default=False, db_default=False, editable=False,
+    )
 
     class Meta:
         verbose_name = "tenant settings"

@@ -158,6 +158,25 @@ def _like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _folded_term(q: str) -> str:
+    """The query as the index compares it. An address in any spelling finds
+    its stored compressed form (#382)."""
+    from .models import normalise_ip_term
+
+    return fold(normalise_ip_term(q))
+
+
+def _term_params(fq: str) -> dict:
+    like = _like(fq)
+    return {
+        "q": fq,
+        "prefix": f"{like}%",
+        "word": f"% {like}%",
+        "sub": f"%{like}%",
+        "numid": int(fq) if fq.isdigit() and len(fq) < 10 else -1,
+    }
+
+
 def ranked_candidates(q: str, tokens: dict, tenant) -> list[dict]:
     """Top candidates from the index, before RBAC."""
     types = []
@@ -186,20 +205,13 @@ def ranked_candidates(q: str, tokens: dict, tenant) -> list[dict]:
             params[f"{name}_key"] = key
             params[name] = f"{_like(v)}%"
     facet_clause = " ".join(facet_bits)
-    fq = fold(q)
+    fq = _folded_term(q)
     if not fq:
         if not tokens:
             return []
         return _fetch(_BROWSE_SQL.format(type_clause=type_clause, facet_clause=facet_clause),
                       params)
-    like = _like(fq)
-    params.update({
-        "q": fq,
-        "prefix": f"{like}%",
-        "word": f"% {like}%",
-        "sub": f"%{like}%",
-        "numid": int(fq) if fq.isdigit() and len(fq) < 10 else -1,
-    })
+    params.update(_term_params(fq))
     clauses = {"type_clause": type_clause, "facet_clause": facet_clause}
     if _ADDR_RE.match(fq) and re.search(r"[.:/]", fq):
         return _fetch(_RANK_SQL.format(**clauses, match_clause=_ADDR_MATCH), params)
@@ -329,6 +341,210 @@ def _allowed(rows: list[dict], user, tenant) -> list[dict]:
     return [r for r in rows if r["object_id"] in ok.get(r["object_type"], set())]
 
 
+def _redact_context(page: list[dict], user, tenant) -> None:
+    """Drop the context names of site-bound rows the caller may not view - a
+    shared address bound to another site's device must not name it (#413).
+    One query per hit type, and one per related type, for the page only."""
+    if getattr(user, "is_superuser", False):
+        return
+    from auth_api.site_paths import site_path_for
+
+    from .search_index import _CONTEXT_RELATIONS
+
+    viewable = rbac.ViewableRows(user, tenant)
+    by_type: dict[str, list[dict]] = {}
+    for r in page:
+        if r.get("context"):
+            by_type.setdefault(r["object_type"], []).append(r)
+    for slug, rows in by_type.items():
+        model = model_for(slug)
+        if model is None:
+            continue
+        # (context key, related slug, fk attname) for this type's relations.
+        links = []
+        for attr, key in _CONTEXT_RELATIONS:
+            try:
+                f = model._meta.get_field(attr)
+            except Exception:  # noqa: BLE001 - not a field of this model
+                continue
+            if not (f.is_relation and f.concrete and (f.many_to_one or f.one_to_one)):
+                continue
+            rel_slug = f.related_model._meta.model_name
+            if site_path_for(rel_slug, tenant) is None:
+                continue
+            links.append((key, rel_slug, f.attname))
+        if not links:
+            continue
+        ids = [r["object_id"] for r in rows]
+        objs = {
+            o["pk"]: o
+            for o in model._default_manager.filter(pk__in=ids).values(
+                "pk", *{a for _k, _s, a in links}
+            )
+        }
+        for _key, rel_slug, attname in links:
+            viewable.prime(rel_slug, [o[attname] for o in objs.values()])
+        for r in rows:
+            o = objs.get(r["object_id"])
+            if o is None:
+                continue
+            for key, rel_slug, attname in links:
+                if not viewable.may_view(rel_slug, o[attname]):
+                    r["context"].pop(key, None)
+
+
+def _body_joins(model, spec) -> list[str]:
+    """``select_related`` paths for a spec's body: each path's leading run
+    of forward foreign keys."""
+    out = []
+    for path in spec.body:
+        cur, hops = model, []
+        for part in path.split(".")[:-1]:
+            try:
+                f = cur._meta.get_field(part)
+            except Exception:  # noqa: BLE001 - a property, not a relation
+                break
+            if not (f.is_relation and f.concrete and (f.many_to_one or f.one_to_one)):
+                break
+            hops.append(part)
+            cur = f.related_model
+        if hops:
+            out.append("__".join(hops))
+    return out
+
+
+# A hit whose name (or short id) matches stands on its own: no related name
+# is ever part of the title.
+_TITLE_MATCH_SQL = """
+SELECT e.object_id FROM api_searchentry e
+WHERE e.object_type = %(type)s AND e.object_id = ANY(%(ids)s)
+  AND (e.title_f LIKE %(sub)s OR e.title_f %% %(q)s
+       OR (e.numid IS NOT NULL AND e.numid = %(numid)s))
+"""
+
+
+def _drop_hidden_matches(rows: list[dict], q: str, user, tenant) -> list[dict]:
+    """Drop the hits that matched only through the name of a related row the
+    caller may not view (#413). A body carries related names - an address
+    its device's - so "find the address of device X" works; but a shared
+    address bound to another site's device must not answer a search for
+    that device's name. Each hit whose related row is hidden is re-matched
+    on its title and on its body rebuilt without the hidden names. Rows
+    added by containment or MAC location matched on something else and are
+    kept. One query per hit type, one per related type, and for the hits
+    that need it one more pair per type."""
+    if getattr(user, "is_superuser", False) or not rows:
+        return rows
+    fq = _folded_term(q)
+    if not fq:
+        return rows
+    from auth_api.site_paths import site_path_for
+
+    from .search_index import _body, related_body_paths
+
+    viewable = rbac.ViewableRows(user, tenant)
+    by_type: dict[str, list[dict]] = {}
+    for r in rows:
+        if not r.get("injected"):
+            by_type.setdefault(r["object_type"], []).append(r)
+    dropped: set = set()
+    for slug, hits in by_type.items():
+        spec = SPECS.get(slug)
+        model = model_for(slug)
+        if spec is None or model is None:
+            continue
+        links = [
+            (path, attname, rel._meta.model_name)
+            for path, attname, rel in related_body_paths(model, spec)
+            if site_path_for(rel._meta.model_name, tenant) is not None
+        ]
+        if not links:
+            continue
+        ids = [r["object_id"] for r in hits]
+        fks = {
+            o["pk"]: o
+            for o in model._default_manager.filter(pk__in=ids).values(
+                "pk", *{a for _p, a, _s in links}
+            )
+        }
+        for _path, attname, rel_slug in links:
+            viewable.prime(rel_slug, [o[attname] for o in fks.values()])
+        hidden: dict = {}
+        for pk, o in fks.items():
+            skip = {
+                path for path, attname, rel_slug in links
+                if not viewable.may_view(rel_slug, o[attname])
+            }
+            if skip:
+                hidden[pk] = frozenset(skip)
+        if not hidden:
+            continue
+        with connection.cursor() as cur:
+            cur.execute(_TITLE_MATCH_SQL, {
+                **_term_params(fq), "type": slug, "ids": list(hidden),
+            })
+            on_title = {row[0] for row in cur.fetchall()}
+        recheck = [pk for pk in hidden if pk not in on_title]
+        if not recheck:
+            continue
+        objs = list(
+            model._default_manager.filter(pk__in=recheck).select_related(
+                *_body_joins(model, spec)
+            )
+        )
+        for obj in objs:
+            if fq not in fold(_body(obj, spec, skip=hidden[obj.pk])):
+                dropped.add((slug, obj.pk))
+        # A hit whose row is gone matched nothing it can still show.
+        alive = {o.pk for o in objs}
+        dropped.update((slug, pk) for pk in recheck if pk not in alive)
+    if not dropped:
+        return rows
+    return [r for r in rows if (r["object_type"], r["object_id"]) not in dropped]
+
+
+def _mask_names(rows: list[dict], q: str, user, tenant) -> list[dict]:
+    """Show a name built from related rows as the caller may read it - a
+    generated flow's name with an end they may not view as Hidden (#453) -
+    and drop the hits that matched only through what the mask hides. A
+    masked hit stays when the term is in its masked title or its own text.
+    One query per masked type, and the masker's own per type."""
+    from core.hidden_fields import MASKED_NAMES, name_masker
+
+    from .search_index import _body
+
+    fq = _folded_term(q) if q else ""
+    memo: dict = {}
+    dropped: set = set()
+    by_type: dict[str, list[dict]] = {}
+    for r in rows:
+        by_type.setdefault(r["object_type"], []).append(r)
+    for slug, hits in by_type.items():
+        model = model_for(slug)
+        if model is None or model._meta.label_lower not in MASKED_NAMES:
+            continue
+        masker = name_masker(model._meta.label_lower, user, tenant, memo=memo)
+        if masker is None:
+            continue
+        objs = {o.pk: o for o in model._default_manager.filter(
+            pk__in=[r["object_id"] for r in hits])}
+        masker.prime(list(objs.values()))
+        spec = SPECS.get(slug)
+        for r in hits:
+            obj = objs.get(r["object_id"])
+            if obj is None or not masker.masks(obj):
+                continue
+            r["title"] = masker.name(obj)
+            if r.get("injected") or not fq:
+                continue
+            own = _body(obj, spec) if spec is not None else ""
+            if fq not in fold(r["title"]) and fq not in fold(own):
+                dropped.add((slug, r["object_id"]))
+    if not dropped:
+        return rows
+    return [r for r in rows if (r["object_type"], r["object_id"]) not in dropped]
+
+
 @extend_schema(
     summary="Global tenant-scoped search: one ranked list across every object type",
     tags=["search"],
@@ -380,7 +596,11 @@ def search(request):
     if mac:
         by_key = {(r["object_type"], r["object_id"]): r for r in rows}
         for h in _mac_hits(mac, tokens, tenant, request.user):
+            # Found by the MAC itself, never by a related row's name.
+            h["injected"] = True
             cur = by_key.get((h["object_type"], h["object_id"]))
+            if cur is not None:
+                cur["injected"] = True
             if cur is None:
                 by_key[(h["object_type"], h["object_id"])] = h
                 rows.append(h)
@@ -390,13 +610,19 @@ def search(request):
     elif q and (not tokens.get("type") or "prefix" in tokens.get("type", [])):
         by_key = {(r["object_type"], r["object_id"]): r for r in rows}
         for h in _network_hits(q, tenant):
+            # Found by containment, never by a related row's name.
+            h["injected"] = True
             cur = by_key.get((h["object_type"], h["object_id"]))
+            if cur is not None:
+                cur["injected"] = True
             if cur is None:
                 rows.append(h)
             elif float(cur["score"]) < h["score"]:
                 cur["score"], cur["subtitle"] = h["score"], h["subtitle"]
         rows.sort(key=lambda r: (-float(r["score"]), r["title"]))
     rows = _allowed(rows, request.user, tenant)
+    rows = _drop_hidden_matches(rows, mac or q, request.user, tenant)
+    rows = _mask_names(rows, mac or q, request.user, tenant)
 
     labels = _type_labels()
     counts: dict[str, int] = {}
@@ -409,6 +635,7 @@ def search(request):
         ]
     }
     page = rows[offset : offset + limit]
+    _redact_context(page, request.user, tenant)
     hits = [
         {
             "type": r["object_type"],

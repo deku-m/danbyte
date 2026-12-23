@@ -10,11 +10,17 @@ import type {
   OSPFArea,
   PrefixList,
   PrefixListRule,
+  ROA,
   RoutingKeychain,
   RoutingPolicy,
   RoutingPolicyRule,
+  RPKICache,
 } from "@/lib/api"
+import { Link } from "@tanstack/react-router"
+import { Download } from "lucide-react"
+
 import { useMe } from "@/lib/use-me"
+import { Button } from "@/components/ui/button"
 import { RevealPskButton } from "@/components/reveal-psk-button"
 import {
   buildBFDProfileColumns,
@@ -28,6 +34,9 @@ import {
   buildPrefixListColumns,
   buildRoutingKeychainColumns,
   buildRoutingPolicyColumns,
+  buildROAColumns,
+  buildRPKICacheColumns,
+  rpkiCacheEndpoint,
   segmentIdentity,
 } from "@/components/columns/routing-columns"
 
@@ -37,6 +46,7 @@ import { DataTable } from "@/components/data-table"
 import { dash } from "@/components/cells/dash"
 
 import { knobRows, remoteAsnText } from "./bgp-bits"
+import { NeighborAFTable } from "./neighbor-af-table"
 import type { RoutingListSpec } from "./catalog-page"
 import {
   asPathListRuleColumns,
@@ -58,6 +68,7 @@ const KIND_LABEL: Record<string, string> = {
 
 export const prefixListList: RoutingListSpec<PrefixList> = {
   title: "Prefix lists",
+  noun: ["prefix list", "prefix lists"],
   objectType: "prefixlist",
   endpoint: "/api/routing/prefix-lists/",
   queryKey: "prefix-lists",
@@ -106,6 +117,7 @@ export const prefixListDetail: RoutingDetailSpec<PrefixList, PrefixListRule> = {
 
 export const bfdProfileList: RoutingListSpec<BFDProfile> = {
   title: "BFD profiles",
+  noun: ["BFD profile", "BFD profiles"],
   objectType: "bfdprofile",
   endpoint: "/api/routing/bfd-profiles/",
   queryKey: "bfd-profiles",
@@ -156,6 +168,7 @@ export const bfdProfileDetail: RoutingDetailSpec<BFDProfile> = {
 
 export const ethernetSegmentList: RoutingListSpec<EthernetSegment> = {
   title: "Ethernet segments",
+  noun: ["Ethernet segment", "Ethernet segments"],
   objectType: "ethernetsegment",
   endpoint: "/api/routing/ethernet-segments/",
   queryKey: "ethernet-segments",
@@ -221,7 +234,7 @@ export const ethernetSegmentDetail: RoutingDetailSpec<EthernetSegment> = {
           },
         ]),
     {
-      label: "DF preference",
+      label: "Default DF preference",
       value:
         r.df_preference != null ? (
           <span className="num">{r.df_preference}</span>
@@ -236,25 +249,36 @@ export const ethernetSegmentDetail: RoutingDetailSpec<EthernetSegment> = {
       value: "interfaces",
       label: "Interfaces",
       count: (r) => r.interfaces.length,
-      render: (r) =>
-        r.interfaces.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            No member interfaces yet - edit the segment to add some.
-          </p>
-        ) : (
-          <DataTable
-            data={r.interfaces}
-            columns={segmentMemberColumns()}
-            tableId="ethernet-segment-interfaces"
-            enableExport={false}
-          />
-        ),
+      render: (r) => <SegmentMembers segment={r} />,
     },
   ],
 }
 
+function SegmentMembers({ segment: r }: { segment: EthernetSegment }) {
+  const { canDo } = useMe()
+  if (r.members.length === 0)
+    return (
+      <p className="text-sm text-muted-foreground">
+        No member interfaces yet - edit the segment to add some.
+      </p>
+    )
+  return (
+    <DataTable
+      data={r.members}
+      columns={segmentMemberColumns({
+        segmentDefault: r.df_preference,
+        canEdit: canDo("ethernetsegmentmember", "change"),
+        invalidate: ["ethernet-segment", r.id],
+      })}
+      tableId="ethernet-segment-interfaces"
+      enableExport={false}
+    />
+  )
+}
+
 export const communityList: RoutingListSpec<Community> = {
   title: "Communities",
+  noun: ["community", "communities"],
   objectType: "community",
   endpoint: "/api/routing/communities/",
   queryKey: "communities",
@@ -300,6 +324,7 @@ export const communityDetail: RoutingDetailSpec<Community> = {
 
 export const communityListList: RoutingListSpec<CommunityList> = {
   title: "Community lists",
+  noun: ["community list", "community lists"],
   objectType: "communitylist",
   endpoint: "/api/routing/community-lists/",
   queryKey: "community-lists",
@@ -351,6 +376,7 @@ export const communityListDetail: RoutingDetailSpec<
 
 export const asPathListList: RoutingListSpec<ASPathList> = {
   title: "AS-path lists",
+  noun: ["AS-path list", "AS-path lists"],
   objectType: "aspathlist",
   endpoint: "/api/routing/as-path-lists/",
   queryKey: "as-path-lists",
@@ -398,6 +424,7 @@ export const asPathListDetail: RoutingDetailSpec<ASPathList, ASPathListRule> = {
 
 export const routingPolicyList: RoutingListSpec<RoutingPolicy> = {
   title: "Routing policies",
+  noun: ["routing policy", "routing policies"],
   objectType: "routingpolicy",
   endpoint: "/api/routing/policies/",
   queryKey: "routing-policies",
@@ -448,6 +475,7 @@ export const routingPolicyDetail: RoutingDetailSpec<
 
 export const keychainList: RoutingListSpec<RoutingKeychain> = {
   title: "Routing keychains",
+  noun: ["keychain", "keychains"],
   objectType: "routingkeychain",
   endpoint: "/api/routing/keychains/",
   queryKey: "routing-keychains",
@@ -508,6 +536,7 @@ export const keychainDetail: RoutingDetailSpec<RoutingKeychain> = {
 
 export const peerGroupList: RoutingListSpec<BGPPeerGroup> = {
   title: "BGP peer groups",
+  noun: ["peer group", "peer groups"],
   objectType: "bgppeergroup",
   endpoint: "/api/routing/bgp-peer-groups/",
   queryKey: "bgp-peer-groups",
@@ -543,6 +572,18 @@ export const peerGroupDetail: RoutingDetailSpec<BGPPeerGroup> = {
   subtitle: (r) =>
     `remote AS ${remoteAsnText(r) || "-"} · ${r.session_count} sessions`,
   related: [
+    {
+      value: "address-families",
+      label: "Address families",
+      count: (r) => r.afs.length,
+      render: (r) => (
+        <NeighborAFTable
+          parent={{ kind: "peer_group", id: r.id }}
+          rows={r.afs}
+          invalidate={["bgp-peer-group", r.id]}
+        />
+      ),
+    },
     {
       value: "sessions",
       label: "Sessions",
@@ -587,6 +628,7 @@ export const peerGroupDetail: RoutingDetailSpec<BGPPeerGroup> = {
 
 export const ospfAreaList: RoutingListSpec<OSPFArea> = {
   title: "OSPF areas",
+  noun: ["OSPF area", "OSPF areas"],
   objectType: "ospfarea",
   endpoint: "/api/routing/ospf-areas/",
   queryKey: "ospf-areas",
@@ -631,6 +673,194 @@ export const ospfAreaDetail: RoutingDetailSpec<OSPFArea> = {
     {
       label: "Interfaces",
       value: <span className="num">{r.interface_count}</span>,
+    },
+  ],
+}
+
+// ─── RPKI ────────────────────────────────────────────────────────────────────
+
+export const rpkiCacheList: RoutingListSpec<RPKICache> = {
+  title: "RPKI caches",
+  noun: ["cache", "caches"],
+  objectType: "rpkicache",
+  endpoint: "/api/routing/rpki-caches/",
+  queryKey: "rpki-caches",
+  tableId: "rpki-caches",
+  newTo: "/rpki-caches/new",
+  addLabel: "Add cache",
+  searchPlaceholder: "Filter caches…",
+  searchText: (r) => `${r.name} ${r.address} ${r.description}`,
+  flexColumn: "description",
+  label: (r) => r.name,
+  columns: ({ onDelete, humanIds, canEdit, canDelete }) =>
+    buildRPKICacheColumns({
+      humanIds,
+      actions: {
+        editTo: "/rpki-caches/$id/edit",
+        editParams: (r) => ({ id: r.id }),
+        canEdit: () => canEdit,
+        onDelete,
+        canDelete: () => canDelete,
+      },
+    }),
+}
+
+/** "Stored" plus a reveal button, or "Not set" - as a keychain's key. */
+function SSHKeyRow({ cache: c }: { cache: RPKICache }) {
+  const { canDo } = useMe()
+  if (!c.ssh_private_key_set)
+    return <span className="text-muted-foreground">Not set</span>
+  return (
+    <span className="flex items-center gap-1.5">
+      <span className="font-mono text-[13px]">••••••••</span>
+      {canDo("rpkicache", "reveal") && (
+        <RevealPskButton
+          id={c.id}
+          endpoint="/api/routing/rpki-caches"
+          label="SSH private key"
+        />
+      )}
+    </span>
+  )
+}
+
+export const rpkiCacheDetail: RoutingDetailSpec<RPKICache> = {
+  objectType: "rpkicache",
+  appLabel: "routing.rpkicache",
+  endpoint: "/api/routing/rpki-caches/",
+  queryKey: "rpki-cache",
+  backTo: "/rpki-caches",
+  backLabel: "RPKI caches",
+  editTo: "/rpki-caches/$id/edit",
+  title: (r) => r.name,
+  subtitle: (r) =>
+    `${r.transport.toUpperCase()} ${rpkiCacheEndpoint(r)} · preference ${r.preference}`,
+  overview: (r) => [
+    {
+      label: "Address",
+      value: <span className="font-mono">{r.address}</span>,
+      copy: r.address,
+    },
+    { label: "Port", value: <span className="num">{r.port}</span> },
+    {
+      label: "Transport",
+      value: <span className="font-mono">{r.transport.toUpperCase()}</span>,
+    },
+    { label: "Preference", value: <span className="num">{r.preference}</span> },
+    ...(r.transport === "ssh"
+      ? [
+          {
+            label: "SSH username",
+            value: <span className="font-mono">{r.ssh_username}</span>,
+          },
+          {
+            label: "Host key",
+            value: r.ssh_host_key ? (
+              <span className="font-mono text-xs break-all">
+                {r.ssh_host_key}
+              </span>
+            ) : (
+              dash
+            ),
+          },
+          { label: "Private key", value: <SSHKeyRow cache={r} /> },
+        ]
+      : []),
+    {
+      label: "BGP instances",
+      value: <span className="num">{r.bgp_instance_count}</span>,
+    },
+  ],
+}
+
+/** Download the SLURM file the list's ROAs make (RFC 8416). */
+function SlurmExportButton() {
+  return (
+    <Button size="sm" variant="outline" asChild>
+      <a href="/api/routing/roas/slurm/" download>
+        <Download className="h-3.5 w-3.5" /> Export SLURM
+      </a>
+    </Button>
+  )
+}
+
+const roaLabel = (r: ROA) => `${r.prefix}-${r.max_length} AS${r.origin_asn.asn}`
+
+export const roaList: RoutingListSpec<ROA> = {
+  title: "ROAs",
+  noun: ["ROA", "ROAs"],
+  objectType: "roa",
+  endpoint: "/api/routing/roas/",
+  queryKey: "roas",
+  tableId: "roas",
+  newTo: "/roas/new",
+  addLabel: "Add ROA",
+  searchPlaceholder: "Filter ROAs…",
+  searchText: (r) =>
+    `${r.prefix} AS${r.origin_asn.asn} ${r.aggregate?.prefix ?? ""} ${r.description}`,
+  flexColumn: "description",
+  label: roaLabel,
+  actions: () => <SlurmExportButton />,
+  columns: ({ onDelete, humanIds, canEdit, canDelete }) =>
+    buildROAColumns({
+      humanIds,
+      actions: {
+        editTo: "/roas/$id/edit",
+        editParams: (r) => ({ id: r.id }),
+        canEdit: () => canEdit,
+        onDelete,
+        canDelete: () => canDelete,
+      },
+    }),
+}
+
+export const roaDetail: RoutingDetailSpec<ROA> = {
+  objectType: "roa",
+  appLabel: "routing.roa",
+  endpoint: "/api/routing/roas/",
+  queryKey: "roa",
+  backTo: "/roas",
+  backLabel: "ROAs",
+  editTo: "/roas/$id/edit",
+  title: (r) => r.prefix,
+  subtitle: (r) => `max /${r.max_length} · AS${r.origin_asn.asn}`,
+  identity: (r) => [
+    {
+      label: "Prefix",
+      value: <span className="font-mono">{r.prefix}</span>,
+      copy: r.prefix,
+    },
+  ],
+  overview: (r) => [
+    {
+      label: "Max length",
+      value: <span className="num">/{r.max_length}</span>,
+    },
+    {
+      label: "Origin",
+      value: (
+        <Link
+          to="/asns/$id"
+          params={{ id: r.origin_asn.id }}
+          className="link font-mono"
+        >
+          AS{r.origin_asn.asn}
+        </Link>
+      ),
+    },
+    {
+      label: "Aggregate",
+      value: r.aggregate ? (
+        <Link
+          to="/aggregates/$id"
+          params={{ id: r.aggregate.id }}
+          className="link font-mono"
+        >
+          {r.aggregate.prefix}
+        </Link>
+      ) : (
+        dash
+      ),
     },
   ],
 }

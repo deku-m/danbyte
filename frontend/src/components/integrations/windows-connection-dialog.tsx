@@ -2,7 +2,8 @@ import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
-import { api, type Paginated, type WindowsConnection } from "@/lib/api"
+import { api, type WindowsConnection } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import {
   Dialog,
   DialogContent,
@@ -15,6 +16,7 @@ import {
   FormSelect,
   FormText,
   useFieldErrors,
+  FormCombobox,
 } from "@/components/forms"
 
 /** Create or edit a Windows server connection (WinRM). The password is
@@ -52,8 +54,7 @@ export function WindowsConnectionDialog({
   const [vrfMode, setVrfMode] = useState(connection?.vrf_mode ?? "pinned")
   const vrfs = useQuery({
     queryKey: ["vrfs-picker"],
-    queryFn: () =>
-      api<Paginated<{ id: string; name: string }>>("/api/vrfs/?picker=1"),
+    queryFn: () => apiAll<{ id: string; name: string }>("/api/vrfs/?picker=1"),
     staleTime: 5 * 60_000,
   })
 
@@ -197,7 +198,7 @@ export function WindowsConnectionDialog({
             )}
           </div>
           <div className="mt-1 grid gap-3 border-t border-border pt-3 sm:grid-cols-2">
-            <FormSelect
+            <FormCombobox
               label="Address VRF"
               hint="Routing context for DHCP scope prefixes and addresses imported from DNS."
               value={vrfId || null}
@@ -207,6 +208,8 @@ export function WindowsConnectionDialog({
                 value: v.id,
                 label: v.name,
               }))}
+              searchPlaceholder="Search VRFs…"
+              emptyText="No VRFs."
             />
             <FormSelect
               label="If nothing there contains it"

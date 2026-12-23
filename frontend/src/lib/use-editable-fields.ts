@@ -28,6 +28,8 @@ export function toFieldSpec(f: EditableFieldSpec): BulkFieldSpec | null {
       return { ...base, kind: f.kind, suggestions: f.suggestions }
     case "bytes":
       return { ...base, kind: "bytes" }
+    case "color":
+      return { ...base, kind: "color" }
     case "choice":
       return f.choices ? { ...base, kind: "choice", choices: f.choices } : null
     case "options":
@@ -39,7 +41,12 @@ export function toFieldSpec(f: EditableFieldSpec): BulkFieldSpec | null {
         : null
     case "object":
       return f.object_model
-        ? { ...base, kind: "object", object_model: f.object_model }
+        ? {
+            ...base,
+            kind: "object",
+            object_model: f.object_model,
+            ...(f.endpoint ? { endpoint: f.endpoint } : {}),
+          }
         : null
     default:
       return null

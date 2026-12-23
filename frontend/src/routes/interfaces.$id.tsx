@@ -6,8 +6,6 @@ import {
   Bookmark,
   Cable as CableIcon,
   Layers,
-  Pencil,
-  Trash2,
   TriangleAlert,
   Workflow,
 } from "lucide-react"
@@ -32,6 +30,10 @@ import { TagList } from "@/components/cells/tag-list"
 import { TimeCell } from "@/components/cells/time-ago"
 import { hereUrl } from "@/lib/return-url"
 import { KvCard, dash, type KvRow } from "@/components/kv-card"
+import {
+  DerivedStackLinkValue,
+  useDerivedStackLinks,
+} from "@/components/stack-link-row"
 import { QueryError } from "@/components/query-error"
 import { InterfaceDeleteDialog } from "@/components/interface-delete-dialog"
 import {
@@ -52,17 +54,26 @@ import {
   traceUrl,
 } from "@/components/cable-trace-path"
 import { PathRow } from "@/components/device-paths-list"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
 import { VlanBadge } from "@/components/cells/vlan-badge"
 import { InterfaceRoutingCard } from "@/components/routing/interface-routing-card"
 import { useMe } from "@/lib/use-me"
+import { useDcimChoices } from "@/lib/use-dcim-choices"
+import { TransceiverValue } from "@/components/transceiver-dialog"
+import { PortPartThumb } from "@/components/pluggable-model"
 import { SegmentedTabs } from "@/components/segmented-tabs"
 import { buildLearnedMacColumns } from "@/components/columns/learned-mac-columns"
 import { RefreshMacsButton, UplinkBadge } from "@/components/learned-macs-cell"
 import { uplinkModeOf, uplinkWhy } from "@/lib/mac-tracking"
 import type { LearnedMacColumnId } from "@/components/columns/learned-mac-columns"
+import {
+  PrtgSensorsSection,
+  usePrtgSensors,
+} from "@/components/prtg/sensors-tab"
+import { ObjectPinnedSensors } from "@/components/prtg/sensor-pins"
 
 export const Route = createFileRoute("/interfaces/$id")({
   // `?tab=macs` opens the MACs tab - an uplink's MAC count links there.
@@ -93,8 +104,22 @@ function InterfaceDetail() {
 
 function Body({ iface: i }: { iface: Interface }) {
   const [tab, setTab] = useUrlTab<
-    "overview" | "ips" | "members" | "macs" | "trace" | "journal" | "history"
+    | "overview"
+    | "ips"
+    | "members"
+    | "macs"
+    | "sensors"
+    | "trace"
+    | "journal"
+    | "history"
   >("overview")
+  // The PRTG traffic sensor measuring this port; the tab shows once there is
+  // one (none while the integration is off).
+  const prtgSensors = usePrtgSensors({ interface: i.id })
+  const sensorCount = prtgSensors.data?.length ?? 0
+  // The sensor whose panel is open on the Sensors tab; a pinned tile on the
+  // Overview opens it there.
+  const [sensor, setSensor] = useState<string | null>(null)
   const isLag = i.type === "lag"
   // MAC tracking (#284): the port's uplink state and MAC counts - the tab and
   // the Switching card read them; the tab pages through the MACs itself.
@@ -146,6 +171,11 @@ function Body({ iface: i }: { iface: Interface }) {
       }
       title={<span className="font-mono">{i.name}</span>}
       presence={{ type: "interface", id: i.id }}
+      edit={
+        canDo("interface", "change") && (
+          <EditButton to="/interfaces/$id/edit" params={{ id: i.id }} />
+        )
+      }
       actions={
         <>
           {canDo("cable", "add") && i.cable_count === 0 && (
@@ -181,24 +211,12 @@ function Body({ iface: i }: { iface: Interface }) {
               labeled
             />
           )}
-          {canDo("interface", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/interfaces/$id/edit" params={{ id: i.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("interface", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(i)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
         </>
+      }
+      remove={
+        canDo("interface", "delete") && (
+          <DeleteButton onClick={() => setDeleting(i)} />
+        )
       }
       hero={
         <DetailHero
@@ -249,7 +267,9 @@ function Body({ iface: i }: { iface: Interface }) {
               ))}
             </>
           }
-          tags={i.tags.length > 0 && <TagList tags={i.tags} />}
+          tags={
+            i.tags.length > 0 && <TagList tags={i.tags} listTo="/interfaces" />
+          }
         />
       }
       tabs={[
@@ -261,6 +281,9 @@ function Body({ iface: i }: { iface: Interface }) {
         ...(hasMacs
           ? [{ value: "macs", label: "MACs", count: macs.data.counts.present }]
           : []),
+        ...(sensorCount > 0
+          ? [{ value: "sensors", label: "Sensors", count: sensorCount }]
+          : []),
         { value: "trace", label: "Trace" },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
@@ -269,6 +292,15 @@ function Body({ iface: i }: { iface: Interface }) {
       onTabChange={(v) => setTab(v as typeof tab)}
     >
       <DetailTab value="overview">
+        <div className="mb-6 empty:hidden">
+          <ObjectPinnedSensors
+            parent={{ interface: i.id }}
+            onOpen={(id) => {
+              setSensor(id)
+              setTab("sensors")
+            }}
+          />
+        </div>
         <InterfaceOverview
           iface={i}
           ips={ips.data?.results ?? []}
@@ -294,6 +326,13 @@ function Body({ iface: i }: { iface: Interface }) {
           canAddIp={canDo("ipaddress", "add")}
           canAssignIp={canDo("ipaddress", "change")}
           canChangeDevice={canDo("device", "change")}
+        />
+      </DetailTab>
+      <DetailTab value="sensors">
+        <PrtgSensorsSection
+          scope={{ interface: i.id }}
+          selected={sensor ?? undefined}
+          onSelect={setSensor}
         />
       </DetailTab>
       <DetailTab value="trace">
@@ -363,6 +402,13 @@ function InterfaceOverview({
   /** Its device reads a MAC table, so Automatic has an answer. */
   macTable: boolean
 }) {
+  const { canDo } = useMe()
+  const choices = useDcimChoices()
+  const pluggable = new Set(choices.pluggable_interface_types)
+  // A stack port in a ring derived from member order: where its cable
+  // would be (components/stack-link-row).
+  const stackLinks = useDerivedStackLinks(i.device.id, !i.cable)
+  const derived = (!i.cable && stackLinks.data?.[i.id]) || null
   const attributes: KvRow[] = [
     {
       label: "Device",
@@ -413,6 +459,25 @@ function InterfaceOverview({
         dash
       ),
     },
+    // The optic in the cage (docs/dcim/inventory.md → Transceivers).
+    ...(pluggable.has(i.type) || i.transceiver
+      ? [
+          {
+            label: "Transceiver",
+            value: (
+              <span className="flex flex-wrap items-start justify-between gap-3">
+                <TransceiverValue
+                  iface={i}
+                  canEdit={canDo("inventoryitem", "change")}
+                />
+                {/* The exact part in 3D, with its cord while cabled
+                    (docs/dcim/pluggables.md). */}
+                <PortPartThumb interfaceId={i.id} />
+              </span>
+            ),
+          } satisfies KvRow,
+        ]
+      : []),
     { label: "Speed", value: i.speed || dash },
     { label: "Duplex", value: i.duplex || dash },
     {
@@ -472,6 +537,20 @@ function InterfaceOverview({
         ),
     },
     { label: "Cables", value: <span className="num">{i.cable_count}</span> },
+    ...(derived
+      ? [
+          {
+            label: "Stack cable",
+            value: (
+              <DerivedStackLinkValue
+                portId={i.id}
+                deviceName={i.device.name}
+                link={derived}
+              />
+            ),
+          },
+        ]
+      : []),
     { label: "Description", value: i.description || dash },
   ]
 
@@ -600,6 +679,17 @@ function InterfaceOverview({
                 { label: "LACP rate", value: i.lacp_rate || dash },
               ]
             : []),
+          { label: "Mode", value: i.lag_mode_display || dash },
+          { label: "Hash policy", value: i.lag_hash_policy_display || dash },
+          {
+            label: "MII monitor",
+            value:
+              i.lag_miimon != null ? (
+                <span className="num">{i.lag_miimon} ms</span>
+              ) : (
+                dash
+              ),
+          },
           {
             label: "Min links",
             value:
@@ -685,6 +775,42 @@ function InterfaceOverview({
         ]
       : null
 
+  // The keychain by name only - its key is never on the interface.
+  const macsec: KvRow[] = [
+    { label: "MACsec", value: i.macsec_enabled ? "On" : "Off" },
+    ...(i.macsec_enabled
+      ? [
+          {
+            label: "Cipher",
+            value: i.macsec_cipher_display || "Device default",
+          },
+          {
+            label: "Keychain",
+            value: i.macsec_keychain ? (
+              <Link
+                to="/routing-keychains/$id"
+                params={{ id: i.macsec_keychain.id }}
+                className="link"
+              >
+                {i.macsec_keychain.name}
+              </Link>
+            ) : (
+              dash
+            ),
+          },
+          {
+            label: "Replay window",
+            value:
+              i.macsec_replay_window != null ? (
+                <span className="num">{i.macsec_replay_window}</span>
+              ) : (
+                "Device default"
+              ),
+          },
+        ]
+      : []),
+  ]
+
   return (
     <div className="space-y-6">
       <InterfaceDriftAlert deviceId={i.device.id} interfaceId={i.id} />
@@ -693,6 +819,7 @@ function InterfaceOverview({
           <KvCard title="Interface" rows={attributes} />
           {bundle && <KvCard title="Bundle" rows={bundle} />}
           <KvCard title="Switching" rows={switching} />
+          <KvCard title="MACsec" rows={macsec} />
           <KvCard title="Relationships" rows={relationships} />
           <InterfaceRoutingCard
             interfaceId={i.id}

@@ -4,14 +4,9 @@ import { Link } from "@tanstack/react-router"
 import type { ColumnDef } from "@tanstack/react-table"
 import { ChevronRight, Download } from "lucide-react"
 
-import { api } from "@/lib/api"
-import type {
-  ChangeAction,
-  ChangeLogEntry,
-  FieldChange,
-  Paginated,
-} from "@/lib/api"
-import { downloadBlob } from "@/lib/table-export"
+import { apiAll } from "@/lib/api-all"
+import type { ChangeAction, ChangeLogEntry, FieldChange } from "@/lib/api"
+import { downloadBlob, toCsv } from "@/lib/table-export"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader } from "@/components/data-table"
@@ -64,27 +59,66 @@ const COLUMNS: ColumnDef<ChangeLogEntry>[] = [
     enableSorting: false,
     header: "Changes",
     cell: ({ row }) => <ChangesCell e={row.original} />,
+    // The search box reads the diff, folded or not: field names and values.
+    meta: {
+      export: {
+        value: (e) =>
+          [
+            e.cause,
+            ...Object.entries(e.changes).map(
+              ([f, c]) => `${f}: ${diffText(c)}`
+            ),
+          ]
+            .filter(Boolean)
+            .join("; "),
+      },
+    },
   },
 ]
+
+/** The changed object, for a history that holds rows of related objects
+ * too (a device's dependencies). */
+const OBJECT_COLUMN: ColumnDef<ChangeLogEntry> = {
+  id: "object",
+  accessorFn: (e) => e.object_repr,
+  header: ({ column }) => <SortHeader column={column} label="Object" />,
+  cell: ({ row }) => (
+    <span className="line-clamp-1 block">
+      <span className="text-muted-foreground">
+        {row.original.object_label}{" "}
+      </span>
+      {row.original.object_repr}
+    </span>
+  ),
+}
 
 /**
  * Per-object change history - drop into a detail-page "Change log" tab. Renders
  * the same table look as the global Change log (When / User / Action / Changes
  * with an expandable field-level diff) and offers a CSV export of the object's
  * full history. Reads /api/changelog filtered to one object.
+ *
+ * ``relatedIds`` adds the history of related rows that live with the object
+ * (a device's dependencies, #450) through ``?object_ids=``, with an Object
+ * column naming each row.
  */
 export function ChangeLogPanel({
   objectType,
   objectId,
+  relatedIds,
 }: {
   objectType: string
   objectId: string
+  relatedIds?: string[]
 }) {
+  const related = relatedIds ?? []
   const q = useQuery({
-    queryKey: ["changelog", objectType, objectId],
+    queryKey: ["changelog", objectType, objectId, related],
     queryFn: () =>
-      api<Paginated<ChangeLogEntry>>(
-        `/api/changelog/?object_type=${objectType}&object_id=${objectId}`
+      apiAll<ChangeLogEntry>(
+        related.length
+          ? `/api/changelog/?object_ids=${[objectId, ...related].join(",")}`
+          : `/api/changelog/?object_type=${objectType}&object_id=${objectId}`
       ),
     // History should always reflect the latest writes - refetch whenever the
     // tab is opened rather than honouring the global 30s staleTime.
@@ -119,9 +153,15 @@ export function ChangeLogPanel({
         <DataTable
           data={rows}
           total={q.data?.count}
-          columns={COLUMNS}
+          columns={
+            related.length
+              ? [COLUMNS[0], OBJECT_COLUMN, ...COLUMNS.slice(1)]
+              : COLUMNS
+          }
           flexColumn="changes"
           embedded
+          searchable
+          searchPlaceholder="Search changes…"
         />
       )}
     </div>
@@ -133,10 +173,15 @@ export function ChangeLogPanel({
 function ChangesCell({ e }: { e: ChangeLogEntry }) {
   const [open, setOpen] = useState(false)
   const fields = Object.entries(e.changes)
+  // Why a derived write happened ("Requirement 'WMS to Broker': …").
+  const cause = e.cause ? (
+    <div className="text-xs text-muted-foreground">{e.cause}</div>
+  ) : null
   if (fields.length === 0)
-    return <span className="text-muted-foreground">-</span>
+    return cause ?? <span className="text-muted-foreground">-</span>
   return (
     <div className="space-y-1.5">
+      {cause}
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
@@ -156,13 +201,21 @@ function ChangesCell({ e }: { e: ChangeLogEntry }) {
                   {f}
                 </td>
                 <td className="py-0.5 pr-2 align-top font-mono text-red-600 line-through dark:text-red-400">
-                  <FieldVal value={c.old} label={c.old_label} />
+                  <FieldVal
+                    value={c.old}
+                    label={c.old_label}
+                    hidden={c.old_hidden}
+                  />
                 </td>
                 <td className="py-0.5 pr-2 align-top text-muted-foreground">
                   →
                 </td>
                 <td className="py-0.5 align-top font-mono text-emerald-600 dark:text-emerald-400">
-                  <FieldVal value={c.new} label={c.new_label} />
+                  <FieldVal
+                    value={c.new}
+                    label={c.new_label}
+                    hidden={c.new_hidden}
+                  />
                 </td>
               </tr>
             ))}
@@ -175,7 +228,18 @@ function ChangesCell({ e }: { e: ChangeLogEntry }) {
 
 /** FK fields carry a server-resolved label (e.g. the VLAN name); show it with
  * the raw UUID kept muted beside it. */
-function FieldVal({ value, label }: { value: unknown; label?: string }) {
+function FieldVal({
+  value,
+  label,
+  hidden,
+}: {
+  value: unknown
+  label?: string
+  hidden?: boolean
+}) {
+  // A related row the caller may not view: the server sends neither its
+  // name nor its id.
+  if (hidden) return <span className="text-muted-foreground">hidden</span>
   if (label) {
     return (
       <span>
@@ -209,9 +273,30 @@ function fmt(v: unknown): string {
 
 /** Summarise a field diff for a flat CSV cell. */
 function diffText(c: FieldChange): string {
-  const old = c.old_label ?? fmt(c.old)
-  const next = c.new_label ?? fmt(c.new)
+  const old = c.old_hidden ? "hidden" : (c.old_label ?? fmt(c.old))
+  const next = c.new_hidden ? "hidden" : (c.new_label ?? fmt(c.new))
   return `${old} → ${next}`
+}
+
+const CSV_COLUMNS = ["timestamp", "user", "action", "object", "changes"].map(
+  (header) => ({ header })
+)
+
+/** The History tab's CSV, written by the shared toCsv() so a name or value
+ * that starts like a formula stays text (#566). */
+export function changelogCsv(rows: ChangeLogEntry[]): string {
+  return toCsv(
+    CSV_COLUMNS,
+    rows.map((e) => [
+      e.timestamp,
+      e.user_name || "system",
+      e.action,
+      e.object_repr,
+      Object.entries(e.changes)
+        .map(([f, c]) => `${f}: ${diffText(c)}`)
+        .join("; "),
+    ])
+  )
 }
 
 function exportChangelogCsv(
@@ -219,22 +304,9 @@ function exportChangelogCsv(
   objectType: string,
   objectId: string
 ) {
-  const header = ["timestamp", "user", "action", "object", "changes"]
-  const esc = (s: string) => `"${s.replace(/"/g, '""')}"`
-  const lines = [header.join(",")]
-  for (const e of rows) {
-    const changes = Object.entries(e.changes)
-      .map(([f, c]) => `${f}: ${diffText(c)}`)
-      .join("; ")
-    lines.push(
-      [e.timestamp, e.user_name || "system", e.action, e.object_repr, changes]
-        .map((v) => esc(String(v)))
-        .join(",")
-    )
-  }
   downloadBlob(
     `changelog-${objectType}-${objectId.slice(0, 8)}.csv`,
     "text/csv;charset=utf-8",
-    lines.join("\n")
+    changelogCsv(rows)
   )
 }

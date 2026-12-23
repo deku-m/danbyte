@@ -28,7 +28,7 @@ _SKIP = {"id", "created_at", "updated_at", "tenant"}
 # rd…) so an edited spreadsheet resolves back to the right object.
 _FK_LOOKUPS = [
     "pk", "slug", "name", "model", "cidr", "rd", "vlan_id", "ip_address",
-    "address", "asn",
+    "address", "asn", "contract_number",
 ]
 # Cell values that mean "no link" on a nullable foreign key (a VRF cell left
 # empty is the global table).
@@ -37,6 +37,11 @@ NONE_WORDS = ("", "global", "none", "-")
 # describe an object rather than contain it, so sharing one says nothing about
 # which same-named object a cell means.
 _NON_SCOPE_MODELS = {"api.status", "auth.user", "auth.group", "contenttypes.contenttype"}
+# Where a row's secret lives in the secret store (a PSK, a CSR's private key,
+# an ACME account key). Danbyte derives these and the API never shows them; a
+# file that set one could point a row at another row's key, and the reveal
+# would read that one (#365, #383).
+_SECRET_REF_FIELDS = {"psk_secret_path", "psk_secret_provider", "key_ref", "account_ref"}
 
 
 def _exportable_fields(model):
@@ -51,7 +56,7 @@ def _exportable_fields(model):
         # Credentials never round-trip through spreadsheets: no export
         # column (EncryptedJSONField decrypts on read!) and no import
         # column (set secrets through their own endpoints).
-        if is_secret_field(model, f):
+        if is_secret_field(model, f) or f.name in _SECRET_REF_FIELDS:
             continue
         out.append(f)
     return out
@@ -250,7 +255,15 @@ def parse_json_cell(field, value):
     try:
         return json.loads(value)
     except (TypeError, ValueError):
+        # A list of plain words may be written as a comma-separated cell
+        # ("0.0.0.0/0, ::/0"); the model's clean() checks each entry.
+        if (field.model._meta.label_lower, field.name) in _CSV_LIST_FIELDS:
+            return [v.strip() for v in str(value).split(",") if v.strip()]
         raise ValidationError(f"{field.name}: not valid JSON.") from None
+
+
+#: JSON list columns whose cell may also be written as ``a, b, c``.
+_CSV_LIST_FIELDS = {("api.tunneltermination", "allowed_ips")}
 
 
 def _coerce(field, value, tenant, user=None, scope=None):
@@ -313,6 +326,9 @@ def _build(model, tenant, row, fields, user=None):
             setattr(obj, field.attname, val)
     for name, val in fk_set.items():
         setattr(obj, name, val)
+    # A software version a file sets is the import's (#451).
+    if getattr(obj, "software_version", "") and hasattr(obj, "software_version_source"):
+        obj.software_version_source = "import"
     return obj
 
 

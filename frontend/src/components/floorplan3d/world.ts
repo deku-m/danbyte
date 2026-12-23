@@ -1,10 +1,34 @@
-import type { ImagePortMarker, ImagePorts } from "@/lib/api"
+import type {
+  ImagePortMarker,
+  ImagePorts,
+  ModelBay,
+  ModelEmptyMode,
+  ModelPortsDoc,
+} from "@/lib/api"
 import {
   normalizePortName,
   OPENING_MM,
   PANEL_MM,
   renderTemplateName,
 } from "@/lib/faceplate-geometry"
+
+import {
+  earPlateM,
+  faceplateOffsetM,
+  hasEars,
+  isReversed,
+} from "@/lib/rack-mount"
+import type { RackMountInfo } from "@/lib/rack-mount"
+
+import { raisedContains } from "../floorplan/raised-floor-shape"
+import type { SceneLook } from "./rack-kit-math"
+import type { ScenePathway, SceneWay } from "./way-geometry"
+import {
+  planAngleToRotY,
+  poseContains,
+  poseLocal,
+  tilePose,
+} from "../floorplan/tile-pose"
 
 /**
  * World-space conventions for the 3D room view.
@@ -35,6 +59,15 @@ export interface SceneDevice {
   u_height: number
   rack_width: "full" | "half"
   is_full_depth: boolean
+  /** Ears and the faceplate's offset from the ear plane (api.rack_mount;
+   * lib/rack-mount.ts). Optional for older cached payloads. */
+  rack_mount?: RackMountInfo
+  /** Its measured body size (mm): the device's own, else its type's; null
+   * where not recorded. Optional for older cached payloads. Earless gear
+   * stands in its units at this size (`shelfSizeM`). */
+  width_mm?: number | null
+  height_mm?: number | null
+  depth_mm?: number | null
   role_color: string
   role_name: string
   device_type: string
@@ -60,6 +93,10 @@ export interface SceneDevice {
   /** Which redundant feed powers this PDU: "primary" | "redundant" | "". The
    * whole strip tints by it - the A/B story - when no per-outlet leg is set. */
   power_feed_type?: string
+  /** The 3D model a racked device draws in its slot (its own, else its
+   * type's), null when it has none. Optional for older cached payloads;
+   * a floor device's is required (SceneFloorDevice). */
+  model?: SceneModel | null
 }
 
 export interface SceneRack {
@@ -71,7 +108,14 @@ export interface SceneRack {
   width: number
   outer_width_mm: number | null
   outer_depth_mm: number | null
+  /** What it is built as (api.rack_look); absent in older cached
+   * payloads, which draw the legacy cabinet (rack-kit-math LEGACY_LOOK). */
+  look?: SceneLook
   devices: SceneDevice[]
+  /** Its shown pathways with their places, and the stored cable ways
+   * through it (api.scene_geo; absent in older cached payloads). */
+  pathways?: ScenePathway[]
+  ways?: SceneWay[]
 }
 
 /** A DIN-rail cabinet on a tile: the room draws its enclosure, closed, at
@@ -97,6 +141,10 @@ export interface SceneTile {
   label: string
   kind: "rack" | "cabinet" | "device" | "other"
   color: string
+  /** The resolved icon: the device's own or its type's, the tile's type,
+   * then the role; "" takes the default by kind. Optional for older
+   * cached payloads. */
+  icon?: string
   is_zone: boolean
   rack: SceneRack | null
   /** The linked cabinet. Optional so older cached payloads stay valid. */
@@ -104,11 +152,65 @@ export interface SceneTile {
   /** The linked device's name - labels device tiles like the 2D canvas does
    * (tile label wins, then this). */
   device_name?: string
+  /** Linked to an object the reader may not view: a plain box named
+   * Hidden, no rack or cabinet. */
+  hidden?: boolean
   /** The tile type's / role's name - labels unlinked planning tiles. */
   type_name?: string
   /** Zone tiles of a perforated type draw as grate floor in 3D. Optional so
    * older cached payloads stay type-valid. */
   perforated?: boolean
+  /** The linked device when it stands straight on the floor (not in a rack
+   * or cabinet) and the reader may view it: drawn as its rack-unit box or
+   * its uploaded 3D model. Optional for older cached payloads. */
+  device?: SceneFloorDevice | null
+  /** A riser, and the risers it reaches on other floors the reader may
+   * view (by hand, or at the same place of an aligned floor plan). */
+  riser?: boolean
+  riser_to?: { id: string; floor_plan: string }[]
+}
+
+/** A tile's name as the room writes it: its label, else what it links
+ * to, else its type. */
+export function sceneTileName(t: SceneTile): string {
+  return (
+    t.label ||
+    t.rack?.name ||
+    t.cabinet?.name ||
+    t.device_name ||
+    t.type_name ||
+    ""
+  )
+}
+
+/** An uploaded 3D model as the room draws it (api.model_3d.effective). */
+export interface SceneModel {
+  url: string
+  /** The far-distance copy, drawn from afar; null = none. */
+  far_url?: string | null
+  /** Whose model it is: the device's own, or its type's. */
+  source: "device" | "type"
+  fit: "auto" | "native"
+  up: "y" | "z"
+  front: "+z" | "-z" | "+x" | "-x"
+  /** Danbyte generated it from the type's components (#544). */
+  generated?: boolean
+  /** The device's module bays when the model names bays: what to pose at
+   * each `bay:` node (lib/model-assembly). */
+  bays?: ModelBay[]
+  empty_mode?: ModelEmptyMode
+}
+
+/** A device placed on the floor: the racked shape plus the type's body
+ * size and the model drawn for it. */
+export interface SceneFloorDevice extends SceneDevice {
+  width_mm: number | null
+  height_mm: number | null
+  depth_mm: number | null
+  model: SceneModel | null
+  /** The ports mapped onto that model (lib/model-ports). Optional for
+   * older cached payloads. */
+  model_ports?: ModelPortsDoc | null
 }
 
 export interface SceneTray {
@@ -119,18 +221,34 @@ export interface SceneTray {
   level: "overhead" | "underfloor" | "floor"
   elevation_mm: number | null
   points: [number, number][]
+  /** The cables in it the reader may view. */
   cable_count: number
+  /** The others, which it names nothing of. */
+  hidden_cable_count?: number
 }
 
 export interface SceneRaisedFloor {
   id: string
+  /** The whole cells it covers. */
   x: number
   y: number
   w: number
   h: number
+  /** A polygon outline in cell units; absent or empty: the rectangle. */
+  points?: [number, number][]
   plenum_mm: number
   label: string
   color: string
+}
+
+/** A scene raised floor in the editor's shape (width/height), for the
+ * shared outline helpers. */
+export function sceneRaised(a: SceneRaisedFloor) {
+  return {
+    ...a,
+    width: a.w,
+    height: a.h,
+  }
 }
 
 export interface SceneWallOpening {
@@ -146,8 +264,12 @@ export interface SceneWall {
   points: [number, number][]
   /** null = full height (the plan's ceiling). */
   height_mm: number | null
+  /** null = WALL_THICKNESS_M. */
+  thickness_mm?: number | null
   color: string
   openings: SceneWallOpening[]
+  /** An outer wall: the building's slab follows these. */
+  exterior?: boolean
 }
 
 export interface ScenePayload {
@@ -160,6 +282,23 @@ export interface ScenePayload {
     ceiling_mm: number
     background_image: string | null
     background_opacity: number
+    /** The floor layer is shown (false: the room draws no picture or CAD
+     * drawing on its floor). */
+    background_shown?: boolean
+    /** The base map, on the ground level (or a floor that is no level)
+     * only; null elsewhere. */
+    base_map?: string | null
+    map_opacity?: number
+    /** The base map's kind: "map" (street, muted with the background) or
+     * "sat" (satellite, never muted). */
+    basemap?: string | null
+    /** Building levels: the floor's elevation (set, else computed on an
+     * aligned floor plan; null otherwise), slab and align offset. */
+    elevation_mm?: number | null
+    slab_mm?: number
+    align_dx?: number
+    align_dy?: number
+    align_rot?: number
   }
   tiles: SceneTile[]
   trays: SceneTray[]
@@ -174,6 +313,25 @@ export interface ScenePayload {
 
 /** Rack plinth/base under U1 - visual, matches typical cabinet bases. */
 export const RACK_BASE_M = 0.1
+
+/** A kit-built rack's reference fit (api.rack_kits.kit_fit), or null: a
+ * rack without a kit, or one imported before Danbyte read it. */
+export function rackKitFit(rack: Pick<SceneRack, "look">) {
+  return rack.look?.kit?.fit ?? null
+}
+
+/** Height of unit 1's bottom above the floor (m): the kit's, so gear
+ * stands on its posts, else RACK_BASE_M. */
+export function rackBaseM(rack: Pick<SceneRack, "look">): number {
+  const fit = rackKitFit(rack)
+  return fit ? mm(fit.u1_mm) : RACK_BASE_M
+}
+
+/** The frame above the top unit (m): the kit's, else RACK_CAP_M. */
+export function rackCapM(rack: Pick<SceneRack, "look">): number {
+  const fit = rackKitFit(rack)
+  return fit ? mm(fit.cap_mm) : RACK_CAP_M
+}
 /** Frame added around the rail opening when outer width isn't recorded. */
 export const RACK_FRAME_MM = 150
 /** Render default when a rack has no recorded outer depth. */
@@ -218,6 +376,73 @@ export function cellToWorld(
   return [x * c, y * c]
 }
 
+/**
+ * Where a tile stands in the room - the 3D twin of the 2D canvas's tile
+ * transform (floorplan/tile-pose.ts), so the two can never disagree.
+ *
+ * - `footprint`: the stored rectangle (m), drawn axis-aligned and turned by
+ *   `residualRotY` - for symmetric boxes (zones, planning ghosts).
+ * - `local`: the size facing 0° (width along the front, depth front to back),
+ *   turned by `rotY` (the whole facing) - for anything with a front.
+ *
+ * Both turn about the tile's centre, as the canvas does.
+ */
+export function tileWorldPose(
+  plan: ScenePayload["plan"],
+  tile: Pick<SceneTile, "x" | "y" | "w" | "h" | "orientation">
+): {
+  centre: [number, number]
+  footprint: { w: number; d: number }
+  local: { w: number; d: number }
+  rotY: number
+  residualRotY: number
+} {
+  const p = tilePose(tile)
+  const c = cellM(plan)
+  return {
+    centre: cellToWorld(plan, p.cx, p.cy),
+    footprint: { w: p.w * c, d: p.h * c },
+    local: { w: p.local.w * c, d: p.local.h * c },
+    rotY: planAngleToRotY(p.orientation),
+    residualRotY: planAngleToRotY(p.residual),
+  }
+}
+
+type TileRect = Pick<SceneTile, "x" | "y" | "w" | "h" | "orientation">
+
+/** Whether a tile stands in a zone: their rectangles overlap on a plan
+ * where neither is turned; else the tile's centre lies on the zone as drawn
+ * (a turned aisle's bounding box would swallow the neighbouring rows). */
+export function tileStandsIn(t: TileRect, zone: TileRect): boolean {
+  const tp = tilePose(t)
+  const zp = tilePose(zone)
+  if (!tp.residual && !zp.residual)
+    return (
+      t.x < zone.x + zone.w &&
+      zone.x < t.x + t.w &&
+      t.y < zone.y + zone.h &&
+      zone.y < t.y + t.h
+    )
+  return poseContains(zp, [tp.cx, tp.cy])
+}
+
+/** Which of the anchor's two lines a tile stands on: the same row (`sameY`,
+ * along the anchor's stored width) or column (`sameX`). On a turned free
+ * plan the lines run along the anchor's own turned axes. */
+export function rowAxes(
+  anchor: TileRect
+): (t: TileRect) => { sameX: boolean; sameY: boolean } {
+  const ap = tilePose(anchor)
+  return (t) => {
+    const tp = tilePose(t)
+    if (!ap.residual && !tp.residual)
+      return { sameX: t.x === anchor.x, sameY: t.y === anchor.y }
+    const [lx, ly] = poseLocal(ap, [tp.cx, tp.cy])
+    const tol = 0.25
+    return { sameX: Math.abs(lx) < tol, sameY: Math.abs(ly) < tol }
+  }
+}
+
 /** The plenum depth (mm, positive) under a tray run: the deepest raised-floor
  * area any of its points sits in, else the 300 fallback - the twin of
  * api/pathfinding.py's underfloor_plenum_mm, so 3D depth and route-length
@@ -229,8 +454,8 @@ export function underfloorMM(
   let best = 0
   for (const [px, py] of points) {
     for (const a of areas ?? []) {
-      if (a.x <= px && px <= a.x + a.w && a.y <= py && py <= a.y + a.h)
-        if (a.plenum_mm > best) best = a.plenum_mm
+      if (a.plenum_mm > best && raisedContains(sceneRaised(a), [px, py]))
+        best = a.plenum_mm
     }
   }
   return best || -UNDERFLOOR_MM
@@ -273,7 +498,8 @@ export function rackFootprintM(rack: SceneRack): {
   // space filled the whole cabinet and the 30 mm top panel was drawn inside
   // the highest U - burying two thirds of whatever was installed there. A real
   // 42U cabinet is taller than 42U of rail, for exactly this reason.
-  const height = mm(rack.u_height * PANEL_MM.uPitch) + RACK_BASE_M + RACK_CAP_M
+  const height =
+    mm(rack.u_height * PANEL_MM.uPitch) + rackBaseM(rack) + rackCapM(rack)
   return { width, depth, height }
 }
 
@@ -350,9 +576,98 @@ export function deviceYM(
     ? rack.u_height - (position - rack.starting_unit) - units
     : position - rack.starting_unit
   return {
-    y: RACK_BASE_M + slotFromBottom * pitch,
+    y: rackBaseM(rack) + slotFromBottom * pitch,
     h: (dev.u_height > 0 ? dev.u_height : APPLIANCE_H_U) * pitch,
   }
+}
+
+/** How far in from the front and rear planes the rails sit, as a share
+ * of the depth - where racked gear stood before rack Looks. */
+export const RAIL_INSET_FRAC = 0.45
+
+/**
+ * The rack's mounting rail planes (z, m; the front plane on −Z): the front
+ * rail as far in as ever, the rear one `rail_depth_mm` behind it (else as
+ * far in from the rear). A 2-post frame has one rail, mid-depth. A rack
+ * without a Look (an older cached scene) is the legacy cabinet. A rack
+ * built from a kit has its front rail where the kit's posts stand
+ * (`fit.rail_inset_mm` behind the front), a 2-post its only one there.
+ */
+export function rackRailPlanesM(
+  depthM: number,
+  look:
+    | (Pick<SceneLook, "frame" | "rail_depth_mm"> & {
+        kit?: SceneLook["kit"]
+      })
+    | null
+    | undefined
+): { front: number; rear: number } {
+  const fit = look?.kit?.fit
+  if (fit) {
+    const inset = Math.min(mm(fit.rail_inset_mm), depthM / 2)
+    const front = -depthM / 2 + inset
+    if (look.frame === "2-post") return { front, rear: front }
+    if (look.rail_depth_mm != null)
+      return {
+        front,
+        rear: Math.min(depthM / 2, front + mm(look.rail_depth_mm)),
+      }
+    return { front, rear: depthM / 2 - inset }
+  }
+  if (look?.frame === "2-post") return { front: 0, rear: 0 }
+  const front = -depthM * RAIL_INSET_FRAC
+  if (look?.rail_depth_mm != null) {
+    const rear = Math.min(depthM / 2, front + mm(look.rail_depth_mm))
+    return { front, rear }
+  }
+  return { front, rear: depthM * RAIL_INSET_FRAC }
+}
+
+/**
+ * Where a racked device's front stands (z, m, rack frame): `aheadM` in
+ * front of its rail - the front rail, or for rear-mounted gear (turned
+ * round) the rear rail, ahead then meaning toward the rear (+Z).
+ */
+export function rackFrontZM(
+  rack: Pick<SceneRack, "look">,
+  dev: Pick<SceneDevice, "face">,
+  rackDepthM: number,
+  aheadM: number
+): number {
+  const rails = rackRailPlanesM(rackDepthM, rack.look)
+  return dev.face === "rear" ? rails.rear + aheadM : rails.front - aheadM
+}
+
+/**
+ * The real body of earless gear standing in rack units - a desktop router
+ * or firewall on a shelf - from its recorded size (m): each of `w`, `h`,
+ * `d` where recorded, no wider than the rail opening, no taller than its
+ * units, no deeper than the rack. Null for gear with ears (it spans the
+ * rack face), a 0U appliance, or without a recorded width or height: that
+ * gear fills its slot as before. Drawn at this size, centred across the
+ * rack, standing on its lowest unit.
+ */
+export function shelfSizeM(
+  rack: Pick<SceneRack, "width">,
+  dev: Pick<
+    SceneDevice,
+    "u_height" | "rack_mount" | "width_mm" | "height_mm" | "depth_mm"
+  >,
+  rackDepthM?: number
+): { w?: number; h?: number; d?: number } | null {
+  if (dev.u_height <= 0 || hasEars(dev.rack_mount)) return null
+  if (!dev.width_mm && !dev.height_mm) return null
+  const openM = mm(OPENING_MM[rack.width] ?? PANEL_MM.opening)
+  const slotH = mm(dev.u_height * PANEL_MM.uPitch)
+  const out: { w?: number; h?: number; d?: number } = {}
+  if (dev.width_mm) out.w = Math.min(mm(dev.width_mm), openM)
+  if (dev.height_mm) out.h = Math.min(mm(dev.height_mm), slotH)
+  if (dev.depth_mm)
+    out.d =
+      rackDepthM != null
+        ? Math.min(mm(dev.depth_mm), rackDepthM)
+        : mm(dev.depth_mm)
+  return out
 }
 
 /**
@@ -378,7 +693,7 @@ export function deviceBoxM(
   boxH: number
   mountedRear: boolean
 } {
-  const { y, h } = deviceYM(rack, dev)
+  const { y, h: slotH } = deviceYM(rack, dev)
   const appliance = dev.u_height <= 0
   // Gear is sized to the 19" RAIL OPENING (a fixed 450 mm), NOT the cabinet
   // width. That is what makes a wider cabinet show zero-U side bays: the extra
@@ -386,7 +701,7 @@ export function deviceBoxM(
   // live, exactly as a real rack elevation reads. Sizing devices to the
   // cabinet made them grow with it and swallow the bay every time.
   const openM = mm(OPENING_MM[rack.width] ?? PANEL_MM.opening)
-  const dw = appliance
+  const slotW = appliance
     ? openM * APPLIANCE_W_FRAC
     : dev.rack_width === "half"
       ? openM * 0.48
@@ -397,16 +712,41 @@ export function deviceBoxM(
       : dev.rack_side === "right"
         ? openM * 0.25
         : 0
-  const dd = appliance
-    ? rackDepthM * APPLIANCE_D_FRAC
-    : dev.is_full_depth
-      ? rackDepthM * 0.9
-      : rackDepthM * 0.45
-  const mountedRear = dev.face === "rear"
-  const dz = mountedRear
-    ? rackDepthM * 0.45 - dd / 2
-    : dd / 2 - rackDepthM * 0.45
-  return { y, h, dx, dz, dw, dd, boxH: h * 0.94, mountedRear }
+  // Earless gear with a recorded size: that size, on its lowest unit.
+  const shelf = shelfSizeM(rack, dev, rackDepthM)
+  const dw = shelf?.w ?? slotW
+  const h = shelf?.h ?? slotH
+  const dd =
+    shelf?.d ??
+    (appliance
+      ? rackDepthM * APPLIANCE_D_FRAC
+      : dev.is_full_depth
+        ? rackDepthM * 0.9
+        : rackDepthM * 0.45)
+  // Its faceplate stands on the rail plane, out by its ears' offset and
+  // the ears' plate (lib/rack-mount; an earless device's faceplate is on
+  // the rail). A reversed device is turned round in its U: its rear face
+  // stands there, its faceplate toward the other aisle - `mountedRear`
+  // says which way its own front looks (+Z), the rail it is on is `face`.
+  const onRear = dev.face === "rear"
+  const mountedRear = onRear !== isReversed(dev.rack_mount)
+  const front = rackFrontZM(
+    rack,
+    dev,
+    rackDepthM,
+    faceplateOffsetM(dev.rack_mount) + earPlateM(dev.rack_mount)
+  )
+  const dz = onRear ? front - dd / 2 : front + dd / 2
+  return {
+    y,
+    h,
+    dx,
+    dz,
+    dw,
+    dd,
+    boxH: shelf?.h ?? h * 0.94,
+    mountedRear,
+  }
 }
 
 /**
@@ -626,7 +966,7 @@ export function airflowGlyphPlacements(
 
 // ─── Walls ───────────────────────────────────────────────────────────────────
 
-/** Wall thickness (m) - a frontend constant until someone needs it as data. */
+/** A wall's thickness (m) when it has none of its own. */
 export const WALL_THICKNESS_M = 0.1
 /** An opening with no height renders a standard door. */
 export const DOOR_DEFAULT_MM = 2100
@@ -710,8 +1050,10 @@ export function rackViewpoint(
   heightM: number,
   side: "front" | "rear"
 ): { target: [number, number, number]; position: [number, number, number] } {
-  const [cx, cz] = cellToWorld(plan, tile.x + tile.w / 2, tile.y + tile.h / 2)
-  const rotY = (-tile.orientation * Math.PI) / 180
+  const {
+    centre: [cx, cz],
+    rotY,
+  } = tileWorldPose(plan, tile)
   // Local −Z is the rack's front; +Z its rear. Rotate about Y by rotY.
   const sign = side === "front" ? -1 : 1
   const dist = Math.max(heightM * 1.3, 2.2)
@@ -747,8 +1089,10 @@ export function deviceViewpoint(
     mountedRear: boolean
   }
 ): { target: [number, number, number]; position: [number, number, number] } {
-  const [cx, cz] = cellToWorld(plan, tile.x + tile.w / 2, tile.y + tile.h / 2)
-  const rotY = (-tile.orientation * Math.PI) / 180
+  const {
+    centre: [cx, cz],
+    rotY,
+  } = tileWorldPose(plan, tile)
   const sign = box.mountedRear ? 1 : -1
   // Close enough to read port labels, far enough that a 10U chassis fits -
   // measured from the rack's centre line, as tuned on 1 m racks, where a 1U
@@ -891,6 +1235,88 @@ export function fitsInChannel(rack: SceneRack): boolean {
 }
 
 /**
+ * The rail a 0U device in a rack hangs on in 3D: its `mount`, else - a 0U
+ * device with no unit and no side recorded - left and right in turn, by
+ * name among such devices in the rack (the first left, the second right…),
+ * so it stands in its rack instead of nowhere. "" for racked gear.
+ */
+export function effectiveMount(
+  rack: Pick<SceneRack, "devices">,
+  dev: Pick<SceneDevice, "id" | "name" | "mount" | "position" | "u_height">
+): "" | "side_left" | "side_right" {
+  if (dev.mount) return dev.mount
+  if (dev.position != null || dev.u_height > 0) return ""
+  const loose = rack.devices
+    .filter((d) => !d.mount && d.position == null && d.u_height <= 0)
+    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
+  const i = loose.findIndex((d) => d.id === dev.id)
+  if (i < 0) return ""
+  return i % 2 === 0 ? "side_left" : "side_right"
+}
+
+/** A rack kit's 0U channel seated in a rack (rack group frame, m): the
+ * channel's lower end (x, z - the strip's back), the way its devices face
+ * (`out`, level, unit length), and the kit part's name. */
+export interface KitChannelSeat {
+  name: string
+  x: number
+  y: number
+  z: number
+  out: [number, number]
+}
+
+/**
+ * Where a side-mounted 0U device sits on its rack's kit (the export spec
+ * §14 `channel:0u:<left|right>:<front|rear>` empties, api.rack_kits): the
+ * channel on the side the rack draws `mount` on without a kit (left −x)
+ * and in its `face`'s end (blank: the rear one, else the front), moved
+ * from the kit's reference cabinet to this rack as a kit part that is not
+ * stretched - keeping its distance to the nearer side and the nearer end.
+ * Null without a kit, or a channel there.
+ */
+export function kitChannelSeat(
+  look: SceneLook | null | undefined,
+  dev: Pick<SceneDevice, "mount" | "face">,
+  rackWidthM: number,
+  rackDepthM: number
+): KitChannelSeat | null {
+  const kit = look?.kit
+  if (!kit || !dev.mount) return null
+  const wRef = mm(kit.widths_mm?.[0] ?? rackWidthM * 1000)
+  const dRef = mm(kit.depths_mm?.[0] ?? rackDepthM * 1000)
+  const sign = dev.mount === "side_left" ? -1 : 1
+  const ends =
+    dev.face === "front"
+      ? ["front"]
+      : dev.face === "rear"
+        ? ["rear"]
+        : ["rear", "front"]
+  for (const end of ends) {
+    for (const [name, part] of Object.entries(kit.parts)) {
+      const m = /^channel:0u:(left|right):(front|rear)$/.exec(name)
+      if (!m || m[2] !== end || !part.at) continue
+      // glTF (front +Z at z 0) to the rack frame: x and z turned round.
+      const rx = -part.at[0]
+      if (Math.sign(rx) !== sign) continue
+      const fromFront = -part.at[2]
+      const x =
+        rx > 0
+          ? rackWidthM / 2 - (wRef / 2 - rx)
+          : -rackWidthM / 2 + (wRef / 2 + rx)
+      const z =
+        fromFront <= dRef / 2
+          ? -rackDepthM / 2 + fromFront
+          : rackDepthM / 2 - (dRef - fromFront)
+      const ox = -(part.out?.[0] ?? -sign)
+      const oz = -(part.out?.[1] ?? 0)
+      const len = Math.hypot(ox, oz) || 1
+      return { name, x, y: part.at[1], z, out: [ox / len, oz / len] }
+    }
+  }
+  return null
+}
+
+/**
  * Where a side-mounted 0U strip (a vertical PDU) sits, local to its rack
  * group.
  *
@@ -910,24 +1336,77 @@ export function sideStripBoxM(
   dev: SceneDevice,
   rackWidthM: number,
   rackDepthM: number
-): { x: number; y: number; h: number; z: number } {
+): {
+  x: number
+  y: number
+  h: number
+  z: number
+  /** On its kit's 0U channel (`kitChannelSeat`), else today's place. */
+  seat: KitChannelSeat | null
+} {
   const pitch = mm(PANEL_MM.uPitch)
   const spanU = Math.min(
     dev.mount_span_u ?? Math.round(rack.u_height * 0.75),
     rack.u_height
   )
   const h = spanU * pitch
-  const rackTop = RACK_BASE_M + rack.u_height * pitch
+  const base = rackBaseM(rack)
+  const rackTop = base + rack.u_height * pitch
   const y = Math.min(
-    RACK_BASE_M + mm(dev.mount_offset_mm ?? 0),
-    Math.max(RACK_BASE_M, rackTop - h)
+    base + mm(dev.mount_offset_mm ?? 0),
+    Math.max(base, rackTop - h)
   )
-  const sign = dev.mount === "side_left" ? -1 : 1
+  const mount = effectiveMount(rack, dev)
+  // A kit rack seats it on its 0U channel: its back on the channel (the
+  // kit's `pdu:bracket` behind it), the box running in from there the way
+  // the channel faces.
+  const seat = kitChannelSeat(
+    rack.look,
+    { mount, face: dev.face },
+    rackWidthM,
+    rackDepthM
+  )
+  if (seat) {
+    const off = STRIP_W_M / 2
+    return {
+      x: seat.x + seat.out[0] * off,
+      y,
+      h,
+      z: seat.z + seat.out[1] * off,
+      seat,
+    }
+  }
+  const sign = mount === "side_left" ? -1 : 1
+  // A kit-built open frame without channels: bolted to the outer side of
+  // a post - the rear one on a 4-post (a front `face`: the front one).
+  const fit = rackKitFit(rack)
+  const frame = rack.look?.frame
+  if (fit?.post_outer_mm && (frame === "2-post" || frame === "4-post")) {
+    const rails = rackRailPlanesM(rackDepthM, rack.look)
+    const shift = (rackOpeningM(rack) - mm(PANEL_MM.opening)) / 2
+    const pd = mm(fit.post_depth_mm ?? 40)
+    const rear = frame === "4-post" && dev.face !== "front"
+    return {
+      x:
+        sign *
+        (mm(fit.post_outer_mm) + shift + STRIP_GAP_M / 4 + STRIP_W_M / 2),
+      y,
+      h,
+      z: rear ? rails.rear - pd / 2 : rails.front + pd / 2,
+      seat: null,
+    }
+  }
   // `face` names the CHANNEL the strip bolts into: rear sits back in the
   // cabinet (where a vertical PDU actually lives), front sits forward.
   // Blank stays mid-depth - we genuinely don't know which channel it's in.
-  const z =
-    dev.face === "rear"
+  // A kit-built cabinet without channels: between its front and rear
+  // posts, clear of both.
+  const z = fit
+    ? (() => {
+        const rails = rackRailPlanesM(rackDepthM, rack.look)
+        return (rails.front + rails.rear) / 2
+      })()
+    : dev.face === "rear"
       ? rackDepthM * 0.32
       : dev.face === "front"
         ? -rackDepthM * 0.28
@@ -941,7 +1420,7 @@ export function sideStripBoxM(
   const beside = openHalf + STRIP_GAP_M + STRIP_W_M / 2
   const panelMax = rackWidthM / 2 - STRIP_CLEARANCE_M - STRIP_W_M / 2
   const x = sign * Math.max(STRIP_W_M / 2, Math.min(beside, panelMax))
-  return { x, y, h, z }
+  return { x, y, h, z, seat: null }
 }
 
 /** Outlet spacing down a vertical strip (m) - about a real C13 pitch, so 24
@@ -967,10 +1446,24 @@ export const STRIP_PORT_QUAD_M = 0.03
  * the cable layer invented its own positions on the strip's side face.
  */
 export function stripPortLocalM(
-  strip: { x: number; y: number; h: number; z: number },
+  strip: {
+    x: number
+    y: number
+    h: number
+    z: number
+    seat?: KitChannelSeat | null
+  },
   dev: SceneDevice,
   portName: string
-): { x: number; y: number; z: number; out: 1 | -1 } {
+): {
+  x: number
+  y: number
+  z: number
+  out: 1 | -1
+  /** The way the outlet faces (level, unit): a seated strip's channel's,
+   * else along z (`out`). */
+  dir: [number, number]
+} {
   const idx = Number(/(\d+)\s*$/.exec(portName)?.[1] ?? 0)
   const top = strip.y + strip.h
   const y =
@@ -983,7 +1476,29 @@ export function stripPortLocalM(
   // `face` names the channel the strip bolts into; its ports look out the
   // matching end. Blank (unknown channel) keeps the rear-facing default.
   const out = dev.face === "front" ? -1 : 1
-  return { x: strip.x, y, z: strip.z + out * (STRIP_D_M / 2 + 0.002), out }
+  // On a kit channel the strip's outlets face the way the channel does (its
+  // model's front, spec §14): the quads sit on that face, over the model's
+  // outlets, not on a box face behind it.
+  const seat = strip.seat
+  if (seat) {
+    const [dx, dz] = seat.out
+    const off =
+      Math.abs(dx) * (STRIP_W_M / 2) + Math.abs(dz) * (STRIP_D_M / 2) + 0.002
+    return {
+      x: strip.x + dx * off,
+      y,
+      z: strip.z + dz * off,
+      out,
+      dir: [dx, dz],
+    }
+  }
+  return {
+    x: strip.x,
+    y,
+    z: strip.z + out * (STRIP_D_M / 2 + 0.002),
+    out,
+    dir: [0, out],
+  }
 }
 
 // ─── Cable-run geometry (P8) ─────────────────────────────────────────────────
@@ -1310,4 +1825,138 @@ export function webglSupported(): boolean {
   } catch {
     return false
   }
+}
+
+// ─── Devices placed on the floor ─────────────────────────────────────────────
+
+/** A 19" panel, and one rack unit (mm). */
+export const RACK_PANEL_MM = 482.6
+export const RACK_UNIT_MM = 44.45
+/** A raised floor's finished top (raised-floor-mesh's slab top). */
+export const RAISED_FLOOR_TOP_M = 0.013
+
+/**
+ * A floor-placed rack-unit device's box (m): as wide as a 19" panel (half
+ * that for half-width gear) unless the type records its width, its units
+ * tall, and the type's depth - else the depth a rack gives it (90% of the
+ * default rack depth full-depth, 45% otherwise). A device whose width,
+ * height and depth are all measured (its own, else its type's) is a box of
+ * exactly that size, rack units or not. Null for other 0U gear, which keeps
+ * its flat tile.
+ */
+export function floorDeviceBoxM(
+  dev: Pick<
+    SceneFloorDevice,
+    | "u_height"
+    | "rack_width"
+    | "is_full_depth"
+    | "width_mm"
+    | "depth_mm"
+    | "height_mm"
+  >
+): { w: number; h: number; d: number } | null {
+  if (dev.width_mm && dev.height_mm && dev.depth_mm)
+    return { w: mm(dev.width_mm), h: mm(dev.height_mm), d: mm(dev.depth_mm) }
+  if (!(dev.u_height > 0)) return null
+  const w = dev.width_mm
+    ? mm(dev.width_mm)
+    : mm(RACK_PANEL_MM) * (dev.rack_width === "half" ? 0.5 : 1)
+  const h = mm(dev.u_height * RACK_UNIT_MM)
+  const d = dev.depth_mm
+    ? mm(dev.depth_mm)
+    : RACK_DEPTH_DEFAULT_M * (dev.is_full_depth ? 0.9 : 0.45)
+  return { w, h, d }
+}
+
+/** The floor's height under a tile: a raised floor's top where its centre
+ * stands on one, else the slab. */
+export function floorTopM(scene: ScenePayload, tile: SceneTile): number {
+  const cx = tile.x + tile.w / 2
+  const cy = tile.y + tile.h / 2
+  const on = (scene.raised_floors ?? []).some((a) =>
+    raisedContains(sceneRaised(a), [cx, cy])
+  )
+  return on ? RAISED_FLOOR_TOP_M : 0
+}
+
+/** A floor-placed device's box local to its tile, in the shape
+ * `deviceBoxM` gives a racked one - so `portLocalM` and `deviceViewpoint`
+ * read it unchanged: centred on the tile, standing on the floor, front
+ * panel facing local −Z. */
+export function floorBoxAsRackBox(
+  box: { w: number; h: number; d: number },
+  floorY: number
+): ReturnType<typeof deviceBoxM> {
+  return {
+    y: floorY,
+    h: box.h,
+    dx: 0,
+    dz: 0,
+    dw: box.w,
+    dd: box.d,
+    boxH: box.h,
+    mountedRear: false,
+  }
+}
+
+/**
+ * The turn that stands a model upright with its front on the tile's front
+ * (local −Z, as a rack's): Z-up models tip −90° about X first, then a turn
+ * about Y brings the named front axis round to −Z.
+ */
+export function modelRotation(
+  up: SceneModel["up"],
+  front: SceneModel["front"]
+): [number, number, number] {
+  const rx = up === "z" ? -Math.PI / 2 : 0
+  const ry =
+    front === "+z"
+      ? Math.PI
+      : front === "+x"
+        ? Math.PI / 2
+        : front === "-x"
+          ? -Math.PI / 2
+          : 0
+  return [rx, ry, 0]
+}
+
+/** The size a model is fitted to (m), each axis only where it is known:
+ * the type's recorded width/height/depth, else the rack-unit box. */
+export function modelTargetM(
+  dev: Pick<SceneFloorDevice, "width_mm" | "height_mm" | "depth_mm">,
+  /** The tile's footprint in its own frame (m): the fallback target. */
+  footprint?: { w: number; d: number } | null
+): { w?: number; h?: number; d?: number } | null {
+  if (dev.width_mm || dev.height_mm || dev.depth_mm) {
+    return {
+      w: dev.width_mm ? mm(dev.width_mm) : undefined,
+      h: dev.height_mm ? mm(dev.height_mm) : undefined,
+      d: dev.depth_mm ? mm(dev.depth_mm) : undefined,
+    }
+  }
+  // No measured size: fill the tile it stands on. Never the rack-unit box,
+  // which would squeeze a printer or an access point into 44 mm.
+  return footprint ? { w: footprint.w, d: footprint.d } : null
+}
+
+/**
+ * The uniform scale for a model whose upright bounding box is `size`
+ * (x = width, y = height, z = depth, model units): "native" keeps its own
+ * size in metres; "auto" fits it inside the target by the tightest known
+ * axis (uniform, so nothing is squashed). No target: its own size.
+ */
+export function modelScale(
+  size: [number, number, number],
+  target: { w?: number; h?: number; d?: number } | null,
+  fit: SceneModel["fit"]
+): number {
+  if (fit === "native" || !target) return 1
+  const ratios: number[] = []
+  const add = (want: number | undefined, have: number) => {
+    if (want && have > 1e-9) ratios.push(want / have)
+  }
+  add(target.w, size[0])
+  add(target.h, size[1])
+  add(target.d, size[2])
+  return ratios.length ? Math.min(...ratios) : 1
 }

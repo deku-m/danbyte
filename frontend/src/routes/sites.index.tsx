@@ -4,7 +4,8 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Paginated, type Site } from "@/lib/api"
+import { type Site } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/data-table"
 import { buildSiteColumns } from "@/components/columns/site-columns"
@@ -13,15 +14,16 @@ import {
   useSlaStatus,
 } from "@/components/monitoring/sla-status"
 import { ListPageShell } from "@/components/list-page-shell"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { SiteDeleteDialog } from "@/components/site-delete-dialog"
 import { SiteBulkBar } from "@/components/site-bulk-bar"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/sites/")({ component: SitesPage })
 
 function SitesPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<Site | null>(null)
   const [selectedRows, setSelectedRows] = useState<Site[]>([])
   const { canDo, humanIds } = useMe()
@@ -32,7 +34,7 @@ function SitesPage() {
   const query = useQuery({
     queryKey: ["sites", q],
     queryFn: () =>
-      api<Paginated<Site>>(
+      apiAll<Site>(
         `/api/sites/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -72,7 +74,7 @@ function SitesPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, allRows)
+  } = useUrlTableFilters(columns, allRows)
 
   return (
     <ListPageShell
@@ -88,15 +90,17 @@ function SitesPage() {
         onChange: setQ,
         placeholder: "Filter by name, location, description…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/sites/new">Add Site</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <AvailabilityFramePicker value={sla.frame} onChange={sla.setFrame} />
           <TableActions ioType="site" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/sites/new">Add Site</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

@@ -162,7 +162,9 @@ describe("DeviceTypeForm size and DIN rail", () => {
     })
     type("Width (mm)", "60")
     type("Height (mm)", "147.5")
-    // G 32 before TS 35: the payload still lists them in the API's order.
+    // S7-1500 and G 32 before TS 35: the payload still lists them in the
+    // API's order.
+    fireEvent.click(profile("S7-1500"))
     fireEvent.click(profile("G 32"))
     fireEvent.click(profile("TS 35"))
     type("Rail position (mm)", "40")
@@ -172,7 +174,7 @@ describe("DeviceTypeForm size and DIN rail", () => {
       width_mm: 60,
       height_mm: 147.5,
       depth_mm: null,
-      din_profiles: ["ts35", "g32"],
+      din_profiles: ["ts35", "g32", "s7-1500"],
       din_rail_mm: 40,
     })
   })
@@ -221,6 +223,45 @@ describe("DeviceTypeForm size and DIN rail", () => {
     expect(
       await screen.findByText("Centreline below the top edge; empty = middle")
     ).toBeTruthy()
+  })
+
+  it("offers airflow from the API's choice list", async () => {
+    const base = apiMock.getMockImplementation()!
+    apiMock.mockImplementation((path, init) =>
+      path === "/api/dcim/choices/"
+        ? Promise.resolve({
+            airflow: [{ value: "rear-to-front", label: "Rear to front" }],
+          })
+        : base(path, init)
+    )
+    renderForm({ deviceType: { ...DIN_TYPE, airflow: "rear-to-front" } })
+    const trigger = within(field("Airflow")).getByRole("combobox")
+    await waitFor(() => expect(trigger.textContent).toBe("Rear to front"))
+    submit()
+    expect(await sent()).toMatchObject({ airflow: "rear-to-front" })
+  })
+
+  it("sends its cooling method and heat output, blank as cleared (#434)", async () => {
+    const base = apiMock.getMockImplementation()!
+    apiMock.mockImplementation((path, init) =>
+      path === "/api/dcim/choices/"
+        ? Promise.resolve({
+            cooling_method: [{ value: "liquid", label: "Liquid" }],
+          })
+        : base(path, init)
+    )
+    renderForm({
+      deviceType: { ...DIN_TYPE, cooling_method: "liquid", heat_output_w: 900 },
+    })
+    const trigger = within(field("Cooling")).getByRole("combobox")
+    await waitFor(() => expect(trigger.textContent).toBe("Liquid"))
+    expect(box("Heat output (W)").value).toBe("900")
+    type("Heat output (W)", "")
+    submit()
+    expect(await sent()).toMatchObject({
+      cooling_method: "liquid",
+      heat_output_w: null,
+    })
   })
 
   it("shows the server's refusal on the field it is about", async () => {

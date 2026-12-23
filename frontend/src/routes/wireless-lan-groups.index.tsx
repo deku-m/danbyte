@@ -4,16 +4,18 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type WirelessLANGroup, type Paginated } from "@/lib/api"
+import { type WirelessLANGroup } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { useMe } from "@/lib/use-me"
 import { numidColumn } from "@/components/cells/numid"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { SafeBulkDeleteBar } from "@/components/safe-bulk-delete-bar"
 import { RowActions } from "@/components/row-actions"
 import { WlanGroupDeleteDialog } from "@/components/wlan-group-delete-dialog"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/wireless-lan-groups/")({
   component: WlanGroupsPage,
@@ -23,15 +25,14 @@ function WlanGroupsPage() {
   const { humanIds } = useMe()
   const { canDo } = useMe()
   const canAdd = canDo("wirelesslangroup", "add")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<WirelessLANGroup | null>(null)
   const [selectedRows, setSelectedRows] = useState<WirelessLANGroup[]>([])
   const canDelete = canDo("wirelesslangroup", "delete")
 
   const query = useQuery({
     queryKey: ["wireless-lan-groups"],
-    queryFn: () =>
-      api<Paginated<WirelessLANGroup>>("/api/wireless-lan-groups/"),
+    queryFn: () => apiAll<WirelessLANGroup>("/api/wireless-lan-groups/"),
   })
 
   const allRows = query.data?.results ?? []
@@ -115,7 +116,7 @@ function WlanGroupsPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -127,14 +128,16 @@ function WlanGroupsPage() {
         filters: { snapshot, restore, activeCount },
       }}
       search={{ value: q, onChange: setQ, placeholder: "Filter groups…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/wireless-lan-groups/new">Add group</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="wirelesslangroup" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/wireless-lan-groups/new">Add group</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

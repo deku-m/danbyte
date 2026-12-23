@@ -2,12 +2,13 @@
 
 Nothing here implements product behaviour - each receiver exists because a
 constraint the schema deliberately enforces would otherwise make an ordinary
-operation impossible.
+operation impossible - and the one cache the dashboard keeps (#535) is
+started over when what it counts changes.
 """
 
 import logging
 
-from django.db.models.signals import pre_delete
+from django.db.models.signals import post_delete, post_save, pre_delete
 from django.dispatch import receiver
 
 log = logging.getLogger(__name__)
@@ -65,3 +66,93 @@ def release_macs_before_interface_delete(sender, instance, **kwargs):
         else:
             mac.assigned_interface = None
             mac.save(update_fields=["assigned_interface", "updated_at"])
+
+
+@receiver(post_delete, sender="api.CableTermination", dispatch_uid="api.no_half_cables")
+def delete_cable_left_with_an_empty_end(sender, instance, origin=None, **kwargs):
+    """A cable whose port went away with its device, module or the port
+    itself goes too, when that was the last port on its end (#378): a cable
+    with one end is not a cable. A breakout that loses one leg keeps the rest.
+
+    Not when the delete started at the cable or its terminations (an update
+    replacing an end deletes the old terminations first), nor at a tenant or
+    organization, whose delete removes the cables itself. Instance-level
+    ``delete()`` so the change log records the cable going."""
+    from core.models import Organization, Tenant
+
+    from .models import Cable, CableTermination
+
+    origin_model = getattr(origin, "model", None) or type(origin)
+    if origin is None or origin_model in (Cable, CableTermination, Tenant, Organization):
+        return
+    if CableTermination.objects.filter(cable_id=instance.cable_id, end=instance.end).exists():
+        return
+    cable = Cable.objects.filter(pk=instance.cable_id).first()
+    if cable is not None:
+        cable.delete()
+
+
+@receiver(post_delete, sender="api.FloorPlanDrawing", dispatch_uid="api.drawing_files")
+def delete_drawing_files(sender, instance, **kwargs):
+    """A plan's CAD drawing takes its files with it - whether it was removed
+    on its own or with its plan, location or tenant. After commit, so a
+    rolled-back delete keeps them."""
+    from django.db import transaction
+
+    from .cad_render import delete_folder
+
+    plan_id = instance.floor_plan_id
+    transaction.on_commit(lambda: delete_folder(plan_id))
+
+
+@receiver(post_delete, sender="api.FloorPlan", dispatch_uid="api.orphan_base_map")
+def drop_orphan_base_map(sender, instance, **kwargs):
+    """A base map lies under every level of its building; when the last
+    floor over it goes, it goes too, with its picture. After commit, so a
+    rolled-back delete keeps it."""
+    from django.db import transaction
+
+    from .floor_plan_layers import drop_orphan
+
+    map_id = instance.base_map_id
+    if map_id is not None:
+        transaction.on_commit(lambda: drop_orphan(map_id))
+
+
+@receiver(post_delete, sender="api.FloorPlanMap", dispatch_uid="api.base_map_file")
+def delete_base_map_file(sender, instance, **kwargs):
+    """A base map's picture goes with it, whichever way it was deleted
+    (a site or tenant delete cascades)."""
+    from django.db import transaction
+
+    from .floor_plan_layers import FloorPlan
+
+    name = instance.image.name if instance.image else ""
+    if not name:
+        return
+
+    def go():
+        from django.core.files.storage import default_storage
+
+        # A picture another floor still shows (a plan's own picture that
+        # became its map in api 0256 is never shared, but be safe).
+        if FloorPlan.objects.filter(background_image=name).exists():
+            return
+        try:
+            default_storage.delete(name)
+        except OSError:
+            pass
+
+    transaction.on_commit(go)
+
+
+@receiver(post_save, sender="api.Prefix", dispatch_uid="api.dashboard_prefix_saved")
+@receiver(post_delete, sender="api.Prefix", dispatch_uid="api.dashboard_prefix_deleted")
+@receiver(post_save, sender="api.IPAddress", dispatch_uid="api.dashboard_ip_saved")
+@receiver(post_delete, sender="api.IPAddress", dispatch_uid="api.dashboard_ip_deleted")
+def _dashboard_figures_stale(sender, instance, **kwargs):
+    """A prefix or address changed: the tenant's cached dashboard figures
+    start over (#535)."""
+    from .dashboard_views import bump_summary
+
+    bump_summary(getattr(instance, "tenant_id", None))

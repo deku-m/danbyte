@@ -4,7 +4,8 @@ import { type ColumnDef } from "@tanstack/react-table"
 import { Plus } from "lucide-react"
 import { toast } from "sonner"
 
-import { api, type Paginated } from "@/lib/api"
+import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { useMe } from "@/lib/use-me"
 import { apiErrorToast } from "@/lib/api-toast"
 import { Badge } from "@/components/ui/badge"
@@ -27,6 +28,7 @@ import {
   FormFooter,
   FormSelect,
   FormText,
+  useFieldErrors,
 } from "@/components/forms"
 
 // Port-utilization alert rules: warn when a device's port fill crosses a
@@ -67,8 +69,7 @@ export function PortRulesList() {
   const qc = useQueryClient()
   const q = useQuery({
     queryKey: ["port-utilization-rules"],
-    queryFn: () =>
-      api<Paginated<PortRule>>("/api/monitoring/port-utilization-rules/"),
+    queryFn: () => apiAll<PortRule>("/api/monitoring/port-utilization-rules/"),
   })
   const [editing, setEditing] = useState<PortRule | null | "new">(null)
   const rows = q.data?.results ?? []
@@ -226,21 +227,18 @@ function PortRuleForm({
   )
   const [roleId, setRoleId] = useState<string | null>(rule?.role?.id ?? null)
   const [enabled, setEnabled] = useState(rule?.enabled ?? true)
+  const { fieldErrors, handleApiError, reset } = useFieldErrors()
 
   const types = useQuery({
     queryKey: ["device-types-picker"],
     queryFn: () =>
-      api<Paginated<{ id: string; name: string }>>(
-        "/api/device-types/?picker=1"
-      ),
+      apiAll<{ id: string; name: string }>("/api/device-types/?picker=1"),
     staleTime: 5 * 60_000,
   })
   const roles = useQuery({
     queryKey: ["device-roles-picker"],
     queryFn: () =>
-      api<Paginated<{ id: string; name: string }>>(
-        "/api/device-roles/?picker=1"
-      ),
+      apiAll<{ id: string; name: string }>("/api/device-roles/?picker=1"),
     staleTime: 5 * 60_000,
   })
 
@@ -249,8 +247,12 @@ function PortRuleForm({
       const body = {
         name: name.trim(),
         condition,
+        // Empty stays null: the server answers a field error (#555)
+        // rather than the form quietly saving 0%.
         threshold_pct:
-          condition === "no_ports" ? null : Number(threshold || "0"),
+          condition === "no_ports" || threshold.trim() === ""
+            ? null
+            : Number(threshold),
         device_id: deviceId,
         device_type_id: typeId,
         role_id: roleId,
@@ -267,13 +269,15 @@ function PortRuleForm({
           })
     },
     onSuccess: () => {
+      reset()
       qc.invalidateQueries({ queryKey: ["port-utilization-rules"] })
       toast.success(rule ? "Rule updated" : "Rule created")
       onDone()
     },
-    // Wrapped: apiErrorToast's optional 2nd param would otherwise be
-    // inferred as the mutation's variables type.
-    onError: (e) => apiErrorToast(e),
+    onError: (e) => {
+      const msg = handleApiError(e)
+      if (msg) toast.error(msg)
+    },
   })
 
   return (
@@ -290,6 +294,7 @@ function PortRuleForm({
         autoFocus={!rule}
         value={name}
         onChange={setName}
+        error={fieldErrors.name}
         placeholder="Panels near capacity"
       />
       <div className="grid grid-cols-2 gap-3">
@@ -304,7 +309,11 @@ function PortRuleForm({
           ]}
         />
         {condition !== "no_ports" && (
-          <Field label="Threshold (%)">
+          <Field
+            label="Threshold (%)"
+            required
+            error={fieldErrors.threshold_pct}
+          >
             <Input
               type="number"
               min={0}

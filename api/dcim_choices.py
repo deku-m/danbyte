@@ -29,6 +29,7 @@ INTERFACE_TYPE_CHOICES: GroupedChoices = [
         ("virtual", "Virtual"),
         ("bridge", "Bridge"),
         ("lag", "Link Aggregation Group (LAG)"),
+        ("vxlan", "VXLAN"),
     ]),
     ("Fast Ethernet (100M)", [
         ("100base-tx", "100BASE-TX (10/100ME)"),
@@ -283,6 +284,8 @@ INTERFACE_TYPE_CHOICES: GroupedChoices = [
         ("cisco-stackwise-480", "Cisco StackWise-480"),
         ("cisco-stackwise-1t", "Cisco StackWise-1T"),
         ("juniper-vcp", "Juniper VCP"),
+        ("hpe-2930-stacking", "HPE Aruba 2930 stacking"),
+        ("dell-stacking", "Dell stacking"),
         ("extreme-summitstack", "Extreme SummitStack"),
         ("extreme-summitstack-128", "Extreme SummitStack-128"),
         ("extreme-summitstack-256", "Extreme SummitStack-256"),
@@ -297,7 +300,47 @@ INTERFACE_TYPE_CHOICES: GroupedChoices = [
 #: one of these types is always ``virtual`` - ``Interface.save()``, bulk edit
 #: and the template and module installs set the flag - and port utilization
 #: counts it as virtual even where the flag was never set.
-VIRTUAL_INTERFACE_TYPES: tuple[str, ...] = ("virtual", "bridge", "lag")
+VIRTUAL_INTERFACE_TYPES: tuple[str, ...] = ("virtual", "bridge", "lag", "vxlan")
+
+#: Interface types with a cage a transceiver plugs into: the pluggable
+#: Ethernet and Fibre Channel groups above, plus ``other``. Only these take
+#: a transceiver record (InventoryItem.interface, docs/dcim/inventory.md).
+PLUGGABLE_INTERFACE_TYPES: frozenset[str] = frozenset(
+    [v for g, opts in INTERFACE_TYPE_CHOICES
+     if g in ("Ethernet (pluggable transceivers)", "Fibre Channel") for v, _ in opts]
+    + ["other"]
+)
+
+#: Interface types of a switch stack's stacking ports (the "Stacking" group
+#: above): the ports the 3D views draw stack cables between (api.stack_links).
+STACK_INTERFACE_TYPES: frozenset[str] = frozenset(
+    v for g, opts in INTERFACE_TYPE_CHOICES if g == "Stacking" for v, _ in opts
+)
+
+#: Generic stacking types and the members of their family, in the order a
+#: stack-cable head is picked for a port of the generic type when no part
+#: fits it exactly (api.stack_links.head_for): most device-type libraries
+#: type a StackWise port plain ``cisco-stackwise`` while a pack's head fits
+#: ``cisco-stackwise-480``. Cisco: the C9300's 480 and 1T before the older
+#: generations; Extreme: newest first.
+STACK_TYPE_FAMILIES: dict[str, tuple[str, ...]] = {
+    "cisco-stackwise": ("cisco-stackwise-480", "cisco-stackwise-1t", "cisco-stackwise-320",
+                        "cisco-stackwise-160", "cisco-stackwise-80"),
+    "extreme-summitstack": ("extreme-summitstack-512", "extreme-summitstack-256",
+                            "extreme-summitstack-128"),
+}
+
+#: The connector a transceiver takes (InventoryItem.connector).
+TRANSCEIVER_CONNECTOR_CHOICES: Choices = [
+    ("lc", "LC"),
+    ("sc", "SC"),
+    ("mpo-12", "MPO-12"),
+    ("mpo-16", "MPO-16"),
+    ("rj45", "RJ45"),
+    ("dac", "DAC"),
+    ("aoc", "AOC"),
+    ("other", "Other"),
+]
 
 # ─── Cable types (standard cable-type taxonomy) ──────────────────────────────
 CABLE_TYPE_CHOICES: GroupedChoices = [
@@ -343,6 +386,10 @@ CABLE_TYPE_CHOICES: GroupedChoices = [
     ]),
     ("Fiber - other", [
         ("aoc", "Active Optical Cabling (AOC)"),
+    ]),
+    ("Stacking", [
+        ("stack", "Stack cable"),
+        ("stack-power", "StackPower cable"),
     ]),
     ("Power / other", [
         ("power", "Power"),
@@ -406,11 +453,22 @@ POWER_PORT_TYPE_CHOICES: GroupedChoices = [
         ("dc-terminal", "DC Terminal"),
         ("saf-d-grid", "Saf-D-Grid"),
     ]),
+    # A switch stack's power-sharing ports (Danbyte's own; NetBox has none):
+    # the 3D views draw StackPower cables between them (api.stack_links).
+    ("Stack power", [
+        ("cisco-stackpower", "Cisco StackPower"),
+    ]),
     ("Other", [
         ("hardwired", "Hardwired"),
         ("other", "Other"),
     ]),
 ]
+
+#: Power port types of a switch stack's power-sharing ports (the "Stack
+#: power" group above): the 3D views draw StackPower rings between them.
+STACK_POWER_PORT_TYPES: frozenset[str] = frozenset(
+    v for g, opts in POWER_PORT_TYPE_CHOICES if g == "Stack power" for v, _ in opts
+)
 
 # ─── Power outlet types (PDU outlets) ────────────────────────────────────────
 POWER_OUTLET_TYPE_CHOICES: GroupedChoices = [
@@ -535,35 +593,99 @@ RF_CONNECTOR_CHOICES: Choices = [
 # ─── Front / rear port connector types ──────────────────────────────────────
 # The panel connector. Fibre connectors carry a standard **fibre count** (see
 # CONNECTOR_FIBERS) that pre-fills a front port's `positions`; copper is 1.
+# Every type the community device-type library (and NetBox) names is here
+# under its own slug, so library YAMLs and NetBox imports keep their exact
+# types; the -duplex and sized MPO types are Danbyte's own. A connector's
+# polish (PC, UPC, APC) is part of its slug; see ``connector_base``.
 FRONT_PORT_TYPE_CHOICES: GroupedChoices = [
-    ("Fibre - simplex/duplex", [
+    ("Fibre - LC", [
         ("lc", "LC (simplex)"),
-        ("lc-duplex", "LC Duplex"),
+        ("lc-pc", "LC/PC"),
+        ("lc-upc", "LC/UPC"),
         ("lc-apc", "LC/APC (simplex)"),
+        ("lc-duplex", "LC Duplex"),
         ("lc-apc-duplex", "LC/APC Duplex"),
+    ]),
+    ("Fibre - SC", [
         ("sc", "SC (simplex)"),
-        ("sc-duplex", "SC Duplex"),
+        ("sc-pc", "SC/PC"),
+        ("sc-upc", "SC/UPC"),
         ("sc-apc", "SC/APC (simplex)"),
-        ("st", "ST"),
+        ("sc-duplex", "SC Duplex"),
+    ]),
+    ("Fibre - FC / ST / MTRJ", [
         ("fc", "FC"),
+        ("fc-pc", "FC/PC"),
+        ("fc-upc", "FC/UPC"),
+        ("fc-apc", "FC/APC"),
+        ("st", "ST"),
         ("mtrj", "MTRJ (duplex)"),
     ]),
+    ("Fibre - MU / LSH / LX.5", [
+        ("mu", "MU"),
+        ("mu-pc", "MU/PC"),
+        ("mu-upc", "MU/UPC"),
+        ("mu-apc", "MU/APC"),
+        ("lsh", "LSH (E2000)"),
+        ("lsh-pc", "LSH/PC"),
+        ("lsh-upc", "LSH/UPC"),
+        ("lsh-apc", "LSH/APC"),
+        ("lx5", "LX.5"),
+        ("lx5-pc", "LX.5/PC"),
+        ("lx5-upc", "LX.5/UPC"),
+        ("lx5-apc", "LX.5/APC"),
+    ]),
+    ("Fibre - very small form factor", [
+        ("cs", "CS (duplex)"),
+        ("sn", "SN (duplex)"),
+        ("mdc", "MDC (duplex)"),
+    ]),
     ("Fibre - array (MPO/MTP)", [
+        ("mpo", "MPO / MTP"),
         ("mpo-8", "MPO-8 / MTP-8"),
         ("mpo-12", "MPO-12 / MTP-12"),
         ("mpo-16", "MPO-16 / MTP-16"),
         ("mpo-24", "MPO-24 / MTP-24"),
+    ]),
+    ("Fibre - other", [
+        ("urm-p2", "URM-P2"),
+        ("urm-p4", "URM-P4"),
+        ("urm-p8", "URM-P8"),
+        ("sma-905", "SMA 905"),
+        ("sma-906", "SMA 906"),
+        ("splice", "Splice"),
     ]),
     ("Copper", [
         ("8p8c", "8P8C (RJ45)"),
         ("8p6c", "8P6C"),
         ("8p4c", "8P4C"),
         ("8p2c", "8P2C"),
+        ("6p6c", "6P6C"),
+        ("6p4c", "6P4C"),
+        ("6p2c", "6P2C"),
+        ("4p4c", "4P4C"),
+        ("4p2c", "4P2C"),
         ("gg45", "GG45"),
         ("tera-4p", "TERA 4P"),
+        ("tera-2p", "TERA 2P"),
+        ("tera-1p", "TERA 1P"),
+        ("110-punch", "110 punch-down"),
+        ("mrj21", "MRJ21"),
+    ]),
+    ("Coaxial", [
         ("bnc", "BNC"),
         ("f", "F connector"),
-        ("mrj21", "MRJ21"),
+        ("n", "N-type"),
+    ]),
+    ("USB", [
+        ("usb-a", "USB Type A"),
+        ("usb-b", "USB Type B"),
+        ("usb-c", "USB Type C"),
+        ("usb-mini-a", "USB Mini A"),
+        ("usb-mini-b", "USB Mini B"),
+        ("usb-micro-a", "USB Micro A"),
+        ("usb-micro-b", "USB Micro B"),
+        ("usb-micro-ab", "USB Micro AB"),
     ]),
     ("Other", [
         ("other", "Other"),
@@ -571,11 +693,124 @@ FRONT_PORT_TYPE_CHOICES: GroupedChoices = [
 ]
 
 # Fibre count per connector - used to pre-fill FrontPort.positions. Anything
-# not listed (copper, other) defaults to 1. An industry spec, not tenant data.
+# not listed (simplex, copper, other, a bare ``mpo`` of unknown size)
+# defaults to 1. An industry spec, not tenant data.
 CONNECTOR_FIBERS: dict[str, int] = {
     "lc-duplex": 2, "lc-apc-duplex": 2, "sc-duplex": 2, "mtrj": 2,
+    "cs": 2, "sn": 2, "mdc": 2,
     "mpo-8": 8, "mpo-12": 12, "mpo-16": 16, "mpo-24": 24,
 }
+
+#: Polish suffixes that change nothing about what mates: a PC or UPC
+#: connector takes the same cord and adapter as the bare one. APC (angled)
+#: does not mate with them and is never folded in.
+_FLAT_POLISH = ("-upc", "-pc")
+
+
+def connector_base(slug: str) -> str:
+    """A connector type without a flat polish: ``lc-upc`` and ``lc-pc`` →
+    ``lc``, ``sc-upc`` → ``sc``. APC and every other type is unchanged."""
+    s = (slug or "").strip().lower()
+    for suffix in _FLAT_POLISH:
+        if s.endswith(suffix) and len(s) > len(suffix):
+            return s[: -len(suffix)]
+    return s
+
+
+def _port_types_in(prefixes: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(v for group, opts in FRONT_PORT_TYPE_CHOICES
+                     if group.startswith(prefixes) for v, _ in opts)
+
+
+#: Front/rear port types by medium, from the groups above.
+FIBRE_PORT_TYPES = _port_types_in(("Fibre",))
+COPPER_PORT_TYPES = _port_types_in(("Copper", "Coaxial"))
+
+
+# ─── Airflow ────────────────────────────────────────────────────────────────
+# Which way air moves through a chassis: a device type's default and a
+# device's own override (``DeviceType.airflow``, ``Device.airflow``), and what
+# the device-type import accepts. NetBox's airflow slugs, so library files
+# carry over.
+AIRFLOW_CHOICES: Choices = [
+    ("front-to-rear", "Front to rear"),
+    ("rear-to-front", "Rear to front"),
+    ("left-to-right", "Left to right"),
+    ("right-to-left", "Right to left"),
+    ("passive", "Passive"),
+    ("mixed", "Mixed"),
+]
+
+
+# ─── Cooling (#434) ─────────────────────────────────────────────────────────
+# How hardware is cooled - a device type's, a module type's, and a device's
+# own override - and what a rack's cooling takes. Blank on a device inherits
+# its type's; nothing set anywhere is air. Blank on a rack is not recorded,
+# so nothing is checked against it.
+COOLING_METHOD_CHOICES: Choices = [
+    ("air", "Air"),
+    ("liquid", "Liquid"),
+    ("hybrid", "Hybrid"),
+    ("immersion", "Immersion"),
+]
+COOLING_DEFAULT = "air"
+
+COOLING_CAPABILITY_CHOICES: Choices = [
+    ("air", "Air"),
+    ("hybrid", "Hybrid"),
+    ("liquid", "Liquid"),
+    ("immersion", "Immersion"),
+]
+
+#: The liquid, hybrid and immersion hardware a rack of each capability takes
+#: (``api.cooling``): a hybrid rack has air and a liquid loop, a liquid rack
+#: the loop, an immersion rack is a tank. Air-cooled hardware - a method of
+#: air, or none - goes in any rack.
+COOLING_ADMITS: dict[str, frozenset[str]] = {
+    "air": frozenset(),
+    "hybrid": frozenset({"liquid", "hybrid"}),
+    "liquid": frozenset({"liquid", "hybrid"}),
+    "immersion": frozenset({"immersion"}),
+}
+
+# The cooling plant (#434): what kind of unit a cooling source is, the fluid
+# its loop carries, and whether a feed is a rack's primary loop or a spare.
+COOLING_SOURCE_TYPE_CHOICES: Choices = [
+    ("chiller", "Chiller"),
+    ("cooling_tower", "Cooling tower"),
+    ("dry_cooler", "Dry cooler"),
+    ("crac", "CRAC"),
+    ("crah", "CRAH"),
+    ("in_row", "In-row"),
+    ("other", "Other"),
+]
+
+COOLING_FLUID_CHOICES: Choices = [
+    ("air", "Air"),
+    ("water", "Water"),
+    ("glycol", "Glycol"),
+    ("dielectric", "Dielectric"),
+    ("refrigerant", "Refrigerant"),
+    ("other", "Other"),
+]
+
+COOLING_FEED_TYPE_CHOICES: Choices = [
+    ("primary", "Primary"),
+    ("redundant", "Redundant"),
+]
+
+#: What a cooling intake or outflow's hose lands on (#434) - quick-disconnect
+#: sizes, a barb or a flange.
+COOLING_CONNECTOR_CHOICES: Choices = [
+    ("qd-1/4", "QD 1/4\""),
+    ("qd-3/8", "QD 3/8\""),
+    ("qd-1/2", "QD 1/2\""),
+    ("qd-3/4", "QD 3/4\""),
+    ("qd-1", "QD 1\""),
+    ("barb", "Hose barb"),
+    ("flange", "Flange"),
+    ("other", "Other"),
+]
 
 
 def flatten_choices(groups: GroupedChoices) -> list[tuple[str, str]]:
@@ -614,8 +849,9 @@ from rest_framework.response import Response
         description=(
             "Single source of truth for the DCIM dropdowns: grouped interface, "
             "cable, console/power/aux/front-port type choices (each row carries "
-            "value/label/group), duplex/mode/PoE options, connector fibre counts, "
-            "and common speed suggestions."
+            "value/label/group), duplex/mode/PoE options, airflow directions, "
+            "cooling methods and rack cooling capabilities, connector fibre "
+            "counts, and common speed suggestions."
         ),
     ),
 )
@@ -639,6 +875,9 @@ def dcim_choices_view(request):
 
     return Response({
         "interface_types": fmt(INTERFACE_TYPE_CHOICES),
+        # The types that take a transceiver record, and its connectors.
+        "pluggable_interface_types": sorted(PLUGGABLE_INTERFACE_TYPES),
+        "transceiver_connectors": flat(TRANSCEIVER_CONNECTOR_CHOICES),
         "interface_duplex": flat([
             ("half", "Half"), ("full", "Full"), ("auto", "Auto"),
         ]),
@@ -652,6 +891,12 @@ def dcim_choices_view(request):
         ),
         "lacp_modes": flat(
             apps.get_model("api", "Interface")._meta.get_field("lacp_mode").flatchoices
+        ),
+        "lag_modes": flat(
+            apps.get_model("api", "Interface")._meta.get_field("lag_mode").flatchoices
+        ),
+        "lag_hash_policies": flat(
+            apps.get_model("api", "Interface")._meta.get_field("lag_hash_policy").flatchoices
         ),
         "lacp_rates": flat(
             apps.get_model("api", "Interface")._meta.get_field("lacp_rate").flatchoices
@@ -684,5 +929,12 @@ def dcim_choices_view(request):
         "antenna_bands": flat(ANTENNA_BAND_CHOICES),
         "antenna_polarizations": flat(ANTENNA_POLARIZATION_CHOICES),
         "rf_connector_types": flat(RF_CONNECTOR_CHOICES),
+        "airflow": flat(AIRFLOW_CHOICES),
+        "cooling_method": flat(COOLING_METHOD_CHOICES),
+        "cooling_capability": flat(COOLING_CAPABILITY_CHOICES),
+        "cooling_source_types": flat(COOLING_SOURCE_TYPE_CHOICES),
+        "cooling_fluids": flat(COOLING_FLUID_CHOICES),
+        "cooling_feed_types": flat(COOLING_FEED_TYPE_CHOICES),
+        "cooling_connectors": flat(COOLING_CONNECTOR_CHOICES),
         "common_speeds": COMMON_SPEEDS,
     })

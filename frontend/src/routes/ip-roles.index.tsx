@@ -4,7 +4,8 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type IPRole, type Paginated } from "@/lib/api"
+import { type IPRole } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
 import { ListPageShell } from "@/components/list-page-shell"
@@ -13,13 +14,13 @@ import { timeAgoColumn } from "@/components/cells/time-ago"
 import {
   FilterRail,
   FacetGroup,
-  toggleInSet,
   type FacetOption,
 } from "@/components/filter-rail"
 import { IpRoleDeleteDialog } from "@/components/ip-role-delete-dialog"
 import { LocalityBadge } from "@/components/locality-badge"
 import { RowActions } from "@/components/row-actions"
 import { useMe, objCan } from "@/lib/use-me"
+import { useUrlSearch, toggled, useKnown, useUrlSet } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/ip-roles/")({ component: IpRolesPage })
 
@@ -35,28 +36,18 @@ function IpRolesPage() {
   const canAdd = canDo("iprole", "add")
   const canEdit = canDo("iprole", "change")
   const canDelete = canDo("iprole", "delete")
-  const [q, setQ] = useState("")
-  const [flagFilter, setFlagFilter] = useState<Set<string>>(new Set())
+  const [q, setQ] = useUrlSearch()
+  const [flagFilterRaw, setFlagFilter] = useUrlSet("flag")
   const [deleting, setDeleting] = useState<IPRole | null>(null)
 
   const query = useQuery({
     queryKey: ["ip-roles", q],
     queryFn: () =>
-      api<Paginated<IPRole>>(
+      apiAll<IPRole>(
         `/api/ip-roles/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
   const allRows = query.data?.results ?? []
-
-  const rows = useMemo(
-    () =>
-      allRows.filter((r) => {
-        if (flagFilter.size === 0) return true
-        const f = flagsOf(r)
-        return [...flagFilter].every((x) => f.includes(x))
-      }),
-    [allRows, flagFilter]
-  )
 
   const facets = useMemo(() => {
     const c: Record<string, number> = {}
@@ -66,6 +57,17 @@ function IpRolesPage() {
       { value: "virtual", label: "Virtual", count: c["virtual"] ?? 0 },
     ].filter((o) => o.count) as FacetOption[]
   }, [allRows])
+  // A value no row carries (a stale link) is ignored.
+  const flagFilter = useKnown(flagFilterRaw, facets)
+  const rows = useMemo(
+    () =>
+      allRows.filter((r) => {
+        if (flagFilter.size === 0) return true
+        const f = flagsOf(r)
+        return [...flagFilter].every((x) => f.includes(x))
+      }),
+    [allRows, flagFilter]
+  )
 
   const handleDelete = useCallback((r: IPRole) => setDeleting(r), [])
   const columns = useMemo<ColumnDef<IPRole>[]>(
@@ -83,19 +85,21 @@ function IpRolesPage() {
             label="Flags"
             options={facets}
             selected={flagFilter}
-            onToggle={(v) => toggleInSet(flagFilter, v, setFlagFilter)}
+            onToggle={(v) => setFlagFilter((s) => toggled(s, v))}
           />
         </FilterRail>
       }
       search={{ value: q, onChange: setQ, placeholder: "Filter…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/ip-roles/new">Add role</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="iprole" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/ip-roles/new">Add role</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

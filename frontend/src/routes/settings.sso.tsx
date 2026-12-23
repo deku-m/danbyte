@@ -6,6 +6,7 @@ import { toast } from "sonner"
 import { Check, KeyRound, Plus, Trash2 } from "lucide-react"
 
 import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type {
   IdentityProvider,
   IdentityProviderWritePayload,
@@ -55,6 +56,7 @@ import {
   FormText,
   FormTextarea,
   useFieldErrors,
+  FormCombobox,
 } from "@/components/forms"
 
 export const Route = createFileRoute("/settings/sso")({
@@ -119,7 +121,7 @@ function IdentityProviders() {
   // Keep the tenant map handy so the list can name a provider's tenant scope.
   const tenantsQ = useQuery({
     queryKey: ["tenants-picker"],
-    queryFn: () => api<Paginated<TenantPicker>>("/api/tenants/?picker=1"),
+    queryFn: () => apiAll<TenantPicker>("/api/tenants/?picker=1"),
     staleTime: 5 * 60_000,
   })
   const tenantName = useMemo(() => {
@@ -340,7 +342,7 @@ function ProviderDialog({
 
   const tenantsQ = useQuery({
     queryKey: ["tenants-picker"],
-    queryFn: () => api<Paginated<TenantPicker>>("/api/tenants/?picker=1"),
+    queryFn: () => apiAll<TenantPicker>("/api/tenants/?picker=1"),
     enabled: open,
     staleTime: 5 * 60_000,
   })
@@ -350,7 +352,7 @@ function ProviderDialog({
   }))
   const groupsQ = useQuery({
     queryKey: ["groups"],
-    queryFn: () => api<Paginated<RBACGroup>>("/api/groups/"),
+    queryFn: () => apiAll<RBACGroup>("/api/groups/"),
     enabled: open,
     staleTime: 5 * 60_000,
   })
@@ -452,7 +454,7 @@ function ProviderDialog({
               options={PROTOCOL_OPTIONS}
               error={fieldErrors.protocol}
             />
-            <FormSelect
+            <FormCombobox
               label="Tenant"
               value={tenant}
               onChange={setTenant}
@@ -460,6 +462,8 @@ function ProviderDialog({
               noneLabel="Deployment-wide"
               hint="Blank = every tenant may use it"
               error={fieldErrors.tenant}
+              searchPlaceholder="Search tenants…"
+              emptyText="No tenants."
             />
           </div>
 
@@ -641,7 +645,7 @@ function ProviderDialog({
             />
           </div>
 
-          <FormSelect
+          <FormCombobox
             label="Default tenant"
             value={defaultTenant}
             onChange={setDefaultTenant}
@@ -649,9 +653,11 @@ function ProviderDialog({
             noneLabel="None"
             hint="For JIT users with no other tenant"
             error={fieldErrors.default_tenant}
+            searchPlaceholder="Search tenants…"
+            emptyText="No tenants."
           />
 
-          <FormSelect
+          <FormCombobox
             label="Default group"
             value={defaultGroup != null ? String(defaultGroup) : null}
             onChange={(v) => setDefaultGroup(v ? Number(v) : null)}
@@ -659,6 +665,8 @@ function ProviderDialog({
             noneLabel="None"
             hint="Baseline group every user of this provider gets, so new SSO users aren't left with no access"
             error={fieldErrors.default_group}
+            searchPlaceholder="Search groups…"
+            emptyText="No groups."
           />
 
           <FormCheckbox
@@ -698,13 +706,13 @@ function GroupMappings({ provider }: { provider: IdentityProvider }) {
   const mappings = useQuery({
     queryKey: mappingsKey,
     queryFn: () =>
-      api<Paginated<SsoGroupMapping>>(
+      apiAll<SsoGroupMapping>(
         `/api/sso-group-mappings/?provider=${provider.id}`
       ),
   })
   const groups = useQuery({
     queryKey: ["groups"],
-    queryFn: () => api<Paginated<RBACGroup>>("/api/groups/"),
+    queryFn: () => apiAll<RBACGroup>("/api/groups/"),
     staleTime: 5 * 60_000,
   })
 
@@ -800,12 +808,14 @@ function GroupMappings({ provider }: { provider: IdentityProvider }) {
             className="font-mono"
           />
         </Field>
-        <FormSelect
+        <FormCombobox
           label="Danbyte group"
           value={groupId}
           onChange={setGroupId}
           options={groupOptions}
           placeholder="Pick a group"
+          searchPlaceholder="Search groups…"
+          emptyText="No groups."
         />
         {!provider.tenant && (
           <FormCheckbox

@@ -1,20 +1,21 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useQuery } from "@tanstack/react-query"
-import { Pencil, Trash2 } from "lucide-react"
 import { useCallback, useState } from "react"
 
 import { api, type ProviderNetwork } from "@/lib/api"
-import { Button } from "@/components/ui/button"
 import { TimeCell } from "@/components/cells/time-ago"
 import { TagList } from "@/components/cells/tag-list"
+import { ColorBadge } from "@/components/cells/color-badge"
 import { KvCard, dash } from "@/components/kv-card"
 import type { KvRow } from "@/components/kv-card"
 import { QueryError } from "@/components/query-error"
 import { ProviderNetworkDeleteDialog } from "@/components/provider-network-delete-dialog"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
+import { ObjectDocuments } from "@/components/object-documents"
 import { CustomFieldValues } from "@/components/custom-field-display"
 import { EmbeddedCircuitTable } from "@/components/embedded-tables"
 import { useMe } from "@/lib/use-me"
@@ -43,7 +44,7 @@ function ProviderNetworkDetail() {
 
 function Body({ network: n }: { network: ProviderNetwork }) {
   const [tab, setTab] = useUrlTab<
-    "overview" | "circuits" | "journal" | "history"
+    "overview" | "circuits" | "documents" | "journal" | "history"
   >("overview")
   const nav = useNavigate()
   const { canDo } = useMe()
@@ -56,30 +57,25 @@ function Body({ network: n }: { network: ProviderNetwork }) {
       backLabel="Provider networks"
       title={n.name}
       presence={{ type: "providernetwork", id: n.id }}
-      actions={
-        <>
-          {canDo("providernetwork", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/provider-networks/$id/edit" params={{ id: n.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("providernetwork", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(n)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canDo("providernetwork", "change") && (
+          <EditButton to="/provider-networks/$id/edit" params={{ id: n.id }} />
+        )
+      }
+      remove={
+        canDo("providernetwork", "delete") && (
+          <DeleteButton onClick={() => setDeleting(n)} />
+        )
       }
       hero={
         <DetailHero
-          title={n.name}
+          title={
+            n.effective_color ? (
+              <ColorBadge name={n.name} color={n.effective_color} />
+            ) : (
+              n.name
+            )
+          }
           subtitle={
             <Link
               to="/providers/$id"
@@ -89,12 +85,17 @@ function Body({ network: n }: { network: ProviderNetwork }) {
               {n.provider.name}
             </Link>
           }
-          tags={n.tags.length > 0 && <TagList tags={n.tags} />}
+          tags={
+            n.tags.length > 0 && (
+              <TagList tags={n.tags} listTo="/provider-networks" />
+            )
+          }
         />
       }
       tabs={[
         { value: "overview", label: "Overview" },
         { value: "circuits", label: "Circuits", count: n.circuit_count },
+        { value: "documents", label: "Documents", count: n.document_count },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -109,6 +110,9 @@ function Body({ network: n }: { network: ProviderNetwork }) {
           filter={{ provider_network: n.id }}
           emptyText="No circuits terminate on this network yet."
         />
+      </DetailTab>
+      <DetailTab value="documents">
+        <ObjectDocuments objectType="api.providernetwork" objectId={n.id} />
       </DetailTab>
       <DetailTab value="journal">
         <JournalPanel objectType="api.providernetwork" objectId={n.id} />
@@ -146,7 +150,11 @@ function NetworkOverview({ network: n }: { network: ProviderNetwork }) {
           params={{ id: n.provider.id }}
           className="link"
         >
-          {n.provider.name}
+          {n.provider.color ? (
+            <ColorBadge name={n.provider.name} color={n.provider.color} />
+          ) : (
+            n.provider.name
+          )}
         </Link>
       ),
     },

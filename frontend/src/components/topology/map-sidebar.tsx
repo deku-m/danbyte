@@ -34,6 +34,7 @@ import { ColorBadge } from "@/components/cells/color-badge"
 import {
   CheckCountBadge,
   FoldableGroup,
+  ObjectRow,
   RowCheckBadge,
   VisibilityToggle,
 } from "@/components/foldable-group"
@@ -49,11 +50,14 @@ import { SegmentedTabs } from "@/components/segmented-tabs"
 import type { TopoGroupData } from "./group-node"
 import {
   BGP_SESSIONS,
+  DEPENDENCIES,
+  CIRCUITS,
   DISCOVERED,
   NO_LOCATION,
   NO_ROLE,
   NO_SITE,
   NO_TOPO_HIDDEN,
+  PROVIDER_NETWORKS,
   UNTYPED,
   edgeHidden,
   familyLabel,
@@ -66,6 +70,7 @@ import { typeColor } from "./topology-canvas"
 import { ZONE_COLORS } from "./view-positions"
 import type { Zone } from "./view-positions"
 import { isRow, isSide } from "./diagram/bands"
+import { isSiteCircuit } from "./edge-style"
 import { bandLook } from "./diagram/band-node"
 import { naturalCompare } from "@/lib/natural-sort"
 
@@ -208,6 +213,27 @@ export function TopologyObjectsSidebar({
     .filter((n) => n.type === "group")
     .filter((n) => matchNode(n.data))
     .sort((a, b) => byName(a.data, b.data))
+  // The provider networks the map's circuits meet at (#466).
+  const networkRows = graph.nodes
+    .filter((n) => n.type === "provider_network")
+    .filter((n) => matchNode(n.data))
+    .sort((a, b) => byName(a.data, b.data))
+  // The circuits between two sites, drawn device to device.
+  const circuitRows = graph.edges
+    .filter((e) => e.type === "circuit" && isSiteCircuit(e.data))
+    .filter(
+      (e) =>
+        !filter ||
+        (e.data?.circuit?.cid ?? "").toLowerCase().includes(filter) ||
+        (e.data?.circuit?.provider.name ?? "").toLowerCase().includes(filter)
+    )
+    .sort((a, b) =>
+      (a.data?.circuit?.cid ?? "").localeCompare(
+        b.data?.circuit?.cid ?? "",
+        undefined,
+        { numeric: true }
+      )
+    )
 
   const deviceGroups = (() => {
     const map = new Map<
@@ -467,33 +493,29 @@ export function TopologyObjectsSidebar({
               const g = n.data as unknown as TopoGroupData
               const key = g.kind === "site" ? "sites" : "locations"
               return (
-                <button
+                <ObjectRow
                   key={n.id}
-                  type="button"
                   onClick={() => onPickGroup(n)}
                   onDoubleClick={() => onDrillGroup(g)}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded px-1.5 py-1 text-left text-[13px]",
-                    !shown(n) && "text-muted-foreground/60",
-                    selectedGroupId === g.group_id
-                      ? "bg-muted font-medium"
-                      : "hover:bg-muted/60"
-                  )}
+                  selected={selectedGroupId === g.group_id}
+                  className={cn(!shown(n) && "text-muted-foreground/60")}
+                  trailing={
+                    <>
+                      <VisibilityToggle
+                        vis={{
+                          shown: shown(n),
+                          onChange: (v) => toggle(key, g.name, v),
+                          what: g.name,
+                        }}
+                      />
+                      <span className="num text-[11px] text-muted-foreground/70">
+                        {g.device_count}
+                      </span>
+                    </>
+                  }
                 >
                   <span className="min-w-0 truncate">{g.name}</span>
-                  <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                    <VisibilityToggle
-                      vis={{
-                        shown: shown(n),
-                        onChange: (v) => toggle(key, g.name, v),
-                        what: g.name,
-                      }}
-                    />
-                    <span className="num text-[11px] text-muted-foreground/70">
-                      {g.device_count}
-                    </span>
-                  </span>
-                </button>
+                </ObjectRow>
               )
             }}
           />
@@ -546,17 +568,26 @@ export function TopologyObjectsSidebar({
                 rows={g.rows}
                 estimate={ROW_H}
                 row={(d) => (
-                  <button
+                  <ObjectRow
                     key={d.id}
-                    type="button"
                     onClick={() => onPickNode(d.node)}
+                    selected={selectedDeviceId === d.device_id}
                     className={cn(
-                      "flex w-full items-center gap-2 rounded px-1.5 py-1 pl-6 text-left text-[13px]",
-                      !shown(d.node) && "text-muted-foreground/60",
-                      selectedDeviceId === d.device_id
-                        ? "bg-muted font-medium"
-                        : "hover:bg-muted/60"
+                      "pl-6",
+                      !shown(d.node) && "text-muted-foreground/60"
                     )}
+                    trailing={
+                      <>
+                        <VisibilityToggle
+                          vis={{
+                            shown: !hidden.devices.includes(d.id),
+                            onChange: (v) => toggle("devices", d.id, v),
+                            what: d.name,
+                          }}
+                        />
+                        <RowCheckBadge check={d.check} />
+                      </>
+                    }
                   >
                     <span className="min-w-0 truncate">{d.name}</span>
                     {mode !== "role" && d.data.role && (
@@ -571,21 +602,100 @@ export function TopologyObjectsSidebar({
                         {d.data.device_type}
                       </span>
                     )}
-                    <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                      <VisibilityToggle
-                        vis={{
-                          shown: !hidden.devices.includes(d.id),
-                          onChange: (v) => toggle("devices", d.id, v),
-                          what: d.name,
-                        }}
-                      />
-                      <RowCheckBadge check={d.check} />
-                    </span>
-                  </button>
+                  </ObjectRow>
                 )}
               />
             </FoldableGroup>
           ))}
+        </ObjectsSection>
+      )}
+
+      {networkRows.length > 0 && !status && (
+        <ObjectsSection heading="Provider networks">
+          <FoldableGroup
+            name={PROVIDER_NETWORKS}
+            count={networkRows.length}
+            storageId={FOLDS}
+            visibility={{
+              shown: !hidden.kinds.includes(PROVIDER_NETWORKS),
+              onChange: (v) => toggle("kinds", PROVIDER_NETWORKS, v),
+              what: PROVIDER_NETWORKS,
+            }}
+          >
+            {networkRows.map((n) => (
+              <ObjectRow
+                key={n.id}
+                onClick={() => onPickNode(n)}
+                className={cn("pl-6", !shown(n) && "text-muted-foreground/60")}
+                trailing={
+                  <>
+                    <VisibilityToggle
+                      vis={{
+                        shown: !hidden.devices.includes(n.id),
+                        onChange: (v) => toggle("devices", n.id, v),
+                        what: n.data.name,
+                      }}
+                    />
+                    <span className="num text-[11px] text-muted-foreground/70">
+                      {n.data.circuit_count ?? 0}
+                    </span>
+                  </>
+                }
+              >
+                <span className="min-w-0 truncate">{n.data.name}</span>
+                {n.data.provider && (
+                  <span className="min-w-0 truncate text-[10px] text-muted-foreground/70">
+                    {n.data.provider.name}
+                  </span>
+                )}
+              </ObjectRow>
+            ))}
+          </FoldableGroup>
+        </ObjectsSection>
+      )}
+
+      {circuitRows.length > 0 && !status && (
+        <ObjectsSection heading="Circuits">
+          <FoldableGroup
+            name={CIRCUITS}
+            count={circuitRows.length}
+            storageId={FOLDS}
+            visibility={{
+              shown: !hidden.kinds.includes(CIRCUITS),
+              onChange: (v) => toggle("kinds", CIRCUITS, v),
+              what: CIRCUITS,
+            }}
+          >
+            {circuitRows.map((e) => (
+              <ObjectRow
+                key={e.id}
+                onClick={() => onPickEdge(e)}
+                selected={selectedEdgeId === e.id}
+                className={cn(
+                  "pl-6 text-[12px]",
+                  edgeDim(e) && "text-muted-foreground/60"
+                )}
+                trailing={
+                  <VisibilityToggle
+                    vis={{
+                      shown: !hidden.edges.includes(e.id),
+                      onChange: (v) => toggle("edges", e.id, v),
+                      what: e.data?.circuit?.cid ?? edgeEnds(e),
+                    }}
+                  />
+                }
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-mono">
+                    {e.data?.circuit?.cid}
+                  </span>
+                  <span className="block truncate text-[11px] text-muted-foreground">
+                    {edgeEnds(e)}
+                  </span>
+                </span>
+              </ObjectRow>
+            ))}
+          </FoldableGroup>
         </ObjectsSection>
       )}
 
@@ -608,6 +718,7 @@ export function TopologyObjectsSidebar({
                     // families that are not a media type stay neutral.
                     fam === DISCOVERED ||
                     fam === BGP_SESSIONS ||
+                    fam === DEPENDENCIES ||
                     fam === UNTYPED
                       ? undefined
                       : typeColor(fam)
@@ -630,17 +741,25 @@ export function TopologyObjectsSidebar({
                     : ROW_H
                 }
                 row={(e) => (
-                  <button
+                  <ObjectRow
                     key={e.id}
-                    type="button"
                     onClick={() => onPickEdge(e)}
+                    selected={selectedEdgeId === e.id}
                     className={cn(
-                      "flex w-full items-center gap-2 rounded px-1.5 py-1 pl-6 text-left text-[12px]",
-                      edgeDim(e) && "text-muted-foreground/60",
-                      selectedEdgeId === e.id
-                        ? "bg-muted font-medium"
-                        : "hover:bg-muted/60"
+                      "pl-6 text-[12px]",
+                      edgeDim(e) && "text-muted-foreground/60"
                     )}
+                    trailing={
+                      // A line hidden on its own (its right-click menu's
+                      // Hide) comes back here.
+                      <VisibilityToggle
+                        vis={{
+                          shown: !hidden.edges.includes(e.id),
+                          onChange: (v) => toggle("edges", e.id, v),
+                          what: edgeEnds(e),
+                        }}
+                      />
+                    }
                   >
                     <span className="min-w-0 flex-1">
                       <span className="block truncate">{edgeEnds(e)}</span>
@@ -650,18 +769,7 @@ export function TopologyObjectsSidebar({
                         </span>
                       )}
                     </span>
-                    {/* A line hidden on its own (its right-click menu's
-                        Hide) comes back here. */}
-                    <span className="flex shrink-0 items-center">
-                      <VisibilityToggle
-                        vis={{
-                          shown: !hidden.edges.includes(e.id),
-                          onChange: (v) => toggle("edges", e.id, v),
-                          what: edgeEnds(e),
-                        }}
-                      />
-                    </span>
-                  </button>
+                  </ObjectRow>
                 )}
               />
             </FoldableGroup>

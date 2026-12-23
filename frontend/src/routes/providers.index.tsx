@@ -1,21 +1,24 @@
 import { createFileRoute, Link } from "@tanstack/react-router"
 import { TableActions } from "@/components/table-actions"
+import { ColorBadge } from "@/components/cells/color-badge"
 import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Provider, type Paginated } from "@/lib/api"
+import { type Provider } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
 import { tagsColumn } from "@/components/cells/tag-list"
 import { timeAgoColumn } from "@/components/cells/time-ago"
 import { numidColumn } from "@/components/cells/numid"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { SafeBulkDeleteBar } from "@/components/safe-bulk-delete-bar"
 import { RowActions } from "@/components/row-actions"
 import { useMe } from "@/lib/use-me"
 import { ProviderDeleteDialog } from "@/components/provider-delete-dialog"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/providers/")({
   component: ProvidersPage,
@@ -26,14 +29,14 @@ function ProvidersPage() {
   const canAdd = canDo("provider", "add")
   const canEdit = canDo("provider", "change")
   const canDelete = canDo("provider", "delete")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<Provider | null>(null)
   const [selectedRows, setSelectedRows] = useState<Provider[]>([])
 
   const query = useQuery({
     queryKey: ["providers", q],
     queryFn: () =>
-      api<Paginated<Provider>>(
+      apiAll<Provider>(
         `/api/providers/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -54,7 +57,11 @@ function ProvidersPage() {
             params={{ id: row.original.id }}
             className="link font-medium"
           >
-            {row.original.name}
+            {row.original.color ? (
+              <ColorBadge name={row.original.name} color={row.original.color} />
+            ) : (
+              row.original.name
+            )}
           </Link>
         ),
       },
@@ -124,8 +131,14 @@ function ProvidersPage() {
     ],
     [onDelete, canEdit, canDelete, humanIds]
   )
-  const { rail, filteredRows, snapshot, restore, activeCount, columns: facetColumns } =
-    useTableFilters(columns, rows)
+  const {
+    rail,
+    filteredRows,
+    snapshot,
+    restore,
+    activeCount,
+    columns: facetColumns,
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -137,14 +150,16 @@ function ProvidersPage() {
         filters: { snapshot, restore, activeCount },
       }}
       search={{ value: q, onChange: setQ, placeholder: "Filter providers…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/providers/new">Add provider</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="provider" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/providers/new">Add provider</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

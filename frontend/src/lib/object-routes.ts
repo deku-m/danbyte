@@ -25,6 +25,7 @@ export const OBJECT_DETAIL_ROUTES: Record<string, string> = {
   "api.exporttemplate": "/export-templates/$id",
   "api.fhrpgroup": "/fhrp-groups/$id",
   "api.floorplan": "/floorplans/$id",
+  "api.floorplanstack": "/floorplans/stacks/$id",
   "api.floortiletype": "/floor-tile-types/$id",
   "api.interface": "/interfaces/$id",
   "api.ipaddress": "/ips/$id",
@@ -34,6 +35,8 @@ export const OBJECT_DETAIL_ROUTES: Record<string, string> = {
   "routing.prefixlist": "/prefix-lists/$id",
   "routing.community": "/communities/$id",
   "routing.bfdprofile": "/bfd-profiles/$id",
+  "routing.rpkicache": "/rpki-caches/$id",
+  "routing.roa": "/roas/$id",
   "routing.ethernetsegment": "/ethernet-segments/$id",
   "routing.communitylist": "/community-lists/$id",
   "routing.aspathlist": "/as-path-lists/$id",
@@ -47,16 +50,27 @@ export const OBJECT_DETAIL_ROUTES: Record<string, string> = {
   "api.ipstatus": "/statuses/$id",
   "api.l2vpn": "/l2vpns/$id",
   "api.location": "/locations/$id",
+  "api.locationtype": "/location-types/$id",
+  "api.areatype": "/area-types/$id",
+  "api.sensitivitylabel": "/sensitivity-labels/$id",
+  "api.room": "/rooms/$id",
   "api.manufacturer": "/manufacturers/$id",
+  "api.modelpack": "/settings/device-library/packs/$id",
   "api.moduletype": "/module-types/$id",
   "api.platform": "/platforms/$id",
+  "api.application": "/applications/$id",
+  "api.applicationgroup": "/application-groups/$id",
+  "profiles.deviceprofile": "/device-profiles/$id",
   "api.platformgroup": "/platform-groups/$id",
   "api.powerfeed": "/power-feeds/$id",
   "api.powerpanel": "/power-panels/$id",
+  "api.coolingsource": "/cooling-sources/$id",
+  "api.coolingfeed": "/cooling-feeds/$id",
   "api.prefix": "/prefixes/$id",
   "api.provider": "/providers/$id",
   "api.providernetwork": "/provider-networks/$id",
   "api.rack": "/racks/$id",
+  "api.supportcontract": "/support-contracts/$id",
   "api.rackrole": "/rack-roles/$id",
   "api.racktype": "/rack-types/$id",
   "api.region": "/regions/$id",
@@ -70,6 +84,7 @@ export const OBJECT_DETAIL_ROUTES: Record<string, string> = {
   "api.tunnelgroup": "/tunnel-groups/$id",
   "api.virtualchassis": "/virtual-chassis/$id",
   "api.virtualmachine": "/virtual-machines/$id",
+  "api.virtualmachinegroup": "/vm-groups/$id",
   "api.virtualswitch": "/virtual-switches/$id",
   "api.vlan": "/vlans/$id",
   "api.vlangroup": "/vlan-groups/$id",
@@ -78,6 +93,7 @@ export const OBJECT_DETAIL_ROUTES: Record<string, string> = {
   "api.wirelesslangroup": "/wireless-lan-groups/$id",
   "api.zone": "/zones/$id",
   "compliance.compliancerule": "/compliance-rules/$id",
+  "compliance.eolproduct": "/eol-products/$id",
   "core.tag": "/tags/$id",
   "core.tenant": "/tenants/$id",
   "customization.customfield": "/custom-fields/$id",
@@ -108,6 +124,10 @@ export function objectDetailRoute(objectType: string): string | undefined {
   return OBJECT_DETAIL_ROUTES[objectType]
 }
 
+// Old labels kept above only so old change-log rows still link; a page is
+// never one of them (the status page is api.status, #553).
+const LEGACY_LABELS = new Set(["api.ipstatus"])
+
 /** `/devices/<uuid>` → `{ objectType: "api.device", id }`, by inverting the
  * detail-route table. Null on anything that isn't an object detail page. */
 export function objectForPath(
@@ -117,7 +137,8 @@ export function objectForPath(
   if (!m) return null
   const route = `/${m[1]}/$id`
   for (const [label, to] of Object.entries(OBJECT_DETAIL_ROUTES)) {
-    if (to === route) return { objectType: label, id: m[2] }
+    if (to === route && !LEGACY_LABELS.has(label))
+      return { objectType: label, id: m[2] }
   }
   return null
 }

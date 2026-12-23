@@ -5,6 +5,7 @@ import { Plus, X } from "lucide-react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type {
   ContactAssignment,
   ContactMini,
@@ -62,13 +63,12 @@ export function ContactsPanel({
   })
   const contacts = useQuery({
     queryKey: ["contacts-picker"],
-    queryFn: () => api<Paginated<ContactMini>>("/api/contacts/?picker=1"),
+    queryFn: () => apiAll<ContactMini>("/api/contacts/?picker=1"),
     staleTime: 5 * 60_000,
   })
   const roles = useQuery({
     queryKey: ["contact-roles-picker"],
-    queryFn: () =>
-      api<Paginated<ContactRoleOption>>("/api/contact-roles/?picker=1"),
+    queryFn: () => apiAll<ContactRoleOption>("/api/contact-roles/?picker=1"),
     staleTime: 10 * 60_000,
   })
 
@@ -197,6 +197,7 @@ export function ContactsPanel({
         <div className="flex flex-wrap items-end gap-2">
           <div className="min-w-50 flex-1">
             <Combobox
+              aria-label="Contact"
               value={contactId}
               onChange={setContactId}
               options={contactOptions}
@@ -204,27 +205,26 @@ export function ContactsPanel({
               searchPlaceholder="Search contacts…"
             />
           </div>
-          <Select
-            value={roleId ?? "__none__"}
-            onValueChange={(v) => setRoleId(v === "__none__" ? null : v)}
-          >
-            <SelectTrigger className="h-9 w-36">
-              <SelectValue placeholder="Role" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__none__">No role</SelectItem>
-              {roles.data?.results.map((r) => (
-                <SelectItem key={r.id} value={r.id}>
-                  {r.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          <div className="w-36">
+            <Combobox
+              aria-label="Role"
+              value={roleId}
+              onChange={setRoleId}
+              options={(roles.data?.results ?? []).map((r) => ({
+                value: r.id,
+                label: r.name,
+              }))}
+              noneLabel="No role"
+              placeholder="Role"
+              searchPlaceholder="Search roles…"
+              emptyText="No roles."
+            />
+          </div>
           <Select
             value={priority}
             onValueChange={(v) => setPriority(v as ContactPriority)}
           >
-            <SelectTrigger className="h-9 w-32">
+            <SelectTrigger aria-label="Priority" className="h-9 w-32">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

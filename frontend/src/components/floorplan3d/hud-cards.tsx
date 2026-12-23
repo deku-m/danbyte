@@ -8,6 +8,8 @@ import { api } from "@/lib/api"
 import type { Cable, FacePorts } from "@/lib/api"
 import { renderTemplateName } from "@/lib/faceplate-geometry"
 import { bayHex } from "@/lib/faceplate-colors"
+import { memberText } from "@/lib/stacks"
+import type { DeviceStack } from "@/lib/stacks"
 import { useMe } from "@/lib/use-me"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
@@ -64,16 +66,20 @@ export function DeviceHud({
   focused,
   onToggleFocus,
   className,
+  stack,
 }: {
   tile: SceneTile
   dev: SceneDevice
+  /** Its switch stack, when it is a member (`/api/device-leds/`). */
+  stack?: DeviceStack | null
   focused?: boolean
   /** The room's Focus; left out, the card has no Focus button. */
   onToggleFocus?: () => void
   /** Moves the card, e.g. `CARD_PLACE.bottom`. */
   className?: string
 }) {
-  const rack = tile.rack!
+  // Null for a device standing on the floor rather than in a rack.
+  const rack = tile.rack
   const row = (label: string, value: React.ReactNode) => (
     <div className="flex items-baseline justify-between gap-3">
       <span className="shrink-0 text-muted-foreground">{label}</span>
@@ -112,12 +118,14 @@ export function DeviceHud({
           )}
         {row(
           "Position",
-          dev.position != null
-            ? `${rack.name} · U${dev.position}` +
+          !rack
+            ? "On the floor"
+            : dev.position != null
+              ? `${rack.name} · U${dev.position}` +
                 (dev.u_height > 1 ? `–${dev.position + dev.u_height - 1}` : "")
-            : `${rack.name} · ${
-                dev.mount === "side_left" ? "left" : "right"
-              } side rail`
+              : `${rack.name} · ${
+                  dev.mount === "side_left" ? "left" : "right"
+                } side rail`
         )}
         {row(
           "Size",
@@ -125,6 +133,21 @@ export function DeviceHud({
             (dev.rack_width === "half" ? ` · half (${dev.rack_side})` : "") +
             (dev.face === "rear" ? " · rear" : "")
         )}
+        {stack &&
+          row(
+            "Stack",
+            <Link
+              to="/virtual-chassis/$id"
+              params={{ id: stack.id }}
+              className="hover:underline"
+            >
+              <span className="font-mono">{stack.name}</span>
+              <span className="text-muted-foreground">
+                {" · "}
+                {memberText(stack)}
+              </span>
+            </Link>
+          )}
         {dev.primary_ip &&
           row(
             "Primary IP",
@@ -409,8 +432,8 @@ export function PortHud({
               </OpenLink>
               {planId && (
                 <BarButton asChild className="flex-1">
-                  {/* Same route, ?trace= - the room draws the run as a
-                      marching line (and 2D uses the identical param). */}
+                  {/* Same route, ?trace= - the room traces the cable
+                      (trace-highlight; 2D uses the identical param). */}
                   <Link
                     to="/floorplans/$id"
                     params={{ id: planId }}

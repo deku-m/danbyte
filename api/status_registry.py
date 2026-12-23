@@ -23,13 +23,18 @@ STATUSABLE_MODELS = [
     ("interface", "Interfaces"),
     ("circuit", "Circuits"),
     ("powerfeed", "Power feeds"),
+    ("coolingsource", "Cooling sources"),
+    ("coolingfeed", "Cooling feeds"),
     ("wirelesslan", "Wireless LANs"),
     ("tunnel", "Tunnels"),
     ("l2vpn", "L2VPNs"),
     ("location", "Locations"),
+    ("room", "Rooms"),
     ("inventoryitem", "Inventory items"),
+    ("module", "Modules"),
     ("maintenanceevent", "Maintenance & outage events"),
     ("natrule", "NAT rules"),
+    ("applicationflow", "Application flows"),
     ("staticroute", "Static routes"),
     ("bgpsession", "BGP sessions"),
     # One scope shared by the BGP, OSPF and IS-IS instance models.
@@ -92,6 +97,11 @@ BUILTIN_STATUS_COLORS = {
     "container": "#a1a1aa",
     "disabled": "#a1a1aa",
     "spare": "#a1a1aa",
+    # Inventory parts off a device (docs/dcim/stock.md): kept, sent back to
+    # the vendor, or written off.
+    "in_stock": "#a1a1aa",
+    "rma": "#f59e0b",
+    "scrapped": "#71717a",
     "empty": "#71717a",
     "not_connected": "#71717a",
     "decommissioned": "#71717a",
@@ -128,11 +138,16 @@ STATUS_MODEL_SEEDS = [
     ("interface", "Interface", "active"),
     ("circuit", "Circuit", "active"),
     ("powerfeed", "PowerFeed", "active"),
+    ("coolingsource", "CoolingSource", "active"),
+    ("coolingfeed", "CoolingFeed", "active"),
     ("wirelesslan", "WirelessLAN", "active"),
     ("tunnel", "Tunnel", "active"),
     ("location", "Location", "active"),
+    ("room", "Room", "active"),
     ("inventoryitem", "InventoryItem", "active"),
+    ("module", "Module", "active"),
     ("vlan", "VLAN", "active"),
+    ("applicationflow", "ApplicationFlow", "active"),
 ]
 
 # Built-in status values per object type, mirroring the historical per-model
@@ -157,6 +172,9 @@ STATUS_MODEL_VALUES = {
     "interface": ["active", "disabled", "planned", "not_present", "decommissioning"],
     "circuit": ["planned", "provisioning", "active", "offline", "deprovisioning", "decommissioned"],
     "powerfeed": ["planned", "active", "offline", "failed"],
+    # The cooling plant (#434) takes the power feed's vocabulary.
+    "coolingsource": ["planned", "active", "offline", "failed"],
+    "coolingfeed": ["planned", "active", "offline", "failed"],
     "wirelesslan": ["active", "reserved", "disabled", "deprecated"],
     "tunnel": ["planned", "active", "disabled"],
     "l2vpn": ["planned", "active", "disabled"],
@@ -164,6 +182,8 @@ STATUS_MODEL_VALUES = {
     # in force. Nothing here means "broken" - a rule that stopped working is
     # a device problem, not a state of the record.
     "natrule": ["active", "planned", "disabled"],
+    # Application flows (#163): in use, on the way, or kept for the record.
+    "applicationflow": ["active", "planned", "retired"],
     # Static routes: in the table, on the way, or written down and off.
     "staticroute": ["active", "planned", "disabled"],
     "bgpsession": ["active", "planned", "disabled"],
@@ -172,9 +192,17 @@ STATUS_MODEL_VALUES = {
     # VLANs (#172): in use, held for a rollout, or on the way out.
     "vlan": ["active", "reserved", "deprecated"],
     "location": ["active", "planned", "decommissioning", "retired"],
+    # Rooms (floor plans P1b) take the location vocabulary.
+    "room": ["active", "planned", "decommissioning", "retired"],
     # Hardware parts: health/lifecycle - "failed" lights the faceplate red,
     # "empty" is a bay a chassis template stamped that holds nothing.
-    "inventoryitem": ["active", "planned", "failed", "spare", "empty"],
+    # "in_stock", "rma" and "scrapped" are where a part off a device stands
+    # (docs/dcim/stock.md); "active" is a part in service on its device.
+    "inventoryitem": ["active", "planned", "failed", "spare", "empty",
+                      "in_stock", "rma", "scrapped"],
+    # Installed modules (PSUs, fans, line cards): the unit's lifecycle and
+    # health; the colour drives its status LEDs (api.led_state).
+    "module": ["active", "planned", "staged", "offline", "failed", "decommissioning"],
     # Maintenance & outage events (issue #20): the maintenance workflow
     # (tentative → confirmed → in_progress → completed/cancelled/rescheduled)
     # and the outage workflow (reported → investigating → identified →
@@ -186,6 +214,9 @@ STATUS_MODEL_VALUES = {
         "monitoring", "resolved",
     ],
 }
+
+# A built-in whose name is not its slug in title case.
+BUILTIN_STATUS_NAMES = {"rma": "RMA"}
 
 # Semantic flags stamped onto seeded rows so renaming a status never loses
 # its machine meaning (mirrors ``is_available`` for IPs). Applied on create
@@ -263,7 +294,7 @@ def seed_builtin_statuses(tenant, *, Status=None):
                 }
                 s = Status.objects.create(
                     tenant=tenant,
-                    name=value.replace("_", " ").title(),
+                    name=BUILTIN_STATUS_NAMES.get(value) or value.replace("_", " ").title(),
                     slug=value,
                     color=BUILTIN_STATUS_COLORS.get(value, ""),
                     available_to=[],

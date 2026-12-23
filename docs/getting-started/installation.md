@@ -92,6 +92,8 @@ The other tabs cover building from source and a local dev checkout.
         | `--skip-backup` | On a re-run: no pre-upgrade backup. | off |
         | `--host-only` | On a host that runs Danbyte: only the root steps an upgrade ends with (logrotate, nginx + TLS, the certificate unit), from the bundle of the release that runs, with no upgrade stage. It changes no code, so a git checkout takes it too. | off |
         | `--adopt` | On a re-run or with `--host-only`: replace a Danbyte nginx site edited by hand with the new render, keeping a backup. Without it the new render lands beside the site as `danbyte.conf.new`. | off |
+        | `--without-bubblewrap` | Don't install `bubblewrap`. By default the installer installs it and checks it works for the service user: DWG [floor-plan drawings](#dwg-converter) are converted only inside it, and sandboxed [scripts](../features/scripts.md#what-a-sandboxed-script-cannot-do) run in their own namespaces with it. Without it DWG is refused and scripts run under Landlock alone. On a re-run that adds bubblewrap, scripts stay on Landlock (`DANBYTE_SCRIPT_SANDBOX=landlock` goes into `.env`) unless `.env` already sets a script sandbox. `--with-script-sandbox` is still accepted and changes nothing. | installs |
+        | `--redis-password` | Fresh installs only: give the distro's Redis a random password (`/etc/redis/danbyte-auth.conf`, included from `redis.conf`) and put it in `.env` as `REDIS_PASSWORD`. Refused on a host that already runs Danbyte, and when `redis.conf` already sets a password or ACL users. See [Hardening](hardening.md#redis-authentication). | off |
         | `--unattended`, `-y` | Skip interactive confirmation prompts (scripted / CI installs). | prompts on |
 
         **Environment variables** (set before the command; alternative to flags)
@@ -161,8 +163,9 @@ The other tabs cover building from source and a local dev checkout.
         **After first login:** change the admin password (User → Preferences) and
         remove `DJANGO_SUPERUSER_PASSWORD` from `.env`. The long machine keys
         (`DJANGO_SECRET_KEY`, `MONITORING_SECRET_KEY`, `DB_PASSWORD`) stay in
-        `.env` permanently - don't change `MONITORING_SECRET_KEY` once credentials
-        are stored or existing ciphertext becomes unreadable.
+        `.env` permanently - don't just replace `MONITORING_SECRET_KEY` once
+        credentials are stored or existing ciphertext becomes unreadable;
+        [rotate it](../reference/settings.md#rotating-the-monitoring-key) instead.
 
 === "From source"
 
@@ -208,7 +211,7 @@ The other tabs cover building from source and a local dev checkout.
     ```bash
     git clone …/danbyte ~/danbyte && cd ~/danbyte
     uv python install 3.13 && uv venv --python 3.13 .venv
-    VIRTUAL_ENV=$PWD/.venv uv pip install -r requirements.txt
+    VIRTUAL_ENV=$PWD/.venv uv pip install --require-hashes -r requirements.lock
     ```
 
     **5 · `.env`.** Write `~/danbyte/.env` - the secret key, monitoring key, DB
@@ -240,7 +243,9 @@ The other tabs cover building from source and a local dev checkout.
     Keep it private: `chmod 600 ~/danbyte/.env`.
 
     **6 · Migrate, build, and start.** `bootstrap` seeds the default
-    organization, tenant, and status catalog, and creates your admin user:
+    organization, tenant, and status catalog, and creates your admin user.
+    It stops with an error if `DJANGO_SUPERUSER_PASSWORD` fails the password
+    checks (too short, too common, all digits, or too close to the username):
 
     ```bash
     .venv/bin/python manage.py migrate
@@ -301,7 +306,7 @@ The other tabs cover building from source and a local dev checkout.
     ```bash
     git clone …/danbyte && cd danbyte
     uv python install 3.13 && uv venv --python 3.13 .venv
-    VIRTUAL_ENV=$PWD/.venv uv pip install -r requirements.txt
+    VIRTUAL_ENV=$PWD/.venv uv pip install --require-hashes -r requirements.lock
 
     # Postgres role + db (dev creds are fine locally)
     sudo -u postgres psql <<SQL
@@ -389,12 +394,80 @@ gunicorn starts twice the CPU count plus one sync workers, capped at **8**.
 Each holds a database connection, and RQ workers and daphne hold theirs, so
 past that a large host ran out of Postgres's default 100 connections. Set
 `WEB_CONCURRENCY` in `.env` to go higher, and raise `max_connections` in
-Postgres with it. `GUNICORN_TIMEOUT` (default 60 s) is how long one request
+Postgres with it ([sizing](../reference/settings.md#persistent-connections)).
+Each worker keeps its connection open between requests (`DB_CONN_MAX_AGE`,
+default 60 s). `GUNICORN_TIMEOUT` (default 60 s) is how long one request
 may run before its worker is replaced.
 
 A stalled or restarting Redis no longer takes the web tier down: the one
 cache read every request makes falls back to the database, and Redis calls
 give up after two seconds.
+
+### Frontend files and compression
+
+The frontend server (`danbyte-frontend-prod`, `vite preview`) renders each
+page's HTML. The JavaScript, CSS and fonts that HTML loads are files under
+`/assets/` named by their content hash, and nginx serves those straight from
+`frontend/dist/client/assets/` with `Cache-Control: public, max-age=31536000,
+immutable`: a browser keeps them a year and never asks again, and a new
+release brings new names. `npm run build` (and `make frontend-build`) writes
+a `.gz` beside each, which nginx sends as it is (`gzip_static`). A file nginx
+cannot find or read still comes from the frontend server, uncached.
+
+nginx compresses only files on disk (`/assets/`, `/static/`). API responses
+are compressed by Django's `GZipMiddleware`, which pads each response with a
+random length against BREACH-style attacks on compressed HTTPS; nginx's own
+gzip has no such padding, so it stays off for them.
+
+### DWG converter
+
+[Floor-plan drawings](../features/floor-plans.md#cad-drawings) read DXF
+natively; DWG goes through a converter program. The release bundle ships one:
+LibreDWG's `dwg2dxf`, statically linked so it runs on any x86_64 Linux,
+installed at `vendor/cad/bin/dwg2dxf` in the app directory. A fresh install
+and an upgrade from a bundle both put it there, and Danbyte uses it while
+`DANBYTE_CAD_CONVERTER` is unset, so DWG works with nothing else to set up,
+airgapped hosts included, once bubblewrap is there.
+
+The converter runs in a bubblewrap sandbox (no network, no access to the app
+directory, `.env` or media), and without a working `bwrap` DWG uploads are
+refused. The installer installs it unless you pass `--without-bubblewrap`
+(or `sudo apt install bubblewrap` yourself); its DWG step checks it works for
+the service user and warns when it does not, for example when AppArmor
+refuses unprivileged user namespaces. See
+[`DANBYTE_CAD_SANDBOX`](../reference/settings.md#converter-sandbox-danbyte_cad_sandbox).
+
+Beside it, `vendor/cad` holds LibreDWG's licence (`LICENSE.libredwg`), a
+`NOTICE` and the exact source it was built from (`src/libredwg-<v>.tar.xz`).
+LibreDWG is GPLv3. Danbyte does not link it: it runs `dwg2dxf` as a separate
+program, one run per upload, so its licence covers that binary alone.
+
+**Source checkout.** A git clone has no `vendor/`. Build the same binary
+there with:
+
+```bash
+sudo apt install build-essential pkg-config curl xz-utils file bubblewrap
+make cad-tools          # deploy/cad/build-dwg2dxf.sh → vendor/cad
+make restart
+```
+
+It downloads the pinned LibreDWG release from `ftp.gnu.org`, checks its
+SHA-256 and links `dwg2dxf` statically. `GNU_MIRROR=<url>` picks another
+mirror; `LIBREDWG_TARBALL=<path>` builds from a tarball already on disk (the
+checksum still has to match). `vendor/` is git-ignored and survives upgrades.
+
+**Another converter.** Set `DANBYTE_CAD_CONVERTER` in `.env` and
+`make restart`; an explicit value always wins over the bundled one:
+
+```ini
+DANBYTE_CAD_CONVERTER=/opt/oda/ODAFileConverter
+```
+
+The ODA File Converter is a free download from the Open Design Alliance (its
+licence does not allow bundling it). It runs in the same sandbox, with the
+system libraries and its install directory added. `DANBYTE_CAD_CONVERTER=off` refuses DWG
+uploads even with the bundled converter present. See
+[`DANBYTE_CAD_CONVERTER`](../reference/settings.md#cad-drawings-danbyte_cad_converter).
 
 ### Rotating secrets
 
@@ -411,14 +484,21 @@ Any of these can change later without a reinstall:
 - [ ] Admin password changed after first login; `DJANGO_SUPERUSER_PASSWORD` removed from `.env`.
 - [ ] Runs as the dedicated non-login `danbyte` user, with linger enabled.
 - [ ] `.env` is `chmod 600`, owned by `danbyte`, never committed.
-- [ ] Postgres / Redis bound to localhost (or firewalled).
+- [ ] Postgres / Redis bound to localhost (or firewalled); on a shared host, Redis behind a password or socket (`--redis-password`).
+
+The nginx site's TLS settings and what else narrows the attack surface:
+[Hardening](hardening.md).
 
 ### Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `DB_HOST` / `DB_PORT` | `127.0.0.1` / `5432` | PostgreSQL host / port |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis for the cache, queues and WebSockets; `rediss://` or `unix://` too ([details](../reference/settings.md#redis-redis_url-redis_password-redis_socket)) |
+| `REDIS_PASSWORD` / `REDIS_USERNAME` | - | Redis credentials, sent by every consumer |
 | `DB_NAME` / `DB_USER` / `DB_PASSWORD` | `danbyte` | Database name / role / password |
+| `DB_CONN_MAX_AGE` | `60` | Seconds a gunicorn worker keeps its database connection ([sizing](../reference/settings.md#persistent-connections)); `0` opens one per request |
+| `DB_JIT` | `off` | `off` turns PostgreSQL JIT off for Danbyte's sessions; `on` keeps the server's setting ([why](../reference/settings.md#database-postgres-only)) |
 | `ALLOWED_HOSTS` | `localhost,127.0.0.1` | Comma-separated; set on a server |
 | `DJANGO_SECRET_KEY` | `dev-key-change-in-prod` | **Required when `DEBUG=False`** |
 | `DEBUG` | `True` | Disable in prod |

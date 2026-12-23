@@ -2,14 +2,18 @@ import * as React from "react"
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router"
 import {
   Activity,
+  AppWindow,
   ArrowDownUp,
   BellRing,
+  CircleCheck,
   BookOpen,
   Bookmark,
   Boxes,
   Building2,
   Cable as CableIcon,
+  CalendarClock,
   CalendarDays,
+  CalendarX,
   ChevronDown,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -18,7 +22,10 @@ import {
   Contact,
   Container,
   Cpu,
+  DoorClosed,
+  Plug,
   ExternalLink,
+  EyeOff,
   Factory,
   FileSignature,
   Fingerprint,
@@ -29,13 +36,17 @@ import {
   FolderTree,
   GitBranch,
   GitCompareArrows,
+  GitFork,
   GitPullRequestArrow,
   Globe,
+  Group,
   Hash,
   History,
   KeyRound,
   Landmark,
+  LandPlot,
   Layers,
+  Layers3,
   LayoutDashboard,
   LayoutGrid,
   LayoutPanelTop,
@@ -46,7 +57,9 @@ import {
   LogOut,
   Map as MapIcon,
   MonitorSmartphone,
+  MoreHorizontal,
   Network,
+  Package,
   Plus,
   Printer,
   Puzzle,
@@ -54,14 +67,19 @@ import {
   RefreshCw,
   Rocket,
   Route as RouteIcon,
+  Signpost,
   Rows3,
   Rows4,
   Server,
   Settings as SettingsIcon,
   Share2,
   Shield,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
+  Target,
+  Snowflake,
   Split,
   SquareKanban,
   SquareStack,
@@ -74,14 +92,17 @@ import {
   UserMinus,
   Users,
   UsersRound,
+  Waves,
   Waypoints,
   Bot,
   FileCode,
+  ScanSearch,
   Webhook,
   Workflow,
   Wrench,
   Zap,
   ListFilter,
+  Shapes,
 } from "lucide-react"
 
 import {
@@ -132,19 +153,28 @@ import {
   auth,
   type Bookmark as BookmarkRow,
   type BookmarkFolder,
-  type Paginated,
   type SystemInfo,
   type TenantPicker,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { cn } from "@/lib/utils"
 import { docsUrl } from "@/lib/docs"
+import { openWhatsNew } from "@/lib/whats-new"
+import { openGettingStarted } from "@/components/setup/checklist"
 import { useMe } from "@/lib/use-me"
+import { useVulnSettings } from "@/components/vulnerabilities/use-vuln-settings"
 import { useBookmarks } from "@/lib/use-bookmarks"
 import { usePluginUi } from "@/lib/plugins"
 import { useUserPrefs } from "@/lib/use-user-prefs"
-import { DynamicIcon } from "@/components/dynamic-icon"
+import { LazyDynamicIcon } from "@/components/dynamic-icon-lazy"
 import { apiErrorToast } from "@/lib/api-toast"
 import { naturalCompare } from "@/lib/natural-sort"
+import {
+  parseLayout,
+  resolveSidebar,
+  setHidden,
+  type SidebarLayout,
+} from "@/lib/sidebar-layout"
 
 // Information architecture mirrors the original Danbyte CLAUDE.md - the
 // order is load-bearing (matches the user's mental model). Stub `/foo`
@@ -168,7 +198,18 @@ type NavItem = {
   anyOf?: string[]
   perm?: string
   /** Also require one of these Settings → Integrations toggles to be on. */
-  integration?: Array<"dhcp" | "dns" | "virtualization" | "ai" | "zabbix">
+  integration?: Array<
+    | "dhcp"
+    | "dns"
+    | "virtualization"
+    | "ai"
+    | "zabbix"
+    | "prtg"
+    | "oxidized"
+    | "discovery"
+  >
+  /** Also require this deployment-wide feature to be on. */
+  feature?: "vulnerabilities"
 }
 // A cluster is a labelled run of items inside a section (rendered as a small
 // sub-heading). `label` is optional - a single unlabelled cluster renders as a
@@ -178,13 +219,180 @@ type NavCluster = {
   items: NavItem[]
 }
 type NavSection = {
+  /** Stable id a personal sidebar layout refers to (#285) - never rename. */
+  id: string
   label: string
   icon: React.ComponentType<{ className?: string }>
   clusters: NavCluster[]
 }
 
+/** One menu entry as the sidebar renders it, after the RBAC gate: core,
+ * plugin and Admin entries alike. `id` is the URL - what a personal layout
+ * stores to hide or order it. */
+export type SidebarEntry = {
+  id: string
+  title: string
+  url: string
+  icon?: React.ComponentType<{ className?: string }>
+  /** Plugin entries name a Lucide icon instead. */
+  iconName?: string
+}
+export type SidebarSection = {
+  id: string
+  label: string
+  icon: React.ComponentType<{ className?: string }>
+  clusters: { label?: string; items: SidebarEntry[] }[]
+}
+
+const ADMIN_ITEMS: SidebarEntry[] = [
+  { id: "/users", title: "Users", url: "/users", icon: UsersRound },
+  { id: "/groups", title: "Groups", url: "/groups", icon: UserCog },
+  {
+    id: "/permissions",
+    title: "Permissions",
+    url: "/permissions",
+    icon: ShieldCheck,
+  },
+]
+
+/**
+ * The menu this user may see, as shipped: core sections, then plugin
+ * sections, then Admin - each entry already through the same gate as the API,
+ * so the nav never advertises a page that would only 403. The personal layout
+ * (lib/sidebar-layout) is applied on top of this, by the sidebar and by the
+ * Preferences editor alike.
+ */
+export function useSidebarModel(): SidebarSection[] {
+  const { canManage, canDo, can } = useMe()
+  const pluginUi = usePluginUi()
+  // Integration-gated items also need their tenant toggle on (Settings →
+  // Integrations). Cached: this changes rarely and the page 404s anyway.
+  const integrations = useQuery({
+    queryKey: ["integrations-enabled"],
+    queryFn: () => api<Record<string, boolean>>("/api/integrations/enabled/"),
+    staleTime: 5 * 60_000,
+  })
+  // Vulnerability data is deployment-wide and off by default (#451).
+  const vulns = useVulnSettings()
+  const itemVisible = (item: NavItem): boolean => {
+    if (item.feature === "vulnerabilities" && !vulns.enabled) return false
+    if (
+      item.integration &&
+      !item.integration.some((k) => integrations.data?.[k])
+    )
+      return false
+    if (item.objectType) return canDo(item.objectType, "view")
+    if (item.anyOf) return item.anyOf.some((t) => canDo(t, "view"))
+    if (item.perm) return can(item.perm)
+    return true
+  }
+  // Drop RBAC-hidden items, then any cluster (and section) left empty so a
+  // sub-heading never dangles over zero links.
+  const core: SidebarSection[] = sections
+    .map((section) => ({
+      id: section.id,
+      label: section.label,
+      icon: section.icon,
+      clusters: section.clusters
+        .map((cluster) => ({
+          label: cluster.label,
+          items: cluster.items.filter(itemVisible).map((i) => ({
+            id: i.url,
+            title: i.title,
+            url: i.url,
+            icon: i.icon,
+          })),
+        }))
+        .filter((cluster) => cluster.items.length > 0),
+    }))
+    .filter((section) => section.clusters.length > 0)
+
+  // Server-driven plugin nav: group enabled plugins' items by their `section`,
+  // gated by the SAME RBAC rule as core nav (object_type/perm).
+  const pluginNav = (pluginUi.data?.nav ?? []).filter((n) =>
+    n.object_type ? canDo(n.object_type, "view") : n.perm ? can(n.perm) : true
+  )
+  const pluginGroups = new Map<string, SidebarEntry[]>()
+  for (const item of pluginNav) {
+    const key = item.section || "Plugins"
+    if (!pluginGroups.has(key)) pluginGroups.set(key, [])
+    pluginGroups.get(key)!.push({
+      id: item.url,
+      title: item.title,
+      url: item.url,
+      iconName: item.icon,
+    })
+  }
+  const plugins: SidebarSection[] = Array.from(pluginGroups.entries()).map(
+    ([label, items]) => ({
+      id: `plugin:${label}`,
+      label,
+      icon: Puzzle,
+      clusters: [{ items }],
+    })
+  )
+
+  // Admin RBAC management (for users.manage). Settings + Docs live in the
+  // user popover, not here.
+  const admin: SidebarSection[] = canManage
+    ? [
+        {
+          id: "admin",
+          label: "Admin",
+          icon: UserCog,
+          clusters: [{ items: ADMIN_ITEMS }],
+        },
+      ]
+    : []
+  return [...core, ...plugins, ...admin]
+}
+
+/** The signed-in user's saved sidebar layout (own → tenant default), and a
+ * setter that saves one. Null = the menu as shipped. */
+export function useSidebarLayout() {
+  const { values, setPref, saving } = useUserPrefs()
+  const layout = React.useMemo(
+    () => parseLayout(values.sidebar),
+    [values.sidebar]
+  )
+  return {
+    layout,
+    saving,
+    save: (next: SidebarLayout | null) => setPref("sidebar", next),
+  }
+}
+
+function EntryIcon({
+  entry,
+  className,
+}: {
+  entry: SidebarEntry
+  className?: string
+}) {
+  if (entry.icon) return <entry.icon className={className} />
+  if (entry.iconName)
+    return <LazyDynamicIcon name={entry.iconName} className={className} />
+  return null
+}
+
+/** The one nav URL that owns `pathname`: the longest entry that is the path
+ *  or a parent of it, so nested entries (/planning/calendar) win over their
+ *  parent (/planning) instead of both lighting up (#418). */
+export function activeNavUrl(
+  pathname: string,
+  urls: readonly string[]
+): string | null {
+  let best: string | null = null
+  for (const u of urls) {
+    if (pathname !== u && !pathname.startsWith(u + "/")) continue
+    if (best === null || u.length > best.length) best = u
+  }
+  return best
+}
+
 export const sections: NavSection[] = [
   {
+    id: "organization",
     label: "Organization",
     icon: Users,
     clusters: [
@@ -243,6 +451,24 @@ export const sections: NavSection[] = [
             icon: FolderTree,
             objectType: "location",
           },
+          {
+            title: "Location types",
+            url: "/location-types",
+            icon: Shapes,
+            objectType: "locationtype",
+          },
+          {
+            title: "Area types",
+            url: "/area-types",
+            icon: LandPlot,
+            objectType: "areatype",
+          },
+          {
+            title: "Rooms",
+            url: "/rooms",
+            icon: DoorClosed,
+            objectType: "room",
+          },
         ],
       },
       {
@@ -271,6 +497,7 @@ export const sections: NavSection[] = [
     ],
   },
   {
+    id: "ipam",
     label: "IPAM",
     icon: Network,
     clusters: [
@@ -438,6 +665,339 @@ export const sections: NavSection[] = [
     ],
   },
   {
+    id: "dcim",
+    label: "DCIM",
+    icon: Server,
+    clusters: [
+      {
+        label: "Devices",
+        items: [
+          {
+            title: "Devices",
+            url: "/devices",
+            icon: Server,
+            objectType: "device",
+          },
+          {
+            title: "Virtual chassis",
+            url: "/virtual-chassis",
+            icon: Layers,
+            objectType: "virtualchassis",
+          },
+          {
+            title: "Device roles",
+            url: "/device-roles",
+            icon: Tag,
+            objectType: "devicerole",
+          },
+          {
+            title: "Dependency media",
+            url: "/dependency-media",
+            icon: Waypoints,
+            objectType: "dependencymedium",
+          },
+          {
+            title: "Device profiles",
+            url: "/device-profiles",
+            icon: Layers3,
+            objectType: "deviceprofile",
+          },
+          {
+            title: "Transceivers",
+            url: "/transceivers",
+            icon: CableIcon,
+            objectType: "inventoryitem",
+          },
+          {
+            title: "Inventory",
+            url: "/inventory",
+            icon: Boxes,
+            anyOf: ["inventoryitem", "module"],
+          },
+        ],
+      },
+      {
+        label: "Catalog",
+        items: [
+          {
+            title: "Manufacturers",
+            url: "/manufacturers",
+            icon: Factory,
+            objectType: "manufacturer",
+          },
+          {
+            title: "Device types",
+            url: "/device-types",
+            icon: ArrowDownUp,
+            objectType: "devicetype",
+          },
+          {
+            title: "Module types",
+            url: "/module-types",
+            icon: ArrowDownUp,
+            objectType: "moduletype",
+          },
+          {
+            title: "Pluggables",
+            url: "/pluggables",
+            icon: Plug,
+            objectType: "accessorytype",
+          },
+          {
+            title: "Platforms",
+            url: "/platforms",
+            icon: Cpu,
+            objectType: "platform",
+          },
+          {
+            title: "Platform groups",
+            url: "/platform-groups",
+            icon: Layers,
+            objectType: "platformgroup",
+          },
+        ],
+      },
+      {
+        label: "Racks & cabinets",
+        items: [
+          {
+            title: "Racks",
+            url: "/racks",
+            icon: Container,
+            objectType: "rack",
+          },
+          {
+            title: "Rack types",
+            url: "/rack-types",
+            icon: SquareStack,
+            objectType: "racktype",
+          },
+          {
+            title: "Rack roles",
+            url: "/rack-roles",
+            icon: Rows3,
+            objectType: "rackrole",
+          },
+          {
+            title: "Cabinets",
+            url: "/cabinets",
+            icon: Rows4,
+            objectType: "cabinet",
+          },
+          {
+            title: "Cabinet types",
+            url: "/cabinet-types",
+            icon: LayoutPanelTop,
+            objectType: "cabinettype",
+          },
+          {
+            title: "Cabinet roles",
+            url: "/cabinet-roles",
+            icon: SwatchBook,
+            objectType: "cabinetrole",
+          },
+        ],
+      },
+      {
+        label: "Connections",
+        items: [
+          {
+            title: "Interfaces",
+            url: "/interfaces",
+            icon: Workflow,
+            objectType: "interface",
+          },
+          {
+            title: "Cables",
+            url: "/cables",
+            icon: CableIcon,
+            objectType: "cable",
+          },
+          {
+            title: "Dependencies",
+            url: "/device-dependencies",
+            icon: GitFork,
+            objectType: "devicedependency",
+          },
+          {
+            title: "Port reservations",
+            url: "/port-reservations",
+            icon: Bookmark,
+            objectType: "portreservation",
+          },
+          {
+            title: "Port utilization",
+            url: "/port-utilization",
+            icon: Gauge,
+            objectType: "device",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    // Software, support and end-of-life cover virtual machines as well as
+    // devices, so they sit beside DCIM rather than inside it.
+    id: "software",
+    label: "Software & lifecycle",
+    icon: Package,
+    clusters: [
+      {
+        items: [
+          {
+            title: "Applications",
+            url: "/applications",
+            icon: AppWindow,
+            objectType: "application",
+          },
+          {
+            title: "Application groups",
+            url: "/application-groups",
+            icon: LayoutGrid,
+            objectType: "applicationgroup",
+          },
+          {
+            title: "Lifecycle",
+            url: "/lifecycle",
+            icon: CalendarClock,
+            anyOf: ["device", "virtualmachine"],
+          },
+          {
+            title: "Vulnerabilities",
+            url: "/vulnerabilities",
+            icon: ShieldAlert,
+            anyOf: ["device", "virtualmachine"],
+            feature: "vulnerabilities",
+          },
+          {
+            title: "End-of-life products",
+            url: "/eol-products",
+            icon: CalendarX,
+            objectType: "eolproduct",
+          },
+          {
+            title: "Support contracts",
+            url: "/support-contracts",
+            icon: ShieldCheck,
+            objectType: "supportcontract",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "maps",
+    label: "Maps",
+    icon: MapIcon,
+    clusters: [
+      {
+        items: [
+          {
+            title: "Site map",
+            url: "/site-map",
+            icon: MapIcon,
+            objectType: "site",
+          },
+          {
+            title: "Floor plans",
+            url: "/floorplans",
+            icon: LayoutGrid,
+            objectType: "floorplan",
+          },
+          {
+            title: "Topology",
+            url: "/topology",
+            icon: Share2,
+            anyOf: ["device", "cable", "interface"],
+          },
+          {
+            title: "Virtual topology",
+            url: "/virtual-topology",
+            icon: Waypoints,
+            objectType: "virtualswitch",
+          },
+          {
+            title: "Application map",
+            url: "/application-map",
+            icon: GitFork,
+            objectType: "application",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "circuits",
+    label: "Circuits",
+    icon: GitPullRequestArrow,
+    clusters: [
+      {
+        items: [
+          {
+            title: "Circuits",
+            url: "/circuits",
+            icon: GitPullRequestArrow,
+            objectType: "circuit",
+          },
+          {
+            title: "Providers",
+            url: "/providers",
+            icon: Factory,
+            objectType: "provider",
+          },
+          {
+            title: "Provider networks",
+            url: "/provider-networks",
+            icon: Cloud,
+            objectType: "providernetwork",
+          },
+          {
+            title: "Circuit types",
+            url: "/circuit-types",
+            icon: Tag,
+            objectType: "circuittype",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "power",
+    label: "Power & cooling",
+    icon: Zap,
+    clusters: [
+      {
+        items: [
+          {
+            title: "Power feeds",
+            url: "/power-feeds",
+            icon: Activity,
+            objectType: "powerfeed",
+          },
+          {
+            title: "Power panels",
+            url: "/power-panels",
+            icon: SquareStack,
+            objectType: "powerpanel",
+          },
+          {
+            title: "Cooling sources",
+            url: "/cooling-sources",
+            icon: Snowflake,
+            objectType: "coolingsource",
+          },
+          {
+            title: "Cooling feeds",
+            url: "/cooling-feeds",
+            icon: Waves,
+            objectType: "coolingfeed",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "routing",
     label: "Routing",
     icon: RouteIcon,
     clusters: [
@@ -529,6 +1089,12 @@ export const sections: NavSection[] = [
             icon: RouteIcon,
             objectType: "staticroute",
           },
+          {
+            title: "Policy rules",
+            url: "/policy-rules",
+            icon: Signpost,
+            objectType: "policyrule",
+          },
         ],
       },
       {
@@ -567,6 +1133,23 @@ export const sections: NavSection[] = [
         ],
       },
       {
+        label: "RPKI",
+        items: [
+          {
+            title: "RPKI caches",
+            url: "/rpki-caches",
+            icon: Server,
+            objectType: "rpkicache",
+          },
+          {
+            title: "ROAs",
+            url: "/roas",
+            icon: ShieldCheck,
+            objectType: "roa",
+          },
+        ],
+      },
+      {
         label: "Profiles",
         items: [
           {
@@ -586,225 +1169,7 @@ export const sections: NavSection[] = [
     ],
   },
   {
-    label: "DCIM",
-    icon: Server,
-    clusters: [
-      {
-        label: "Devices",
-        items: [
-          {
-            title: "Devices",
-            url: "/devices",
-            icon: Server,
-            objectType: "device",
-          },
-          {
-            title: "Virtual chassis",
-            url: "/virtual-chassis",
-            icon: Layers,
-            objectType: "virtualchassis",
-          },
-          {
-            title: "Device types",
-            url: "/device-types",
-            icon: ArrowDownUp,
-            objectType: "devicetype",
-          },
-          {
-            title: "Module types",
-            url: "/module-types",
-            icon: ArrowDownUp,
-            objectType: "moduletype",
-          },
-          {
-            title: "Device roles",
-            url: "/device-roles",
-            icon: Tag,
-            objectType: "devicerole",
-          },
-          {
-            title: "Platforms",
-            url: "/platforms",
-            icon: Cpu,
-            objectType: "platform",
-          },
-          {
-            title: "Platform groups",
-            url: "/platform-groups",
-            icon: Layers,
-            objectType: "platformgroup",
-          },
-          {
-            title: "Manufacturers",
-            url: "/manufacturers",
-            icon: Factory,
-            objectType: "manufacturer",
-          },
-        ],
-      },
-      {
-        label: "Racks",
-        items: [
-          {
-            title: "Racks",
-            url: "/racks",
-            icon: Container,
-            objectType: "rack",
-          },
-          {
-            title: "Rack types",
-            url: "/rack-types",
-            icon: SquareStack,
-            objectType: "racktype",
-          },
-          {
-            title: "Rack roles",
-            url: "/rack-roles",
-            icon: Rows3,
-            objectType: "rackrole",
-          },
-          {
-            title: "Cabinets",
-            url: "/cabinets",
-            icon: Rows4,
-            objectType: "cabinet",
-          },
-          {
-            title: "Cabinet types",
-            url: "/cabinet-types",
-            icon: LayoutPanelTop,
-            objectType: "cabinettype",
-          },
-          {
-            title: "Cabinet roles",
-            url: "/cabinet-roles",
-            icon: SwatchBook,
-            objectType: "cabinetrole",
-          },
-        ],
-      },
-      {
-        label: "Connections",
-        items: [
-          {
-            title: "Interfaces",
-            url: "/interfaces",
-            icon: Workflow,
-            objectType: "interface",
-          },
-          {
-            title: "Cables",
-            url: "/cables",
-            icon: CableIcon,
-            objectType: "cable",
-          },
-          {
-            title: "Port reservations",
-            url: "/port-reservations",
-            icon: Bookmark,
-            objectType: "portreservation",
-          },
-          {
-            title: "Port utilization",
-            url: "/port-utilization",
-            icon: Gauge,
-            objectType: "device",
-          },
-        ],
-      },
-    ],
-  },
-  {
-    label: "Maps",
-    icon: MapIcon,
-    clusters: [
-      {
-        items: [
-          {
-            title: "Site map",
-            url: "/site-map",
-            icon: MapIcon,
-            objectType: "site",
-          },
-          {
-            title: "Floor plans",
-            url: "/floorplans",
-            icon: LayoutGrid,
-            objectType: "floorplan",
-          },
-          {
-            title: "Topology",
-            url: "/topology",
-            icon: Share2,
-            anyOf: ["device", "cable", "interface"],
-          },
-          {
-            title: "Virtual topology",
-            url: "/virtual-topology",
-            icon: Waypoints,
-            objectType: "virtualswitch",
-          },
-        ],
-      },
-    ],
-  },
-  {
-    label: "Circuits",
-    icon: GitPullRequestArrow,
-    clusters: [
-      {
-        items: [
-          {
-            title: "Circuits",
-            url: "/circuits",
-            icon: GitPullRequestArrow,
-            objectType: "circuit",
-          },
-          {
-            title: "Providers",
-            url: "/providers",
-            icon: Factory,
-            objectType: "provider",
-          },
-          {
-            title: "Provider networks",
-            url: "/provider-networks",
-            icon: Cloud,
-            objectType: "providernetwork",
-          },
-          {
-            title: "Circuit types",
-            url: "/circuit-types",
-            icon: Tag,
-            objectType: "circuittype",
-          },
-        ],
-      },
-    ],
-  },
-  {
-    label: "Power",
-    icon: Zap,
-    clusters: [
-      {
-        items: [
-          {
-            title: "Power feeds",
-            url: "/power-feeds",
-            icon: Activity,
-            objectType: "powerfeed",
-          },
-          {
-            title: "Power panels",
-            url: "/power-panels",
-            icon: SquareStack,
-            objectType: "powerpanel",
-          },
-        ],
-      },
-    ],
-  },
-  {
+    id: "wireless",
     label: "Wireless",
     icon: Waypoints,
     clusters: [
@@ -827,6 +1192,7 @@ export const sections: NavSection[] = [
     ],
   },
   {
+    id: "vpn",
     label: "VPN",
     icon: Shield,
     clusters: [
@@ -861,6 +1227,7 @@ export const sections: NavSection[] = [
     ],
   },
   {
+    id: "virtualization",
     label: "Virtualization",
     icon: Boxes,
     clusters: [
@@ -885,6 +1252,12 @@ export const sections: NavSection[] = [
             objectType: "cluster",
           },
           {
+            title: "VM groups",
+            url: "/vm-groups",
+            icon: Group,
+            objectType: "virtualmachinegroup",
+          },
+          {
             title: "Cluster types",
             url: "/cluster-types",
             icon: Layers,
@@ -901,22 +1274,27 @@ export const sections: NavSection[] = [
     ],
   },
   {
-    label: "Governance",
-    icon: ShieldCheck,
+    // One entry per Monitoring page (it was one entry with eleven tabs): the
+    // pages operators work in first, then the ones that set it up. Each page
+    // keeps the gate its tab had - the Monitoring gate, Settings and Engines
+    // users.manage, Discovery its own.
+    id: "monitoring",
+    label: "Monitoring",
+    icon: Activity,
     clusters: [
       {
         items: [
           {
-            title: "Monitoring",
+            title: "Status",
             url: "/monitoring",
             icon: Activity,
             anyOf: ["checktemplate", "checkassignment", "silence"],
           },
           {
-            title: "Monitoring engines",
-            url: "/monitoring-engines",
-            icon: Radio,
-            perm: "users.manage",
+            title: "Checks",
+            url: "/monitoring/checks",
+            icon: CircleCheck,
+            anyOf: ["checktemplate", "checkassignment", "silence"],
           },
           {
             title: "Alerts",
@@ -924,7 +1302,59 @@ export const sections: NavSection[] = [
             icon: BellRing,
             anyOf: ["alertrule", "notificationchannel", "silence"],
           },
-
+          {
+            title: "SLAs",
+            url: "/monitoring/sla",
+            icon: Target,
+            anyOf: ["checktemplate", "checkassignment", "silence"],
+          },
+          {
+            title: "Performance",
+            url: "/monitoring/performance",
+            icon: Gauge,
+            anyOf: ["checktemplate", "checkassignment", "silence"],
+          },
+          {
+            title: "Discovery",
+            url: "/discovery",
+            icon: ScanSearch,
+            objectType: "inventoryprofile",
+            integration: ["discovery"],
+          },
+        ],
+      },
+      {
+        label: "Setup",
+        items: [
+          {
+            title: "Policies",
+            url: "/monitoring/policies",
+            icon: SlidersHorizontal,
+            anyOf: ["checktemplate", "checkassignment", "silence"],
+          },
+          {
+            title: "Settings",
+            url: "/monitoring/settings",
+            icon: SettingsIcon,
+            perm: "users.manage",
+          },
+          {
+            title: "Engines",
+            url: "/monitoring-engines",
+            icon: Radio,
+            perm: "users.manage",
+          },
+        ],
+      },
+    ],
+  },
+  {
+    id: "governance",
+    label: "Governance",
+    icon: ShieldCheck,
+    clusters: [
+      {
+        items: [
           {
             title: "Certificates",
             url: "/certificates",
@@ -974,6 +1404,7 @@ export const sections: NavSection[] = [
     ],
   },
   {
+    id: "customize",
     label: "Customize",
     icon: SquareStack,
     clusters: [
@@ -986,6 +1417,12 @@ export const sections: NavSection[] = [
             url: "/statuses",
             icon: Clock,
             objectType: "status",
+          },
+          {
+            title: "Sensitivity labels",
+            url: "/sensitivity-labels",
+            icon: Shield,
+            objectType: "sensitivitylabel",
           },
           {
             title: "Custom fields",
@@ -1035,6 +1472,7 @@ export const sections: NavSection[] = [
     ],
   },
   {
+    id: "integrations",
     label: "Integrations",
     icon: Webhook,
     clusters: [
@@ -1063,6 +1501,12 @@ export const sections: NavSection[] = [
             url: "/automation-targets",
             icon: Workflow,
             objectType: "automationtarget",
+          },
+          {
+            title: "Pipelines",
+            url: "/pipelines",
+            icon: GitBranch,
+            objectType: "deploypipeline",
           },
           {
             title: "Deploy runs",
@@ -1103,6 +1547,20 @@ export const sections: NavSection[] = [
             objectType: "zabbixconnection",
             integration: ["zabbix"],
           },
+          {
+            title: "PRTG",
+            url: "/prtg",
+            icon: Activity,
+            objectType: "prtgconnection",
+            integration: ["prtg"],
+          },
+          {
+            title: "Oxidized",
+            url: "/oxidized",
+            icon: FileCode,
+            objectType: "oxidizedconnection",
+            integration: ["oxidized"],
+          },
         ],
       },
     ],
@@ -1118,6 +1576,7 @@ function NavGroup({
   hasActive,
   open,
   onOpenChange,
+  onHide,
   children,
 }: {
   label: string
@@ -1125,10 +1584,13 @@ function NavGroup({
   hasActive: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
+  /** Hide this section from your sidebar (#285). */
+  onHide?: () => void
   children: React.ReactNode
 }) {
   const { state } = useSidebar()
   const iconMode = state === "collapsed"
+  const [menuOpen, setMenuOpen] = React.useState(false)
   // Reveal on the false→true transition only, so collapsing the group you're
   // currently in sticks until you navigate away and back into it.
   const prevActive = React.useRef(hasActive)
@@ -1151,27 +1613,74 @@ function NavGroup({
       <SidebarGroupLabel
         asChild
         className={cn(
-          "sticky top-0 z-10 h-8 rounded-md bg-sidebar-band px-2.5 text-sm font-semibold text-sidebar-foreground",
+          "group/band sticky top-0 z-10 h-8 rounded-md bg-sidebar-band px-2.5 text-sm font-semibold text-sidebar-foreground",
           // You-are-here: the group holding the current page wears a primary
           // edge inside the band (inset shadow - no layout shift, respects
           // the rounding).
           hasActive && "shadow-[inset_3px_0_0_0_var(--primary)]"
         )}
       >
-        <button
-          type="button"
-          onClick={() => onOpenChange(!open)}
-          className="flex w-full items-center gap-2 hover:text-foreground"
+        <div
+          onContextMenu={
+            onHide
+              ? (e) => {
+                  e.preventDefault()
+                  setMenuOpen(true)
+                }
+              : undefined
+          }
         >
-          {Icon && <Icon className="size-4 shrink-0 opacity-80" />}
-          <span>{label}</span>
-          <ChevronDown
-            className={
-              "ml-auto size-3.5 shrink-0 opacity-60 transition-transform " +
-              (shown ? "" : "-rotate-90")
-            }
-          />
-        </button>
+          <button
+            type="button"
+            onClick={() => onOpenChange(!open)}
+            className="flex min-w-0 flex-1 items-center gap-2 self-stretch hover:text-foreground"
+          >
+            {Icon && <Icon className="size-4 shrink-0 opacity-80" />}
+            <span className="truncate">{label}</span>
+          </button>
+          {onHide && (
+            <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={`${label} menu`}
+                  className={cn(
+                    "ml-1 shrink-0 rounded-sm opacity-0 group-hover/band:opacity-60 hover:opacity-100 focus-visible:opacity-100",
+                    menuOpen && "opacity-100"
+                  )}
+                >
+                  <MoreHorizontal className="size-3.5" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="min-w-44">
+                <DropdownMenuItem onClick={onHide}>
+                  <EyeOff className="size-4" />
+                  Hide section
+                </DropdownMenuItem>
+                <DropdownMenuItem asChild>
+                  <Link to="/settings/preferences" hash="sidebar">
+                    <SlidersHorizontal className="size-4" />
+                    Customize sidebar
+                  </Link>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+          <button
+            type="button"
+            aria-hidden
+            tabIndex={-1}
+            onClick={() => onOpenChange(!open)}
+            className="ml-auto flex shrink-0 items-center self-stretch pl-1"
+          >
+            <ChevronDown
+              className={
+                "size-3.5 shrink-0 opacity-60 transition-transform " +
+                (shown ? "" : "-rotate-90")
+              }
+            />
+          </button>
+        </div>
       </SidebarGroupLabel>
       {/* You-are-here rail: the category holding the current page gets a
           primary line down its whole body. Inactive groups keep a transparent
@@ -1205,7 +1714,6 @@ function loadNavGroups(): Record<string, boolean> {
 }
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
-  const { canManage, canDo, can } = useMe()
   // Per-group open state, keyed by label and persisted per browser. A group
   // absent from the map falls back to "open when it holds the active route" -
   // exactly the old per-group default, so first load looks unchanged.
@@ -1229,77 +1737,41 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   // one of its pages - closes every other group.
   const { values: prefs } = useUserPrefs()
   const oneOpen = prefs.nav_one_open === true
-  const pluginUi = usePluginUi()
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   // The group that owns the current page stays open even if the user collapsed
   // it. An item matches if its URL is the path or a parent of it.
   const inGroup = (urls: string[]) =>
     urls.some((u) => pathname === u || pathname.startsWith(u + "/"))
-  // Active state for a nav item: its page, or any page nested under it
-  // (a device detail keeps Devices lit). Every menu button passes this -
-  // the sidebar's data-active styling otherwise never fires.
-  const isPage = (u: string) => pathname === u || pathname.startsWith(u + "/")
-  // Hide any link the user can't reach - mirrors the API so the nav never
-  // advertises a page that would only 403 (see NavItem for the gate kinds).
-  // An item with no gate is universal and always shows.
-  // Integration-gated items also need their tenant toggle on (Settings →
-  // Integrations). Cached: this changes rarely and the page 404s anyway.
-  const integrations = useQuery({
-    queryKey: ["integrations-enabled"],
-    queryFn: () => api<Record<string, boolean>>("/api/integrations/enabled/"),
-    staleTime: 5 * 60_000,
-  })
-  const itemVisible = (item: NavItem): boolean => {
-    if (
-      item.integration &&
-      !item.integration.some((k) => integrations.data?.[k])
-    )
-      return false
-    if (item.objectType) return canDo(item.objectType, "view")
-    if (item.anyOf) return item.anyOf.some((t) => canDo(t, "view"))
-    if (item.perm) return can(item.perm)
-    return true
-  }
-  // Drop RBAC-hidden items, then any cluster (and section) left empty so a
-  // sub-heading never dangles over zero links.
-  const visibleSections = sections
-    .map((section) => ({
-      ...section,
-      clusters: section.clusters
-        .map((cluster) => ({
-          ...cluster,
-          items: cluster.items.filter(itemVisible),
-        }))
-        .filter((cluster) => cluster.items.length > 0),
-    }))
-    .filter((section) => section.clusters.length > 0)
-  const navActiveByLabel = (label: string): boolean => {
-    const section = visibleSections.find((x) => x.label === label)
-    if (section) return inGroup(sectionUrls(section))
-    const plugin = pluginGroups.get(label)
-    if (plugin) return inGroup(plugin.map((i) => i.url))
-    if (label === "Admin") return inGroup(["/users", "/groups", "/permissions"])
-    return false
-  }
-  const sectionUrls = (section: (typeof visibleSections)[number]) =>
-    section.clusters.flatMap((c) => c.items).map((i) => i.url)
 
-  // Server-driven plugin nav: group enabled plugins' items by their `section`,
-  // gated by the SAME RBAC rule as core nav (object_type/perm).
-  const pluginNav = (pluginUi.data?.nav ?? []).filter((n) =>
-    n.object_type ? canDo(n.object_type, "view") : n.perm ? can(n.perm) : true
+  // The menu this user may see, with their personal layout on top (#285):
+  // hidden sections/entries dropped, their order applied. Hiding is a menu
+  // convenience only - the pages still open by URL.
+  const model = useSidebarModel()
+  const { layout, save: saveLayout } = useSidebarLayout()
+  const visibleSections = resolveSidebar(model, layout)
+  // Active state for a nav item: its page, or any page nested under it
+  // (a device detail keeps Devices lit), but only the most specific entry
+  // lights - /planning/calendar is Calendar, not Planning too (#418). Every
+  // menu button passes this; the sidebar's data-active styling otherwise
+  // never fires.
+  const activeUrl = activeNavUrl(
+    pathname,
+    visibleSections.flatMap((s) =>
+      s.clusters.flatMap((c) => c.items.map((i) => i.url))
+    )
   )
-  const pluginGroups = new Map<string, typeof pluginNav>()
-  for (const item of pluginNav) {
-    const key = item.section || "Plugins"
-    if (!pluginGroups.has(key)) pluginGroups.set(key, [])
-    pluginGroups.get(key)!.push(item)
+  const isPage = (u: string) => u === activeUrl
+  const sectionUrls = (section: SidebarSection) =>
+    section.clusters.flatMap((c) => c.items).map((i) => i.url)
+  const hideSection = (section: SidebarSection) => {
+    const before = layout
+    saveLayout(setHidden(layout, section.id, true))
+    toast.success(`${section.label} hidden`, {
+      action: { label: "Undo", onClick: () => saveLayout(before) },
+    })
   }
-  const groupLabels = [
-    ...visibleSections.map((x) => x.label),
-    ...Array.from(pluginGroups.keys()),
-    ...(canManage ? ["Admin"] : []),
-  ]
+
+  const groupLabels = visibleSections.map((x) => x.label)
   const openGroup = (label: string, open: boolean) =>
     setGroupsOpen(
       open && oneOpen
@@ -1320,9 +1792,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
             button: the label names the action that is available. Hidden in
             the icon rail, where groups are always shown. */}
         {(() => {
-          const labels = groupLabels
-          const anyOpen = labels.some(
-            (l) => openGroups[l] ?? navActiveByLabel(l)
+          const anyOpen = visibleSections.some(
+            (s) => openGroups[s.label] ?? inGroup(sectionUrls(s))
           )
           // Styled exactly like a NavGroup label row, so it reads as part
           // of the list rather than a stray floating link.
@@ -1333,7 +1804,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                   type="button"
                   onClick={() =>
                     setGroupsOpen(
-                      Object.fromEntries(labels.map((l) => [l, !anyOpen]))
+                      Object.fromEntries(groupLabels.map((l) => [l, !anyOpen]))
                     )
                   }
                   className="flex w-full items-center gap-2 text-[13px] hover:text-foreground"
@@ -1392,14 +1863,17 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
           </SidebarGroupContent>
         </SidebarGroup>
 
+        {/* Core, plugin-contributed (server-driven) and Admin sections, all
+            RBAC-gated in useSidebarModel and laid out by the user. */}
         {visibleSections.map((section) => (
           <NavGroup
-            key={section.label}
+            key={section.id}
             label={section.label}
             icon={section.icon}
             hasActive={inGroup(sectionUrls(section))}
             open={openGroups[section.label] ?? inGroup(sectionUrls(section))}
             onOpenChange={(o) => openGroup(section.label, o)}
+            onHide={() => hideSection(section)}
           >
             {section.clusters.map((cluster, i) => (
               <div key={cluster.label ?? i}>
@@ -1413,7 +1887,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                 )}
                 <SidebarMenu className="gap-0.5">
                   {cluster.items.map((item) => (
-                    <SidebarMenuItem key={item.url}>
+                    <SidebarMenuItem key={item.id}>
                       <SidebarMenuButton
                         asChild
                         size="sm"
@@ -1421,10 +1895,13 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                         tooltip={item.title}
                         isActive={isPage(item.url)}
                       >
-                        <Link to={item.url}>
+                        <Link to={item.url as never}>
                           {/* Icon only in the collapsed icon-rail; the expanded
                               list is plain text (category labels carry the icons). */}
-                          <item.icon className="hidden group-data-[collapsible=icon]:block" />
+                          <EntryIcon
+                            entry={item}
+                            className="hidden group-data-[collapsible=icon]:block"
+                          />
                           <span>{item.title}</span>
                         </Link>
                       </SidebarMenuButton>
@@ -1435,100 +1912,6 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
             ))}
           </NavGroup>
         ))}
-
-        {/* Plugin-contributed nav (server-driven, RBAC-gated above). */}
-        {Array.from(pluginGroups.entries()).map(([label, items]) => (
-          <NavGroup
-            key={`plugin:${label}`}
-            label={label}
-            icon={Puzzle}
-            hasActive={inGroup(items.map((i) => i.url))}
-            open={openGroups[label] ?? inGroup(items.map((i) => i.url))}
-            onOpenChange={(o) => openGroup(label, o)}
-          >
-            <SidebarMenu className="gap-0.5">
-              {items.map((item) => (
-                <SidebarMenuItem key={item.url}>
-                  <SidebarMenuButton
-                    asChild
-                    size="sm"
-                    className="h-6 text-[13px]"
-                    tooltip={item.title}
-                    isActive={isPage(item.url)}
-                  >
-                    <Link to={item.url as never}>
-                      <DynamicIcon
-                        name={item.icon}
-                        className="hidden group-data-[collapsible=icon]:block"
-                      />
-                      <span>{item.title}</span>
-                    </Link>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
-              ))}
-            </SidebarMenu>
-          </NavGroup>
-        ))}
-
-        {/* Admin RBAC management stays pinned (for users.manage). Settings +
-            Docs live in the user popover, not here. */}
-        {canManage && (
-          <NavGroup
-            label="Admin"
-            icon={UserCog}
-            hasActive={inGroup(["/users", "/groups", "/permissions"])}
-            open={
-              openGroups["Admin"] ??
-              inGroup(["/users", "/groups", "/permissions"])
-            }
-            onOpenChange={(o) => openGroup("Admin", o)}
-          >
-            <SidebarMenu className="gap-0.5">
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  asChild
-                  size="sm"
-                  className="h-6 text-[13px]"
-                  tooltip="Users"
-                  isActive={isPage("/users")}
-                >
-                  <Link to="/users">
-                    <UsersRound className="hidden group-data-[collapsible=icon]:block" />
-                    <span>Users</span>
-                  </Link>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  asChild
-                  size="sm"
-                  className="h-6 text-[13px]"
-                  tooltip="Groups"
-                  isActive={isPage("/groups")}
-                >
-                  <Link to="/groups">
-                    <UserCog className="hidden group-data-[collapsible=icon]:block" />
-                    <span>Groups</span>
-                  </Link>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-              <SidebarMenuItem>
-                <SidebarMenuButton
-                  asChild
-                  size="sm"
-                  className="h-6 text-[13px]"
-                  tooltip="Permissions"
-                  isActive={isPage("/permissions")}
-                >
-                  <Link to="/permissions">
-                    <ShieldCheck className="hidden group-data-[collapsible=icon]:block" />
-                    <span>Permissions</span>
-                  </Link>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            </SidebarMenu>
-          </NavGroup>
-        )}
       </SidebarContent>
 
       {/* Footer: just the signed-in user - Preferences / Settings / Docs all
@@ -1732,7 +2115,10 @@ function FavoritesSection() {
                             })
                           }
                         >
-                          <SelectTrigger className="h-8 w-32 text-xs">
+                          <SelectTrigger
+                            aria-label={`${folder.name} parent folder`}
+                            className="h-8 w-32 text-xs"
+                          >
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -1777,7 +2163,10 @@ function FavoritesSection() {
                             })
                           }
                         >
-                          <SelectTrigger className="h-8 w-32 text-xs">
+                          <SelectTrigger
+                            aria-label={`${bookmark.label} folder`}
+                            className="h-8 w-32 text-xs"
+                          >
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -1899,7 +2288,7 @@ function TenantSwitcher() {
   const qc = useQueryClient()
   const list = useQuery({
     queryKey: ["tenants-picker"],
-    queryFn: () => api<Paginated<TenantPicker>>("/api/tenants/?picker=1"),
+    queryFn: () => apiAll<TenantPicker>("/api/tenants/?picker=1"),
     staleTime: 5 * 60_000,
   })
   const active = useQuery({
@@ -2093,6 +2482,15 @@ function UserMenu() {
             </Link>
           </DropdownMenuItem>
         )}
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onClick={openGettingStarted}>
+          <ListChecks className="size-4" />
+          Getting started
+        </DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => openWhatsNew()}>
+          <Sparkles className="size-4" />
+          What&rsquo;s new
+        </DropdownMenuItem>
         <DropdownMenuItem asChild>
           <a href={docsUrl()} target="_blank" rel="noreferrer">
             <BookOpen className="size-4" />

@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, within } from "@testing-library/react"
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -9,6 +15,7 @@ import {
   POPOVER_FIELDS,
   TilePopover,
   fieldsForTile,
+  formatCells,
 } from "./tile-popover"
 
 // A cabinet tile's popover: the cabinet it links to, and - where a rack's
@@ -19,9 +26,10 @@ const { apiMock } = vi.hoisted(() => ({
 }))
 vi.mock("@/lib/api", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
-  api: apiMock,
+  api: (await import("@/lib/test-page-size")).stripPageSize(apiMock),
 }))
 vi.mock("@tanstack/react-router", () => ({
+  createLink: (component: unknown) => component,
   Link: ({
     children,
     to,
@@ -199,6 +207,37 @@ describe("TilePopover on a rack tile", () => {
     ).toBe("critical")
   })
 
+  it("reads cooling as heat over capacity (#434), off by default", () => {
+    expect(POPOVER_FIELDS.cooling.label).toBe("Cooling")
+    expect(DEFAULT_POPOVER_FIELDS).not.toContain("cooling")
+    const live = (cooling: {
+      available_w: number
+      heat_allocated_w: number
+      heat_maximum_w: number
+    }) => ({
+      ...rackLive({ available_w: 0, allocated_w: 0, maximum_w: 0 }),
+      cooling: {
+        ...cooling,
+        supply: cooling.available_w > 0 ? ("budget" as const) : null,
+        mismatched: 0,
+      },
+    })
+    const rows = open(
+      rackTile,
+      ["cooling"],
+      live({ available_w: 10_000, heat_allocated_w: 3_200, heat_maximum_w: 0 })
+    )
+    expect(rows.Cooling.textContent).toBe("3.2 kW / 10 kW")
+    cleanup()
+    // Nothing to say: no row.
+    const none = open(
+      rackTile,
+      ["name", "cooling"],
+      live({ available_w: 0, heat_allocated_w: 0, heat_maximum_w: 0 })
+    )
+    expect(none.Cooling).toBeUndefined()
+  })
+
   it("says No feed, and skips a rack with no power at all", () => {
     const rows = open(
       rackTile,
@@ -272,5 +311,142 @@ describe("TilePopover on a rack tile", () => {
     cleanup()
     // A cabinet tile has no rack to read.
     expect(open(tile(), ["name", "ports"]).Ports).toBeUndefined()
+  })
+})
+
+describe("TilePopover on a cooling source tile (#434)", () => {
+  const sourceTile = tile({
+    link_kind: "coolingsource",
+    linked: {
+      kind: "coolingsource",
+      id: "cs1",
+      name: "CRAH-1",
+      route: "/cooling-sources/cs1",
+    },
+  })
+
+  it("reads the source's load where a rack reads its units", () => {
+    expect(fieldsForTile(["name", "utilization"], sourceTile)).toEqual([
+      "name",
+      "source_load",
+    ])
+  })
+
+  it("shows heat against the source's rating, from its detail", async () => {
+    apiMock.mockImplementation((path: string) =>
+      path === "/api/cooling-sources/cs1/"
+        ? Promise.resolve({
+            id: "cs1",
+            type_display: "CRAH",
+            capacity: {
+              available_w: 10_000,
+              heat_allocated_w: 9_600,
+              heat_maximum_w: 0,
+              racks: 2,
+            },
+          })
+        : new Promise(() => undefined)
+    )
+    open(sourceTile, DEFAULT_POPOVER_FIELDS)
+    const figure = await screen.findByText("9.6 kW / 10 kW")
+    expect(screen.getByText("CRAH")).toBeTruthy()
+    // 96 %: past the critical line, on the racks' shared scale.
+    expect(
+      figure.parentElement
+        ?.querySelector("[data-level]")
+        ?.getAttribute("data-level")
+    ).toBe("critical")
+  })
+})
+
+describe("formatCells", () => {
+  it("rounds a free plan's fractions to two decimals", () => {
+    expect(formatCells(586.1320000000001)).toBe("586.13")
+    expect(formatCells(1.5)).toBe("1.5")
+    expect(formatCells(4)).toBe("4")
+    expect(formatCells(0.005)).toBe("0.01")
+    expect(formatCells(-0.001)).toBe("0")
+  })
+
+  it("writes a tile's position and size that way", () => {
+    const rows = open(tile({ x: 586.1320000000001, y: 12.3456 }), [
+      "position",
+      "size",
+    ])
+    expect(rows.Position.textContent).toBe("586.13, 12.35")
+    expect(rows.Size.textContent).toBe("1×1")
+  })
+})
+
+describe("TilePopover on a device tile", () => {
+  const deviceTile = tile({
+    link_kind: "device",
+    linked: { kind: "device", id: "d1", name: "SW1", route: "/devices/d1" },
+  })
+
+  function openDevice(onOpenChange: (open: boolean) => void = () => undefined) {
+    apiMock.mockImplementation((path: string) => {
+      if (path === "/api/devices/d1/")
+        return Promise.resolve({ id: "d1", device_type: { id: "dt1" } })
+      if (path.startsWith("/api/devices/d1/interfaces/"))
+        return Promise.resolve({ count: 0, next: null, results: [] })
+      if (path === "/api/device-types/dt1/")
+        return Promise.resolve({
+          front_image: "/media/front.png",
+          rear_image: "/media/rear.png",
+          image_ports: null,
+        })
+      if (path.startsWith("/api/custom-fields/"))
+        return Promise.resolve({ count: 0, next: null, results: [] })
+      return new Promise(() => undefined)
+    })
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    render(
+      <QueryClientProvider client={qc}>
+        <TilePopover
+          target={{ tile: deviceTile, x: 10, y: 10, pinned: true }}
+          fields={["position", "faceplate"]}
+          onOpenChange={onOpenChange}
+          renderActions={() => <button type="button">Details</button>}
+        />
+      </QueryClientProvider>
+    )
+  }
+
+  it("scrolls its rows within the viewport, the actions outside them", async () => {
+    openDevice()
+    const img = await screen.findByAltText("front of the device")
+    const pop = screen.getByRole("dialog")
+    expect(pop.className).toContain(
+      "max-h-(--radix-popover-content-available-height)"
+    )
+    const body = pop.querySelector('[data-part="popover-body"]')!
+    expect(body.className).toContain("overflow-y-auto")
+    expect(body.contains(img)).toBe(true)
+    expect(body.contains(screen.getByText("Details"))).toBe(false)
+  })
+
+  it("opens the faceplate large on a click, with Front and Rear", async () => {
+    openDevice()
+    fireEvent.click(await screen.findByAltText("front of the device"))
+    const viewer = await screen.findByRole("dialog", { name: "SW1" })
+    expect(
+      within(viewer).getByAltText("front of the device").className
+    ).toContain("max-h-[75dvh]")
+    fireEvent.click(within(viewer).getByText("rear"))
+    expect(within(viewer).getByAltText("rear of the device")).toBeTruthy()
+  })
+
+  it("opens the large view from its button, keeping the popover", async () => {
+    const onOpenChange = vi.fn()
+    openDevice(onOpenChange)
+    await screen.findByAltText("front of the device")
+    fireEvent.click(screen.getByRole("button", { name: "View larger" }))
+    const viewer = await screen.findByRole("dialog", { name: "SW1" })
+    fireEvent.pointerDown(viewer)
+    fireEvent.click(within(viewer).getByText("rear"))
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
   })
 })

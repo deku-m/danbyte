@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 
-import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type {
   EIGRPInstance,
   EIGRPInterface,
@@ -11,7 +11,6 @@ import type {
   OSPFAreaMini,
   OSPFInstance,
   OSPFInterface,
-  Paginated,
   Status,
   VRFOption,
 } from "@/lib/api"
@@ -76,16 +75,14 @@ const triTo = (v: string | null) =>
 function useVrfs() {
   return useQuery({
     queryKey: ["vrfs-picker"],
-    queryFn: () => api<Paginated<VRFOption>>("/api/vrfs/"),
+    queryFn: () => apiAll<VRFOption>("/api/vrfs/"),
   })
 }
 function useInstanceStatuses() {
   return useQuery({
     queryKey: ["statuses", "routinginstance"],
     queryFn: () =>
-      api<Paginated<Status>>(
-        "/api/statuses/?available_to=routinginstance&picker=1"
-      ),
+      apiAll<Status>("/api/statuses/?available_to=routinginstance&picker=1"),
     staleTime: 5 * 60_000,
   })
 }
@@ -171,6 +168,7 @@ function RedistributeSection({
         renderRow={(r, update) => [
           <CellSelect
             key="src"
+            aria-label="Source"
             value={r.source}
             onChange={(v) => update({ source: v })}
             options={SOURCES}
@@ -180,6 +178,7 @@ function RedistributeSection({
             ? [
                 <CellSelect
                   key="fam"
+                  aria-label="Family"
                   value={r.family || "ipv4"}
                   onChange={(v) => update({ family: v })}
                   options={REDIST_FAMILIES}
@@ -187,6 +186,7 @@ function RedistributeSection({
                 />,
                 <CellSelect
                   key="lvl"
+                  aria-label="Level"
                   value={r.level || NONE}
                   onChange={(v) => update({ level: v === NONE ? "" : v })}
                   options={REDIST_LEVELS}
@@ -196,6 +196,7 @@ function RedistributeSection({
             : []),
           <CellSelect
             key="pol"
+            aria-label="Policy"
             value={r.policyId ?? NONE}
             onChange={(v) => update({ policyId: v === NONE ? null : v })}
             options={policyOptions}
@@ -801,6 +802,7 @@ export function ISISInstanceForm({
   const [lspGen, setLspGen] = useState(numText(item?.lsp_gen_interval))
   const [spfInterval, setSpfInterval] = useState(numText(item?.spf_interval))
   const [lspMtu, setLspMtu] = useState(numText(item?.lsp_mtu))
+  const [overload, setOverload] = useState(numText(item?.overload_on_startup))
   const [spfInit, setSpfInit] = useState(numText(item?.spf_init_delay))
   const [spfShort, setSpfShort] = useState(numText(item?.spf_short_delay))
   const [spfLong, setSpfLong] = useState(numText(item?.spf_long_delay))
@@ -857,6 +859,7 @@ export function ISISInstanceForm({
           lsp_gen_interval: numOrNull(lspGen),
           spf_interval: numOrNull(spfInterval),
           lsp_mtu: numOrNull(lspMtu),
+          overload_on_startup: numOrNull(overload),
           spf_init_delay: numOrNull(spfInit),
           spf_short_delay: numOrNull(spfShort),
           spf_long_delay: numOrNull(spfLong),
@@ -980,7 +983,7 @@ export function ISISInstanceForm({
         />
       </FormSection>
       <FormSection title="Timers & LSP" card>
-        <div className="grid gap-3 @md:grid-cols-3">
+        <div className="grid gap-3 @md:grid-cols-4">
           <FormText
             label="LSP gen interval"
             type="number"
@@ -1004,6 +1007,15 @@ export function ISISInstanceForm({
             onChange={setLspMtu}
             placeholder="platform default"
             error={fieldErrors.lsp_mtu}
+          />
+          <FormText
+            label="Overload on startup"
+            type="number"
+            value={overload}
+            onChange={setOverload}
+            placeholder="off"
+            info="set-overload-bit on-startup, in seconds after a restart. Blank leaves it off."
+            error={fieldErrors.overload_on_startup}
           />
         </div>
         <div className="grid gap-3 @md:grid-cols-5">

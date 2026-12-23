@@ -1,14 +1,16 @@
 import { createFileRoute, Link } from "@tanstack/react-router"
 import { TableActions } from "@/components/table-actions"
+import { ColorBadge } from "@/components/cells/color-badge"
 import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Paginated, type ProviderNetwork } from "@/lib/api"
+import { type ProviderNetwork } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
 import { tagsColumn } from "@/components/cells/tag-list"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { SafeBulkDeleteBar } from "@/components/safe-bulk-delete-bar"
 import { timeAgoColumn } from "@/components/cells/time-ago"
@@ -16,6 +18,7 @@ import { numidColumn } from "@/components/cells/numid"
 import { RowActions } from "@/components/row-actions"
 import { useMe } from "@/lib/use-me"
 import { ProviderNetworkDeleteDialog } from "@/components/provider-network-delete-dialog"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/provider-networks/")({
   component: ProviderNetworksPage,
@@ -26,14 +29,14 @@ function ProviderNetworksPage() {
   const canAdd = canDo("providernetwork", "add")
   const canEdit = canDo("providernetwork", "change")
   const canDelete = canDo("providernetwork", "delete")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<ProviderNetwork | null>(null)
   const [selectedRows, setSelectedRows] = useState<ProviderNetwork[]>([])
 
   const query = useQuery({
     queryKey: ["provider-networks", q],
     queryFn: () =>
-      api<Paginated<ProviderNetwork>>(
+      apiAll<ProviderNetwork>(
         `/api/provider-networks/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -56,7 +59,14 @@ function ProviderNetworksPage() {
             params={{ id: row.original.id }}
             className="link font-medium"
           >
-            {row.original.name}
+            {row.original.effective_color ? (
+              <ColorBadge
+                name={row.original.name}
+                color={row.original.effective_color}
+              />
+            ) : (
+              row.original.name
+            )}
           </Link>
         ),
       },
@@ -64,15 +74,24 @@ function ProviderNetworksPage() {
         id: "provider",
         accessorFn: (n) => n.provider?.name ?? "",
         header: "Provider",
-        cell: ({ row }) => (
-          <span className="text-xs">{row.original.provider?.name ?? "-"}</span>
-        ),
+        cell: ({ row }) => {
+          const p = row.original.provider
+          if (!p) return <span className="text-xs">-</span>
+          return p.color ? (
+            <ColorBadge name={p.name} color={p.color} />
+          ) : (
+            <span className="text-xs">{p.name}</span>
+          )
+        },
         meta: {
           facet: {
             kind: "enum",
             label: "Provider",
             get: (r: ProviderNetwork) => r.provider?.id ?? "__none__",
-            formatValue: (_v, s) => ({ label: s.provider?.name ?? "None" }),
+            formatValue: (_v, s) => ({
+              label: s.provider?.name ?? "None",
+              color: s.provider?.color || undefined,
+            }),
           },
         },
       },
@@ -126,8 +145,14 @@ function ProviderNetworksPage() {
     ],
     [onDelete, canEdit, canDelete, humanIds]
   )
-  const { rail, filteredRows, snapshot, restore, activeCount, columns: facetColumns } =
-    useTableFilters(columns, rows)
+  const {
+    rail,
+    filteredRows,
+    snapshot,
+    restore,
+    activeCount,
+    columns: facetColumns,
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -139,14 +164,16 @@ function ProviderNetworksPage() {
         filters: { snapshot, restore, activeCount },
       }}
       search={{ value: q, onChange: setQ, placeholder: "Filter by name…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/provider-networks/new">Add provider network</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="providernetwork" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/provider-networks/new">Add provider network</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

@@ -1,17 +1,13 @@
 import { createFileRoute, Link } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useState } from "react"
-import { Download, KeyRound, Trash2, Upload } from "lucide-react"
+import { Download, KeyRound, Upload } from "lucide-react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
-import type {
-  AcmeOrder,
-  CertificateRequest,
-  Issuer,
-  Paginated,
-} from "@/lib/api"
-import { FormSelect } from "@/components/forms"
+import { apiAll } from "@/lib/api-all"
+import type { AcmeOrder, CertificateRequest, Issuer } from "@/lib/api"
+import { FormSelect, FormCombobox } from "@/components/forms"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useMe } from "@/lib/use-me"
 import { apiErrorToast } from "@/lib/api-toast"
@@ -28,6 +24,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { DeleteButton } from "@/components/action-ribbon"
+import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
@@ -161,44 +159,36 @@ function Body({ req }: { req: CertificateRequest }) {
       backLabel="Certificate requests"
       title={<span className="truncate">{req.common_name}</span>}
       actions={
+        canDo("certificaterequest", "change") &&
+        req.status !== "issued" && (
+          <Button size="sm" onClick={() => setImportOpen(true)}>
+            <Upload className="h-3.5 w-3.5" /> Import issued
+          </Button>
+        )
+      }
+      exports={
         <>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() =>
+          <DropdownMenuItem
+            onSelect={() =>
               download(`${req.common_name || "request"}.csr`, req.csr_pem)
             }
           >
             <Download className="h-3.5 w-3.5" /> CSR
-          </Button>
+          </DropdownMenuItem>
           {canDo("certificaterequest", "change") && (
-            <>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={fetchKey.isPending}
-                onClick={() => fetchKey.mutate()}
-              >
-                <KeyRound className="h-3.5 w-3.5" /> Private key
-              </Button>
-              {req.status !== "issued" && (
-                <Button size="sm" onClick={() => setImportOpen(true)}>
-                  <Upload className="h-3.5 w-3.5" /> Import issued
-                </Button>
-              )}
-            </>
-          )}
-          {canDo("certificaterequest", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(true)}
+            <DropdownMenuItem
+              disabled={fetchKey.isPending}
+              onSelect={() => fetchKey.mutate()}
             >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
+              <KeyRound className="h-3.5 w-3.5" /> Private key
+            </DropdownMenuItem>
           )}
         </>
+      }
+      remove={
+        canDo("certificaterequest", "delete") && (
+          <DeleteButton onClick={() => setDeleting(true)} />
+        )
       }
       hero={
         <DetailHero
@@ -231,7 +221,10 @@ function Body({ req }: { req: CertificateRequest }) {
               {
                 label: "PEM",
                 value: (
-                  <pre className="max-h-48 overflow-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-[11px]">
+                  <pre
+                    tabIndex={0}
+                    className="max-h-48 overflow-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-[11px]"
+                  >
                     {req.csr_pem}
                   </pre>
                 ),
@@ -318,9 +311,7 @@ function AcmeTab({
   const ordersQ = useQuery({
     queryKey: ["acme-orders", req.id],
     queryFn: () =>
-      api<Paginated<AcmeOrder>>(
-        `/api/monitoring/acme-orders/?request=${req.id}`
-      ),
+      apiAll<AcmeOrder>(`/api/monitoring/acme-orders/?request=${req.id}`),
     // Poll while an order is still working so the UI reflects the worker.
     refetchInterval: (query) => {
       const rows = query.state.data?.results ?? []
@@ -391,7 +382,7 @@ function AcmeTab({
             </p>
           ) : (
             <div className="mt-3 grid gap-3 sm:grid-cols-2">
-              <FormSelect
+              <FormCombobox
                 label="Issuer"
                 value={issuerId}
                 onChange={setIssuerId}
@@ -402,6 +393,8 @@ function AcmeTab({
                     ? i.name
                     : `${i.name} (no account)`,
                 }))}
+                searchPlaceholder="Search issuers…"
+                emptyText="No issuers."
               />
               <FormSelect
                 label="Challenge"
@@ -542,7 +535,9 @@ function OrderCard({
       )}
 
       {order.error && (
-        <p className="mt-2 text-[12px] text-destructive">{order.error}</p>
+        <p className="mt-2 text-[12px] break-words whitespace-pre-line text-destructive">
+          {order.error}
+        </p>
       )}
 
       {order.challenges.length > 0 && order.status !== "valid" && (
@@ -553,6 +548,7 @@ function OrderCard({
           {order.challenges.map((c, i) => (
             <pre
               key={i}
+              tabIndex={0}
               className="overflow-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-[11px]"
             >
               {c.type === "dns-01"

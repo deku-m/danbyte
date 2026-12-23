@@ -1,6 +1,6 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArrowLeftRight, Pencil, Trash2 } from "lucide-react"
+import { ArrowLeftRight } from "lucide-react"
 import { useCallback, useState } from "react"
 import { toast } from "sonner"
 
@@ -9,6 +9,7 @@ import type { BGPSession } from "@/lib/api"
 import { apiErrorToast } from "@/lib/api-toast"
 import { useMe } from "@/lib/use-me"
 import { useUrlTab } from "@/lib/use-url-tab"
+import { NeighborAFTable } from "@/components/routing/neighbor-af-table"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ColorBadge } from "@/components/cells/color-badge"
@@ -21,6 +22,7 @@ import { QueryError } from "@/components/query-error"
 import { CustomFieldValues } from "@/components/custom-field-display"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { sessionNeighbor } from "@/components/columns/routing-columns"
 import {
@@ -56,9 +58,9 @@ function Page() {
 }
 
 function Body({ s }: { s: BGPSession }) {
-  const [tab, setTab] = useUrlTab<"overview" | "journal" | "history">(
-    "overview"
-  )
+  const [tab, setTab] = useUrlTab<
+    "overview" | "address-families" | "journal" | "history"
+  >("overview")
   const nav = useNavigate()
   const qc = useQueryClient()
   const { canDo, humanIds } = useMe()
@@ -235,26 +237,15 @@ function Body({ s }: { s: BGPSession }) {
       backLabel="BGP sessions"
       title={neighbor}
       presence={{ type: "bgpsession", id: s.id }}
-      actions={
-        <>
-          {canDo("bgpsession", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/bgp-sessions/$id/edit" params={{ id: s.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("bgpsession", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(s)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canDo("bgpsession", "change") && (
+          <EditButton to="/bgp-sessions/$id/edit" params={{ id: s.id }} />
+        )
+      }
+      remove={
+        canDo("bgpsession", "delete") && (
+          <DeleteButton onClick={() => setDeleting(s)} />
+        )
       }
       hero={
         <DetailHero
@@ -284,11 +275,20 @@ function Body({ s }: { s: BGPSession }) {
             </span>
           }
           description={s.description}
-          tags={s.tags.length ? <TagList tags={s.tags} /> : undefined}
+          tags={
+            s.tags.length ? (
+              <TagList tags={s.tags} listTo="/bgp-sessions" />
+            ) : undefined
+          }
         />
       }
       tabs={[
         { value: "overview", label: "Overview" },
+        {
+          value: "address-families",
+          label: "Address families",
+          count: s.effective_afs?.length ?? s.afs.length,
+        },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -306,6 +306,21 @@ function Body({ s }: { s: BGPSession }) {
             model="bgpsession"
             values={s.custom_fields}
             layout="cards"
+          />
+        </div>
+      </DetailTab>
+      <DetailTab value="address-families">
+        <div className="grid gap-3">
+          {s.afs.length === 0 && s.peer_group && (
+            <p className="text-sm text-muted-foreground">
+              The families come from {s.peer_group.name}. Add one here to set it
+              for this session.
+            </p>
+          )}
+          <NeighborAFTable
+            parent={{ kind: "session", id: s.id }}
+            rows={s.afs}
+            invalidate={["bgp-session", s.id]}
           />
         </div>
       </DetailTab>

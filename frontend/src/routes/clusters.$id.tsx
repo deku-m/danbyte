@@ -1,7 +1,6 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useQuery } from "@tanstack/react-query"
-import { Pencil, Trash2 } from "lucide-react"
 import { useCallback, useMemo, useState } from "react"
 import { type ColumnDef } from "@tanstack/react-table"
 
@@ -11,7 +10,9 @@ import {
   type Device,
   type Paginated,
   type VirtualMachine,
+  type VirtualMachineGroup,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { TagList } from "@/components/cells/tag-list"
 import { DataTable } from "@/components/data-table"
@@ -19,15 +20,18 @@ import { buildDeviceColumns } from "@/components/columns/device-columns"
 import { buildVmColumns } from "@/components/columns/vm-columns"
 import { CustomFieldValues } from "@/components/custom-field-display"
 import { EmptyState } from "@/components/empty-state"
+import { Loading } from "@/components/loading"
 import { QueryError } from "@/components/query-error"
 import { ClusterDeleteDialog } from "@/components/cluster-delete-dialog"
-import { ClusterVmGroups } from "@/components/cluster-vm-groups"
+import { EmbeddedVmGroupTable } from "@/components/embedded-tables"
 import { StatusBadge } from "@/components/status-badge"
 import { Badge } from "@/components/ui/badge"
 import { KvCard, dash, type KvRow } from "@/components/kv-card"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
+import { ObjectDocuments } from "@/components/object-documents"
 import { useMe } from "@/lib/use-me"
 
 export const Route = createFileRoute("/clusters/$id")({
@@ -40,8 +44,7 @@ function ClusterDetail() {
     queryKey: ["cluster", id],
     queryFn: () => api<Cluster>(`/api/clusters/${id}/`),
   })
-  if (cluster.isLoading)
-    return <p className="p-6 text-sm text-muted-foreground">Loading…</p>
+  if (cluster.isLoading) return <Loading />
   if (cluster.isError)
     return (
       <div className="p-6">
@@ -56,8 +59,15 @@ function ClusterDetailBody({ cluster: c }: { cluster: Cluster }) {
   const { canDo } = useMe()
   const canEdit = canDo("cluster", "change")
   const canDelete = canDo("cluster", "delete")
+  const canAddGroup = canDo("virtualmachinegroup", "add")
   const [tab, setTab] = useUrlTab<
-    "overview" | "vms" | "devices" | "journal" | "history"
+    | "overview"
+    | "vms"
+    | "groups"
+    | "devices"
+    | "documents"
+    | "journal"
+    | "history"
   >("overview")
   const nav = useNavigate()
   const devices = useQuery({
@@ -66,6 +76,14 @@ function ClusterDetailBody({ cluster: c }: { cluster: Cluster }) {
       api<Paginated<Device>>(`/api/devices/?cluster=${c.id}&page_size=1`),
   })
   const deviceCount = devices.data?.count ?? 0
+  const groups = useQuery({
+    queryKey: ["cluster-vm-groups-count", c.id],
+    queryFn: () =>
+      api<Paginated<VirtualMachineGroup>>(
+        `/api/vm-groups/?cluster=${c.id}&page_size=1`
+      ),
+  })
+  const groupCount = groups.data?.count ?? 0
   const [deleting, setDeleting] = useState<Cluster | null>(null)
   const openDelete = useCallback(() => setDeleting(c), [c])
   const goBack = useCallback(() => nav({ to: "/clusters" }), [nav])
@@ -76,40 +94,26 @@ function ClusterDetailBody({ cluster: c }: { cluster: Cluster }) {
       backLabel="Clusters"
       title={c.name}
       presence={{ type: "cluster", id: c.id }}
-      actions={
-        <>
-          {canEdit && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/clusters/$id/edit" params={{ id: c.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDelete && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={openDelete}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canEdit && <EditButton to="/clusters/$id/edit" params={{ id: c.id }} />
       }
+      remove={canDelete && <DeleteButton onClick={openDelete} />}
       hero={
         <DetailHero
           title={c.name}
           badges={<StatusBadge status={c.status} />}
-          tags={c.tags.length > 0 && <TagList tags={c.tags} />}
+          tags={
+            c.tags.length > 0 && <TagList tags={c.tags} listTo="/clusters" />
+          }
           description={c.description}
         />
       }
       tabs={[
         { value: "overview", label: "Overview" },
         { value: "vms", label: "Virtual machines", count: c.vm_count },
-        { value: "groups", label: "VM groups" },
+        { value: "groups", label: "VM groups", count: groupCount },
         { value: "devices", label: "Hosts", count: deviceCount },
+        { value: "documents", label: "Documents", count: c.document_count },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -123,10 +127,27 @@ function ClusterDetailBody({ cluster: c }: { cluster: Cluster }) {
         <ClusterVmsPane clusterId={c.id} />
       </DetailTab>
       <DetailTab value="groups">
-        <ClusterVmGroups clusterId={c.id} />
+        <div className="grid gap-3">
+          {canAddGroup && (
+            <div className="flex justify-end">
+              <Button size="sm" variant="outline" asChild>
+                <Link to="/vm-groups/new" search={{ cluster: c.id }}>
+                  Add VM group
+                </Link>
+              </Button>
+            </div>
+          )}
+          <EmbeddedVmGroupTable
+            filter={{ cluster: c.id }}
+            emptyText="No VM groups on this cluster."
+          />
+        </div>
       </DetailTab>
       <DetailTab value="devices">
         <ClusterDevicesPane clusterId={c.id} />
+      </DetailTab>
+      <DetailTab value="documents">
+        <ObjectDocuments objectType="api.cluster" objectId={c.id} />
       </DetailTab>
       <DetailTab value="journal">
         <JournalPanel objectType="api.cluster" objectId={c.id} />
@@ -148,27 +169,39 @@ function ClusterVmsPane({ clusterId }: { clusterId: string }) {
   const q = useQuery({
     queryKey: ["cluster-vms", clusterId],
     queryFn: () =>
-      api<Paginated<VirtualMachine>>(
-        `/api/virtual-machines/?cluster=${clusterId}`
-      ),
+      apiAll<VirtualMachine>(`/api/virtual-machines/?cluster=${clusterId}`),
   })
   const rows = q.data?.results ?? []
   const columns = useMemo<ColumnDef<VirtualMachine>[]>(
     () =>
       buildVmColumns({
-        include: ["name", "status", "vcpus", "memory", "primary_ip"],
+        include: [
+          "name",
+          "group",
+          "status",
+          "power",
+          "vcpus",
+          "memory",
+          "primary_ip",
+        ],
       }),
     []
   )
-  if (q.isLoading)
-    return <p className="text-sm text-muted-foreground">Loading…</p>
+  if (q.isLoading) return <Loading />
   if (q.isError) return <QueryError error={q.error} />
   if (rows.length === 0)
     return (
       <p className="text-sm text-muted-foreground">No virtual machines yet.</p>
     )
   return (
-    <DataTable data={rows} columns={columns} flexColumn="primary_ip" embedded />
+    <DataTable
+      data={rows}
+      columns={columns}
+      flexColumn="primary_ip"
+      embedded
+      searchable
+      searchPlaceholder="Search virtual machines…"
+    />
   )
 }
 
@@ -295,6 +328,8 @@ function ClusterDevicesPane({ clusterId }: { clusterId: string }) {
       tableId="cluster-devices"
       flexColumn="name"
       embedded
+      searchable
+      searchPlaceholder="Search hosts…"
     />
   )
 }

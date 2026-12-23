@@ -6,10 +6,12 @@ import { toast } from "sonner"
 import { api } from "@/lib/api"
 import type { Issuer, Paginated } from "@/lib/api"
 import { apiErrorToast } from "@/lib/api-toast"
+import { isLetsEncryptDirectory } from "@/lib/certificate-objects"
 import { useDateFormat } from "@/lib/datetime"
 import { useMe } from "@/lib/use-me"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Combobox } from "@/components/ui/combobox"
 import {
   Dialog,
   DialogContent,
@@ -32,6 +34,7 @@ import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { SettingsCard } from "@/components/settings/settings-card"
 import { ConfirmButton } from "@/components/settings/plugins-section"
+import { answersFor } from "@/lib/allowed-hosts"
 
 /** What `/api/system/site-certificate/` answers. */
 export interface SiteCertificateStatus {
@@ -56,6 +59,8 @@ export interface SiteCertificateStatus {
   dropped_sha256: string
   dropped_at: string | null
   dropped_reason: string
+  /** ALLOWED_HOSTS as Django sees it - the names the site answers for. */
+  allowed_hosts: string[]
   apply: {
     unit_installed: boolean
     /** The app can write the drop folder (an installer's umask can leave it root-only). */
@@ -113,9 +118,9 @@ export function SiteCertificateCard() {
         ? 3000
         : false,
   })
-  const [dialog, setDialog] = useState<"upload" | "self-signed" | "acme" | null>(
-    null
-  )
+  const [dialog, setDialog] = useState<
+    "upload" | "self-signed" | "acme" | null
+  >(null)
   const refresh = () => qc.invalidateQueries({ queryKey: KEY })
 
   const autoRenew = useMutation({
@@ -246,10 +251,7 @@ export function SiteCertificateCard() {
           {d.acme?.issuer && (
             <span className="text-muted-foreground">
               via{" "}
-              <Link
-                to="/certificate-issuers"
-                className="link"
-              >
+              <Link to="/certificate-issuers" className="link">
                 {d.acme.issuer.name}
               </Link>
             </span>
@@ -306,9 +308,11 @@ export function SiteCertificateCard() {
           <p className="mt-1 text-xs text-muted-foreground">
             Order {d.acme.order.status} ({d.acme.order.challenge_type},{" "}
             {d.acme.order.identifiers.join(", ")})
-            {d.acme.order.error && (
-              <span className="text-destructive"> - {d.acme.order.error}</span>
-            )}
+          </p>
+        )}
+        {d.acme?.order?.error && (
+          <p className="mt-1 text-xs break-words whitespace-pre-line text-destructive">
+            {d.acme.order.error}
           </p>
         )}
       </div>
@@ -322,13 +326,19 @@ export function SiteCertificateCard() {
           pendingLabel="Regenerating…"
           title="Regenerate the self-signed certificate?"
           body={`A fresh pair for ${(s?.names.map((n) => n.split(":", 2)[1]) ?? [d.host]).join(", ")}${
-            s?.names.some((n) => n.endsWith(`:${d.host}`)) ? "" : ` and ${d.host}`
+            s?.names.some((n) => n.endsWith(`:${d.host}`))
+              ? ""
+              : ` and ${d.host}`
           }. Browsers that trusted the old one will ask again.`}
           onConfirm={() => selfSigned.mutate()}
           disabled={selfSigned.isPending}
           small
         />
-        <Button size="sm" variant="ghost" onClick={() => setDialog("self-signed")}>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => setDialog("self-signed")}
+        >
           Self-signed with other names
         </Button>
         <Button size="sm" variant="outline" onClick={() => setDialog("upload")}>
@@ -362,9 +372,7 @@ export function SiteCertificateCard() {
       )}
       {dialog === "self-signed" && (
         <SelfSignedDialog
-          names={
-            s?.names.map((n) => n.split(":", 2)[1]) ?? [d.host]
-          }
+          names={s?.names.map((n) => n.split(":", 2)[1]) ?? [d.host]}
           host={d.host}
           onClose={() => setDialog(null)}
           onDone={refresh}
@@ -373,6 +381,7 @@ export function SiteCertificateCard() {
       {dialog === "acme" && (
         <AcmeDialog
           host={d.host}
+          allowedHosts={d.allowed_hosts}
           email={me.email ?? ""}
           secretStore={d.secret_store}
           onClose={() => setDialog(null)}
@@ -412,8 +421,8 @@ function UploadDialog({
         <DialogHeader>
           <DialogTitle>Upload a certificate pair</DialogTitle>
           <DialogDescription>
-            PEM text. The key is written to one root-readable file and
-            nowhere else; the chain is appended for nginx.
+            PEM text. The key is written to one root-readable file and nowhere
+            else; the chain is appended for nginx.
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-3">
@@ -460,6 +469,7 @@ function PemField({
         <Label htmlFor={id}>{label}</Label>
         {hint && <span className="text-xs text-muted-foreground">{hint}</span>}
         <input
+          aria-label={`${label} file`}
           type="file"
           className="ml-auto text-xs"
           onChange={(e) => {
@@ -518,16 +528,23 @@ function SelfSignedDialog({
         <DialogHeader>
           <DialogTitle>Regenerate the self-signed certificate</DialogTitle>
           <DialogDescription>
-            Every name the site is reached as, comma separated. The first is
-            the common name; localhost is always included.
+            Every name the site is reached as, comma separated. The first is the
+            common name; localhost is always included.
           </DialogDescription>
         </DialogHeader>
-        <Input value={text} onChange={(e) => setText(e.target.value)} />
+        <Input
+          aria-label="Names"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+        />
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={() => m.mutate()} disabled={m.isPending || !text.trim()}>
+          <Button
+            onClick={() => m.mutate()}
+            disabled={m.isPending || !text.trim()}
+          >
             {m.isPending ? "Generating…" : "Regenerate"}
           </Button>
         </DialogFooter>
@@ -538,12 +555,14 @@ function SelfSignedDialog({
 
 function AcmeDialog({
   host,
+  allowedHosts,
   email: initialEmail,
   secretStore,
   onClose,
   onDone,
 }: {
   host: string
+  allowedHosts: string[]
   email: string
   secretStore: boolean
   onClose: () => void
@@ -551,7 +570,8 @@ function AcmeDialog({
 }) {
   const issuers = useQuery({
     queryKey: ["issuers", "site-certificate"],
-    queryFn: () => api<Paginated<Issuer>>("/api/monitoring/issuers/?page_size=100"),
+    queryFn: () =>
+      api<Paginated<Issuer>>("/api/monitoring/issuers/?page_size=100"),
   })
   const rows = (issuers.data?.results ?? []).filter((i) => i.enabled)
   const LE = "letsencrypt"
@@ -562,6 +582,10 @@ function AcmeDialog({
   const chosen = rows.find((i) => i.id === issuer)
   const isLE = issuer === LE
   const hostIsIp = /^[0-9.]+$|:/.test(host)
+  const unanswered = text
+    .split(/[\s,]+/)
+    .map((n) => n.trim())
+    .filter((n) => n && !answersFor(n, allowedHosts))
   const m = useMutation({
     mutationFn: () =>
       api("/api/system/site-certificate/acme/", {
@@ -576,7 +600,9 @@ function AcmeDialog({
         }),
       }),
     onSuccess: () => {
-      toast.success("Order opened - the pair is dropped when the issuer signs it")
+      toast.success(
+        "Order opened - the pair is dropped when the issuer signs it"
+      )
       onDone()
       onClose()
     },
@@ -601,32 +627,31 @@ function AcmeDialog({
         <div className="grid gap-3">
           <div className="grid gap-1">
             <Label>Issuer</Label>
-            <Select value={issuer} onValueChange={setIssuer}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={LE}>Let's Encrypt</SelectItem>
-                {rows
-                  .filter((i) => !i.directory_url.includes("acme-v02.api.letsencrypt.org"))
-                  .map((i) => (
-                    <SelectItem key={i.id} value={i.id}>
-                      {i.name}
-                    </SelectItem>
-                  ))}
-              </SelectContent>
-            </Select>
+            <Combobox
+              aria-label="Issuer"
+              value={issuer}
+              onChange={(v) => v && setIssuer(v)}
+              options={[
+                { value: LE, label: "Let's Encrypt" },
+                ...rows
+                  .filter((i) => !isLetsEncryptDirectory(i.directory_url))
+                  .map((i) => ({ value: i.id, label: i.name })),
+              ]}
+              searchPlaceholder="Search issuers…"
+              emptyText="No issuers."
+            />
           </div>
           {isLE && (
             <div className="grid gap-1">
               <Label className="flex items-center gap-2">
                 Account email
                 <InfoTip>
-                  Let's Encrypt sends expiry warnings there. Used once, when
-                  the account is created.
+                  Let's Encrypt sends expiry warnings there. Used once, when the
+                  account is created.
                 </InfoTip>
               </Label>
               <Input
+                aria-label="Account email"
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -647,12 +672,17 @@ function AcmeDialog({
               value={challenge}
               onValueChange={(v) => setChallenge(v as "http-01" | "dns-01")}
             >
-              <SelectTrigger>
+              <SelectTrigger aria-label="Challenge">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="http-01">HTTP-01, answered by Danbyte</SelectItem>
-                <SelectItem value="dns-01" disabled={isLE || !chosen?.dns_provider}>
+                <SelectItem value="http-01">
+                  HTTP-01, answered by Danbyte
+                </SelectItem>
+                <SelectItem
+                  value="dns-01"
+                  disabled={isLE || !chosen?.dns_provider}
+                >
                   DNS-01
                   {isLE
                     ? " - add Let's Encrypt as an issuer with a DNS publisher for this"
@@ -665,11 +695,23 @@ function AcmeDialog({
           </div>
           <div className="grid gap-1">
             <Label>Names</Label>
-            <Input value={text} onChange={(e) => setText(e.target.value)} />
+            <Input
+              aria-label="Names"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+            />
             {hostIsIp && (
               <p className="text-xs text-muted-foreground">
-                A public CA signs DNS names, not addresses - put the site's
-                DNS name here.
+                A public CA signs DNS names, not addresses - put the site's DNS
+                name here.
+              </p>
+            )}
+            {unanswered.length > 0 && (
+              <p className="text-xs text-muted-foreground">
+                Not in ALLOWED_HOSTS: {unanswered.join(", ")}. The certificate
+                can still be issued, but the site will not open under{" "}
+                {unanswered.length === 1 ? "that name" : "those names"} until it
+                is added.
               </p>
             )}
           </div>
@@ -681,7 +723,10 @@ function AcmeDialog({
           <Button
             onClick={() => m.mutate()}
             disabled={
-              m.isPending || !secretStore || !text.trim() || (isLE && !email.includes("@"))
+              m.isPending ||
+              !secretStore ||
+              !text.trim() ||
+              (isLE && !email.includes("@"))
             }
           >
             {m.isPending ? "Opening…" : "Order"}

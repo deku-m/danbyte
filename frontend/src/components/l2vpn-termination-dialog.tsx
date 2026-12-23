@@ -11,6 +11,7 @@ import {
   type VLANOption,
   type VMInterface,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import {
   Dialog,
   DialogContent,
@@ -19,12 +20,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
-import {
-  Field,
-  FormCombobox,
-  FormSelect,
-  useFieldErrors,
-} from "@/components/forms"
+import { Field, FormCombobox, useFieldErrors } from "@/components/forms"
 import { DevicePicker } from "@/components/device-picker"
 import { cn } from "@/lib/utils"
 
@@ -74,7 +70,7 @@ export function L2vpnTerminationDialog({
 
   const vlans = useQuery({
     queryKey: ["vlans-picker"],
-    queryFn: () => api<Paginated<VLANOption>>("/api/vlans/"),
+    queryFn: () => apiAll<VLANOption>("/api/vlans/"),
     enabled: open && kind === "vlan",
     staleTime: 10 * 60_000,
   })
@@ -89,9 +85,7 @@ export function L2vpnTerminationDialog({
   const vms = useQuery({
     queryKey: ["vms-picker"],
     queryFn: () =>
-      api<Paginated<{ id: string; name: string }>>(
-        "/api/virtual-machines/?picker=1"
-      ),
+      apiAll<{ id: string; name: string }>("/api/virtual-machines/?picker=1"),
     enabled: open && kind === "vm",
     staleTime: 10 * 60_000,
   })
@@ -219,7 +213,7 @@ export function L2vpnTerminationDialog({
                   setInterfaceId(null)
                 }}
               />
-              <FormSelect
+              <FormCombobox
                 label="Interface"
                 value={interfaceId}
                 onChange={setInterfaceId}
@@ -228,6 +222,8 @@ export function L2vpnTerminationDialog({
                   value: i.id,
                   label: i.name,
                 }))}
+                searchPlaceholder="Search interfaces…"
+                emptyText="No interfaces."
               />
             </div>
           )}
@@ -249,7 +245,7 @@ export function L2vpnTerminationDialog({
                   label: v.name,
                 }))}
               />
-              <FormSelect
+              <FormCombobox
                 label="VM interface"
                 value={vmInterfaceId}
                 onChange={setVmInterfaceId}
@@ -258,6 +254,8 @@ export function L2vpnTerminationDialog({
                   value: i.id,
                   label: i.name,
                 }))}
+                searchPlaceholder="Search interfaces…"
+                emptyText="No interfaces."
               />
             </div>
           )}

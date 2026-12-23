@@ -63,8 +63,8 @@ class PrefixListTests(_Base):
 
 class PrefixListScaleTests(_Base):
     """A page of prefixes must not pay for every prefix in the tenant: no
-    grouping, no per-row containment scan in SQL, and a plain COUNT for the
-    paginator (#337)."""
+    grouping, a containment count for the page's rows alone (#533), and a
+    plain COUNT for the paginator (#337)."""
 
     # The per-row scan the list used to run; the batched count must agree.
     SQL_DESCENDANTS = (
@@ -90,9 +90,12 @@ class PrefixListScaleTests(_Base):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["count"], 60)
         self.assertEqual(len(ctx.captured_queries), small)
+        scans = [q["sql"] for q in ctx.captured_queries if "<<=" in q["sql"]]
+        self.assertEqual(len(scans), 1, scans)
+        # Over the page's five rows, not a scan per prefix of the tenant.
+        self.assertIn("FROM unnest(", scans[0])
         for q in ctx.captured_queries:
             sql = q["sql"]
-            self.assertNotIn("<<=", sql, "no per-row containment scan in SQL")
             self.assertNotIn("COUNT(DISTINCT", sql)
             if 'AS "__count"' in sql and "api_prefix" in sql:
                 self.assertNotIn("GROUP BY", sql, "the paginator counts plain rows")
@@ -223,11 +226,15 @@ class RackListTests(_Base):
 
     def test_page_cost_is_flat_and_figures_match(self):
         from .models import Rack, Region
+        from .test_utils import status_for
 
         region = Region.objects.create(tenant=self.tenant, name="Nordics")
         site = Site.objects.create(tenant=self.tenant, name="HQ", region=region)
+        # Every rack with a status: the status is joined, not read per rack (#530).
+        statuses = [status_for(self.tenant), status_for(self.tenant, "planned")]
         for i in range(6):
-            r = Rack.objects.create(tenant=self.tenant, site=site, name=f"r{i}")
+            r = Rack.objects.create(
+                tenant=self.tenant, site=site, name=f"r{i}", status=statuses[i % 2])
             for k in range(8):
                 Device.objects.create(
                     tenant=self.tenant, name=f"d-{i}-{k}", site=site, rack=r, position=k + 1
@@ -241,6 +248,9 @@ class RackListTests(_Base):
         self.assertEqual(row["used_units"], 8)
         self.assertEqual(row["document_count"], 0)
         self.assertEqual(row["power"]["allocated_w"], 0)
+        self.assertEqual(
+            {r["name"]: r["status"]["slug"] for r in body["results"]},
+            {f"r{i}": ("active", "planned")[i % 2] for i in range(6)})
 
 
 class IpListTests(_Base):
@@ -280,6 +290,77 @@ class IpListTests(_Base):
         )
 
 
+class IpListDeepPageTests(_Base):
+    """The DHCP flags are computed for the page's rows only, after paging:
+    Postgres evaluates the select list for every row OFFSET skips, so a flag
+    in the paged query made page N cost N pages of EXISTS (#372)."""
+
+    DHCP_TABLES = ("integrations_dhcpreservation", "integrations_dhcplease",
+                   "integrations_dhcpscope", "integrations_dhcpexclusion")
+
+    def setUp(self):
+        from integrations.models import DhcpExclusion, DhcpLease, DhcpReservation, DhcpScope
+
+        super().setUp()
+        p = Prefix.objects.create(tenant=self.tenant, cidr="10.78.0.0/24")
+        self.ips = {
+            h: IPAddress.objects.create(tenant=self.tenant, ip_address=f"10.78.0.{h}", prefix=p)
+            for h in range(1, 31)
+        }
+        scope = DhcpScope.objects.create(
+            tenant=self.tenant, scope_id="10.78.0.0", name="Lab", prefix=p,
+            start_range="10.78.0.20", end_range="10.78.0.30",
+        )
+        DhcpExclusion.objects.create(
+            scope=scope, start_address="10.78.0.22", end_address="10.78.0.23"
+        )
+        DhcpReservation.objects.create(scope=scope, ip="10.78.0.25", ip_address=self.ips[25])
+        DhcpLease.objects.create(scope=scope, ip="10.78.0.27", ip_address=self.ips[27])
+
+    def _page(self, n):
+        url = f"/api/ips/?page_size=5&page={n}"
+        self.client.get(url)
+        with CaptureQueriesContext(connection) as ctx:
+            r = self.client.get(url)
+        self.assertEqual(r.status_code, 200, r.content)
+        return ctx.captured_queries, r.json()
+
+    def test_paged_query_carries_no_dhcp_subquery(self):
+        queries, _ = self._page(5)
+        paged = [q["sql"] for q in queries if "OFFSET" in q["sql"]
+                 and 'FROM "api_ipaddress"' in q["sql"]]
+        self.assertTrue(paged)
+        for sql in paged:
+            for table in self.DHCP_TABLES:
+                self.assertNotIn(table, sql)
+        # The flags come from one query keyed on the page's ids.
+        dhcp = [q["sql"] for q in queries if "integrations_dhcpreservation" in q["sql"]]
+        self.assertEqual(len(dhcp), 1)
+        self.assertIn(" IN (", dhcp[0])
+        self.assertNotIn("OFFSET", dhcp[0])
+
+    def test_deep_page_costs_what_the_first_costs(self):
+        first, _ = self._page(1)
+        deep, _ = self._page(6)
+        self.assertEqual(len(first), len(deep))
+
+    def test_states_on_a_deep_page(self):
+        state = {}
+        for n in range(1, 7):
+            _, body = self._page(n)
+            state.update({row["ip_address"]: row["dhcp"] for row in body["results"]})
+        self.assertEqual(len(state), 30)
+        self.assertIsNone(state["10.78.0.5"])
+        self.assertEqual(state["10.78.0.21"], "scope")
+        self.assertEqual(state["10.78.0.22"], "exclusion")
+        self.assertEqual(state["10.78.0.25"], "leased")
+        self.assertEqual(state["10.78.0.27"], "leased")
+
+    def test_detail_keeps_the_flag(self):
+        r = self.client.get(f"/api/ips/{self.ips[25].id}/")
+        self.assertEqual(r.json()["dhcp"], "leased")
+
+
 class IpListOrderIndexTests(_Base):
     """The list's default order within a tenant is served by an index, so a
     page reads its rows in order instead of sorting the whole tenant (#339)."""
@@ -309,7 +390,11 @@ class IpListOrderIndexTests(_Base):
             cur.execute("RESET enable_seqscan")
             cur.execute("RESET enable_sort")
         self.assertIn("ip_tenant_addr_idx", plan)
-        self.assertNotIn("Sort", plan)
+        # The id breaking address ties (#529) is sorted within each address
+        # the index already orders, never over the whole tenant.
+        self.assertNotRegex(plan, r"(^|->  )Sort  \(")
+        if "Incremental Sort" in plan:
+            self.assertRegex(plan, r"Presorted Key: (api_ipaddress\.)?ip_address")
 
 
 class VrfListTests(_Base):
@@ -347,6 +432,7 @@ class VirtualMachineListTests(_Base):
             Cluster,
             ClusterType,
             Region,
+            Status,
             VirtualMachineGroup,
         )
 
@@ -356,8 +442,14 @@ class VirtualMachineListTests(_Base):
         ctype = ClusterType.objects.create(
             tenant=self.tenant, name="Cloud Director", slug="cd"
         )
+        # The nested cluster renders its status (#427): every cluster on the
+        # page carries one, and a second cluster proves it is not cached.
+        up = Status.objects.create(tenant=self.tenant, name="Up", slug="up")
         cluster = Cluster.objects.create(
-            tenant=self.tenant, name="VDC", type=ctype
+            tenant=self.tenant, name="VDC", type=ctype, status=up
+        )
+        other = Cluster.objects.create(
+            tenant=self.tenant, name="VDC-2", type=ctype, status=up
         )
         groups = [
             VirtualMachineGroup.objects.create(
@@ -368,7 +460,8 @@ class VirtualMachineListTests(_Base):
         ]
         for i in range(20):
             VirtualMachine.objects.create(
-                tenant=self.tenant, name=f"vm-{i:02d}", cluster=cluster,
+                tenant=self.tenant, name=f"vm-{i:02d}",
+                cluster=cluster if i < 15 else other,
                 group=groups[i % 5], site=site if i % 2 else None,
             )
 
@@ -382,6 +475,9 @@ class VirtualMachineListTests(_Base):
         self.assertEqual(rows["vm-07"]["group"]["name"], "vapp-2")
         self.assertEqual(rows["vm-07"]["site"]["region"]["name"], "Nordics")
         self.assertIsNone(rows["vm-08"]["site"])
+        self.assertEqual(rows["vm-03"]["cluster"]["status"]["name"], "Up")
+        self.assertEqual(rows["vm-17"]["cluster"]["name"], "VDC-2")
+        self.assertEqual(rows["vm-17"]["cluster"]["status"]["name"], "Up")
 
 
 class DeviceListTests(_Base):
@@ -455,6 +551,72 @@ class DeviceListTests(_Base):
         self.assertEqual(rows["sw-04"]["interface_count"], 0)
         self.assertEqual(rows["sw-04"]["ip_count"], 0)
 
+    def test_next_end_of_life_costs_no_query(self):
+        """``lifecycle_next`` (#436) reads the type, the platform and its
+        mapping the list joins, and the coverage annotation: a page costs
+        exactly what it cost without the field, devices and VMs alike."""
+        from datetime import timedelta
+        from unittest import mock
+
+        from django.utils import timezone
+
+        from compliance.models import EolMapping, EolSettings
+
+        from .models import (
+            Cluster,
+            ClusterType,
+            DeviceType,
+            Manufacturer,
+            Platform,
+            SupportContract,
+            SupportCoverage,
+        )
+        from .serializers import DeviceSerializer, VirtualMachineSerializer
+
+        today = timezone.localdate()
+        EolSettings.objects.update_or_create(pk=1, defaults={"enabled": True})
+        dtype = DeviceType.objects.create(
+            tenant=self.tenant, name="T", release_date=today - timedelta(days=900),
+            end_of_support=today + timedelta(days=300))
+        plat = Platform.objects.create(tenant=self.tenant, name="P", slug="p")
+        EolMapping.objects.create(
+            tenant=self.tenant, platform=plat, source="endoflife_date", product="x",
+            cycle="1", eol_date=today + timedelta(days=60), synced_at=timezone.now())
+        ctype = ClusterType.objects.create(tenant=self.tenant, name="CT", slug="ct")
+        cluster = Cluster.objects.create(tenant=self.tenant, name="C", type=ctype)
+        mfr = Manufacturer.objects.create(tenant=self.tenant, name="M", slug="m")
+        contract = SupportContract.objects.create(
+            tenant=self.tenant, manufacturer=mfr, contract_number="K",
+            end_date=today + timedelta(days=30))
+        for i in range(12):
+            d = Device.objects.create(
+                tenant=self.tenant, name=f"d-{i:02d}", device_type=dtype,
+                platform=plat if i % 2 else None,
+                warranty_end=today + timedelta(days=10 + i) if i % 3 else None)
+            if i % 4 == 0:
+                SupportCoverage.objects.create(tenant=self.tenant, contract=contract, device=d)
+            VirtualMachine.objects.create(
+                tenant=self.tenant, name=f"vm-{i:02d}", cluster=cluster,
+                platform=plat if i % 2 else None)
+
+        for url, serializer in (("/api/devices/?page_size=12", DeviceSerializer),
+                                ("/api/virtual-machines/?page_size=12",
+                                 VirtualMachineSerializer)):
+            with_field, body = self._queries(url)
+            with mock.patch.object(serializer, "get_lifecycle_next", return_value=None):
+                without, _ = self._queries(url)
+            self.assertEqual(with_field, without, url)
+            nexts = [r["lifecycle_next"] for r in body["results"]]
+            self.assertTrue(any(nexts), url)
+        small, _ = self._queries("/api/devices/?page_size=4")
+        big, body = self._queries("/api/devices/?page_size=12")
+        self.assertEqual(small, big, "a bigger page must not cost more queries")
+        rows = {r["name"]: r["lifecycle_next"] for r in body["results"]}
+        self.assertEqual(rows["d-01"]["source"], "coverage")   # warranty in 11 days
+        self.assertEqual(rows["d-00"]["source"], "coverage")   # the contract, 30 days
+        self.assertEqual(rows["d-03"]["source"], "os")   # the mapping, 60 days
+        self.assertEqual(rows["d-06"]["source"], "hardware")   # nothing sooner
+
     def test_cabinet_and_rail_are_prefetched_not_joined(self):
         """Joined, the DIN cabinet and rail brought the list query back to 14
         LEFT JOINs and Postgres spent most of the request planning it (#288)."""
@@ -484,13 +646,18 @@ class DeviceListTests(_Base):
         self.assertIsNone(rows["d-04"]["din_rail"])
         with CaptureQueriesContext(connection) as ctx:
             self.client.get("/api/devices/?page_size=12")
-        page = [
+        # Paged by id first (#524): the page's ids, then those rows in full.
+        device_reads = [
             q["sql"] for q in ctx.captured_queries
-            if q["sql"].startswith('SELECT "api_device"') and " LIMIT " in q["sql"]
+            if q["sql"].startswith('SELECT "api_device"')
         ]
-        self.assertEqual(len(page), 1)
-        self.assertNotIn('JOIN "api_cabinet"', page[0])
-        self.assertNotIn('JOIN "api_dinrail"', page[0])
+        ids = [s for s in device_reads if s.startswith('SELECT "api_device"."id" AS "pk" ')]
+        rows = [s for s in device_reads if s not in ids and '"api_device"."id" IN (' in s]
+        self.assertEqual(len(ids), 1, ids)
+        self.assertEqual(len(rows), 1, rows)
+        for sql in (ids[0], rows[0]):
+            self.assertNotIn('JOIN "api_cabinet"', sql)
+            self.assertNotIn('JOIN "api_dinrail"', sql)
 
     def test_a_site_scoped_user_pays_one_permission_query_per_page(self):
         """A site-scoped grant always yields a Q, so the per-row lookup was
@@ -597,6 +764,7 @@ class InterfaceListTests(_Base):
             "id": str(ae.id), "name": "ae0",
             "device": {"id": str(sw3.id), "name": "sw-3"},
             "lag_protocol": "lacp", "lacp_mode": "active",
+            "lag_mode": "", "lag_hash_policy": "",
         })
         self.assertEqual(rows[("sw-3", "eth1")]["bridge"]["name"], "br0")
         self.assertEqual(rows[("sw-3", "eth3")]["parent"]["name"], "eth2")
@@ -612,6 +780,50 @@ class InterfaceListTests(_Base):
         ]
         self.assertEqual(len(page), 1)
         self.assertNotIn('JOIN "api_interface"', page[0])
+
+
+class ChoiceLabelTests(_Base):
+    """The choice labels on the interface and cable lists read the field's
+    choices once, not through ``get_<field>_display()`` per row (#447). The
+    label must be the same, a value outside the choices included, and a page
+    must not cost more queries for it."""
+
+    def test_labels_match_get_display(self):
+        from .models import Cable, CableTermination, Interface
+
+        site = Site.objects.create(tenant=self.tenant, name="HQ")
+        d = Device.objects.create(tenant=self.tenant, name="sw", site=site)
+        modes = ["access", "tagged", "", "legacy-mode"]
+        protocols = ["lacp", "static", "", "old"]
+        types = ["cat6", "smf-os2", "", "legacy-cable"]
+        ports = []
+        for i, (mode, proto) in enumerate(zip(modes * 2, protocols * 2, strict=True)):
+            ports.append(Interface.objects.create(
+                device=d, name=f"eth{i}", mode=mode, lag_protocol=proto,
+            ))
+        for i, ctype in enumerate(types):
+            c = Cable.objects.create(tenant=self.tenant, label=f"c{i}", type=ctype)
+            CableTermination.objects.create(cable=c, end="A", interface=ports[2 * i])
+            CableTermination.objects.create(cable=c, end="B", interface=ports[2 * i + 1])
+
+        small, _ = self._queries("/api/interfaces/?page_size=2")
+        big, body = self._queries("/api/interfaces/?page_size=8")
+        self.assertEqual(small, big)
+        rows = {r["name"]: r for r in body["results"]}
+        for port in ports:
+            row = rows[port.name]
+            self.assertEqual(row["mode_display"], port.get_mode_display())
+            self.assertEqual(row["lag_protocol_display"], port.get_lag_protocol_display())
+        self.assertEqual(rows["eth3"]["mode_display"], "legacy-mode")
+
+        small, _ = self._queries("/api/cables/?page_size=1")
+        big, body = self._queries("/api/cables/?page_size=4")
+        self.assertEqual(small, big)
+        rows = {r["label"]: r for r in body["results"]}
+        for c in Cable.objects.filter(tenant=self.tenant):
+            self.assertEqual(rows[c.label]["type_display"], c.get_type_display())
+        self.assertEqual(rows["c0"]["type_display"], Cable(type="cat6").get_type_display())
+        self.assertEqual(rows["c3"]["type_display"], "legacy-cable")
 
 
 class CircuitListTests(_Base):
@@ -652,3 +864,301 @@ class MacListTests(_Base):
             self.assertEqual(row["vendor"], vendor_of_object(obj), row["mac_address"])
         names = {(r["vendor"] or {}).get("name") for r in body["results"]}
         self.assertEqual(names, {"SanDisk", "Lab", "Hand-built", None})
+
+    def _learned(self, n, start=0, sw=None):
+        """MAC objects ``start``..``n-1``, each learned on its own port of a
+        switch in a site and location."""
+        from django.utils import timezone
+
+        from monitoring.models import MacSighting
+
+        from .models import Interface, Location, MACAddress
+
+        if sw is None:
+            site = Site.objects.create(tenant=self.tenant, name="HQ")
+            room = Location.objects.create(tenant=self.tenant, site=site, name="R1", slug="r1")
+            sw = Device.objects.create(tenant=self.tenant, name="sw1", site=site, location=room)
+        now = timezone.now()
+        for i in range(start, n):
+            mac = f"0c:00:00:00:01:{i:02x}"
+            port = Interface.objects.create(device=sw, name=f"Gi1/0/{i + 1}")
+            MACAddress.objects.create(tenant=self.tenant, mac_address=mac)
+            MacSighting.objects.create(
+                tenant=self.tenant, polled_device=sw, device=sw, interface=port,
+                port_key=f"gi1/0/{i + 1}", port_name=port.name, mac=mac,
+                first_seen=now, last_seen=now,
+            )
+        return sw
+
+    def test_location_is_resolved_once_per_page(self):
+        sw = self._learned(30)
+        small, _ = self._queries("/api/mac-addresses/?page_size=5")
+        big, body = self._queries("/api/mac-addresses/?page_size=30")
+        self.assertEqual(small, big, "a bigger page must not cost more queries (#344)")
+        for row in body["results"]:
+            loc = row["location"]
+            n = int(row["mac_address"].rsplit(":", 1)[1], 16) + 1
+            self.assertEqual(loc["device"]["id"], str(sw.id))
+            self.assertEqual(loc["port_name"], f"Gi1/0/{n}")
+            self.assertEqual((loc["site"]["name"], loc["location"]["name"]), ("HQ", "R1"))
+
+    def test_the_recorded_mac_list_costs_the_same_for_more_macs(self):
+        sw = self._learned(5)
+        few, _ = self._queries("/api/macs/")
+        self._learned(30, start=5, sw=sw)
+        many, body = self._queries("/api/macs/")
+        self.assertEqual(few, many, "the Location column must not cost a query per row (#344)")
+        self.assertEqual(len(body["results"]), 30)
+        self.assertTrue(all(r["location"]["device"]["name"] == "sw1" for r in body["results"]))
+
+
+class DeviceRackListTests(_Base):
+    """The elevations wall reads the devices of every rack it draws in one
+    request: ``?rack=`` takes comma-separated ids (#431)."""
+
+    def setUp(self):
+        super().setUp()
+        from .models import Rack
+
+        self.hq = Site.objects.create(tenant=self.tenant, name="HQ")
+        self.branch = Site.objects.create(tenant=self.tenant, name="Branch")
+        self.racks = []
+        for i in range(6):
+            site = self.hq if i % 2 == 0 else self.branch
+            r = Rack.objects.create(tenant=self.tenant, site=site, name=f"r{i}")
+            self.racks.append(r)
+            for k in range(3):
+                Device.objects.create(
+                    tenant=self.tenant, name=f"d-{i}-{k}", site=site, rack=r, position=k + 1
+                )
+        Device.objects.create(tenant=self.tenant, name="loose", site=self.hq)
+        org = Organization.objects.create(name="Other", slug="other")
+        other = Tenant.objects.create(org=org, name="Other", slug="other")
+        far = Site.objects.create(tenant=other, name="Far")
+        self.foreign = Rack.objects.create(tenant=other, site=far, name="theirs")
+        Device.objects.create(tenant=other, name="their-dev", site=far, rack=self.foreign)
+
+    def _url(self, racks):
+        return "/api/devices/?rack=" + ",".join(str(r.id) for r in racks)
+
+    def test_one_request_for_many_racks_costs_what_one_rack_costs(self):
+        one, body_one = self._queries(self._url(self.racks[:1]))
+        many, body = self._queries(self._url(self.racks))
+        self.assertEqual(one, many, "more racks must not cost more queries")
+        self.assertEqual({r["name"] for r in body_one["results"]}, {"d-0-0", "d-0-1", "d-0-2"})
+        self.assertEqual(len(body["results"]), 18)
+        self.assertEqual(
+            {r["rack"]["id"] for r in body["results"]}, {str(r.id) for r in self.racks}
+        )
+
+    def test_another_tenants_rack_lists_nothing(self):
+        _, body = self._queries(self._url([self.racks[0], self.foreign]))
+        names = {r["name"] for r in body["results"]}
+        self.assertEqual(names, {"d-0-0", "d-0-1", "d-0-2"})
+
+    def test_a_bad_id_is_a_400(self):
+        r = self.client.get("/api/devices/?rack=nope")
+        self.assertEqual(r.status_code, 400)
+
+    def test_a_site_scoped_reader_sees_only_their_site(self):
+        from auth_api.models import ObjectPermission, UserProfile
+
+        user = User.objects.create_user("scoped", password="x")
+        UserProfile.objects.create(user=user, role="custom").tenants.add(self.tenant)
+        view = ObjectPermission.objects.create(
+            name="see-hq", object_types=["device", "rack"], actions=["view"]
+        )
+        view.users.add(user)
+        view.tenants.add(self.tenant)
+        view.sites.set([self.hq])
+        self.client.force_login(user)
+        s = self.client.session
+        s["current_tenant_id"] = str(self.tenant.id)
+        s.save()
+        _, body = self._queries(self._url(self.racks))
+        self.assertEqual(
+            {r["rack"]["name"] for r in body["results"]}, {"r0", "r2", "r4"}
+        )
+
+
+class CatalogListTests(_Base):
+    """Catalog and component lists that ran a query or more per row (#444):
+    counts are annotated, related rows joined or prefetched. Each list costs
+    the same for a page of two as for a page of six."""
+
+    N = 6
+    LISTS = (
+        "tenants", "tenant-groups", "regions", "label-templates", "contacts",
+        "contact-groups", "contact-roles", "provider-networks", "virtual-chassis",
+        "manufacturers", "virtual-switches", "device-roles", "platform-groups",
+        "platforms", "nat-rules", "service-templates", "front-ports", "aux-ports",
+        "module-types", "floor-tile-types", "floor-plans", "custom-fields",
+        "custom-field-groups", "route-targets", "groups",
+    )
+
+    def setUp(self):
+        from django.contrib.auth.models import Group
+
+        from core.models import TenantGroup
+        from customization.models import CustomField, CustomFieldGroup
+
+        from . import models as m
+
+        super().setUp()
+        t, org = self.tenant, self.tenant.org
+        site = Site.objects.create(tenant=t, name="HQ")
+        mf = m.Manufacturer.objects.create(tenant=t, name="mf", slug="mf")
+        role = m.DeviceRole.objects.create(tenant=t, name="role", slug="role")
+        dt = m.DeviceType.objects.create(tenant=t, manufacturer=mf, model="dt")
+        panel = Device.objects.create(tenant=t, name="panel", site=site, role=role, device_type=dt)
+        vrf = m.VRF.objects.create(tenant=t, name="v")
+        tg = TenantGroup.objects.create(org=org, name="tg", slug="tg")
+        reg = m.Region.objects.create(tenant=t, name="reg", slug="reg")
+        cg = m.ContactGroup.objects.create(tenant=t, name="cg", slug="cg")
+        pg = m.PlatformGroup.objects.create(tenant=t, name="pg", slug="pg")
+        prov = m.Provider.objects.create(tenant=t, name="p", slug="p")
+        loc = m.Location.objects.create(tenant=t, name="L", slug="l", site=site)
+        cfg = CustomFieldGroup.objects.create(tenant=t, name="cfg", slug="cfg")
+        crole = m.ContactRole.objects.create(tenant=t, name="cr", slug="cr")
+        ops = Group.objects.create(name="ops")
+        for i in range(self.N):
+            Tenant.objects.create(org=org, name=f"t{i}", slug=f"t{i}", group=tg)
+            TenantGroup.objects.create(org=org, name=f"tg{i}", slug=f"tg{i}", parent=tg)
+            r = m.Region.objects.create(tenant=t, name=f"r{i}", slug=f"r{i}", parent=reg)
+            Site.objects.create(tenant=t, name=f"s{i}", region=r)
+            lt = m.LabelTemplate.objects.create(tenant=t, name=f"lt{i}", object_type="device")
+            lt.device_types.add(dt)
+            lt.roles.add(role)
+            c = m.Contact.objects.create(tenant=t, name=f"c{i}", group=cg)
+            m.ContactAssignment.objects.create(
+                tenant=t, contact=c, role=crole, object_type="site", object_id=site.id
+            )
+            m.ContactGroup.objects.create(tenant=t, name=f"cg{i}", slug=f"cg{i}", parent=cg)
+            m.ContactRole.objects.create(tenant=t, name=f"cr{i}", slug=f"cr{i}")
+            m.ProviderNetwork.objects.create(tenant=t, provider=prov, name=f"pn{i}")
+            vc = m.VirtualChassis.objects.create(tenant=t, name=f"vc{i}")
+            vc.master = Device.objects.create(
+                tenant=t, name=f"vcm{i}", site=site, virtual_chassis=vc, vc_position=1
+            )
+            vc.save()
+            m.Manufacturer.objects.create(
+                tenant=t, name=f"mf{i}", slug=f"mf{i}", owning_site=site
+            )
+            m.VirtualSwitch.objects.create(tenant=t, name=f"vs{i}")
+            m.DeviceRole.objects.create(tenant=t, name=f"role{i}", slug=f"role{i}")
+            m.PlatformGroup.objects.create(tenant=t, name=f"pg{i}", slug=f"pg{i}", parent=pg)
+            m.Platform.objects.create(
+                tenant=t, name=f"pl{i}", slug=f"pl{i}", manufacturer=mf, group=pg
+            )
+            vlan = VLAN.objects.create(tenant=t, site=site, vlan_id=100 + i, name=f"vl{i}")
+            px = Prefix.objects.create(
+                tenant=t, cidr=f"10.9.{i}.0/24", vrf=vrf, site=site, vlan=vlan
+            )
+            m.NATRule.objects.create(tenant=t, name=f"nat{i}", source_prefix=px, device=panel)
+            m.ServiceTemplate.objects.create(tenant=t, name=f"st{i}", slug=f"st{i}")
+            rear = m.RearPort.objects.create(device=panel, name=f"rp{i}")
+            m.FrontPort.objects.create(device=panel, name=f"fp{i}", rear_port=rear)
+            m.AuxPort.objects.create(device=panel, name=f"aux{i}")
+            m.ModuleType.objects.create(tenant=t, name=f"mt{i}", manufacturer=mf)
+            m.FloorTileType.objects.create(tenant=t, name=f"ftt{i}", slug=f"ftt{i}")
+            m.FloorPlan.objects.create(tenant=t, location=loc, name=f"fp{i}")
+            CustomField.objects.create(
+                tenant=t, key=f"k{i}", label=f"K{i}", group=cfg, owning_site=site
+            )
+            CustomFieldGroup.objects.create(
+                tenant=t, name=f"cfg{i}", slug=f"cfg{i}", owning_site=site
+            )
+            m.RouteTarget.objects.create(tenant=t, name=f"65000:{i}", owning_site=site)
+            Group.objects.create(name=f"g{i}")
+        User.objects.get(username="admin").groups.add(ops)
+
+    def test_page_cost_is_flat(self):
+        for name in self.LISTS:
+            with self.subTest(name):
+                small, _ = self._queries(f"/api/{name}/?page_size=2")
+                big, body = self._queries(f"/api/{name}/?page_size={self.N}")
+                self.assertEqual(len(body["results"]), self.N)
+                self.assertEqual(small, big, f"{name}: a bigger page costs more queries")
+
+    def _rows(self, name, key="name"):
+        _, body = self._queries(f"/api/{name}/?page_size=500")
+        return {r[key]: r for r in body["results"]}
+
+    def test_annotated_counts_match(self):
+        tenant = self._rows("tenants")["Acme"]
+        self.assertEqual(
+            (tenant["site_count"], tenant["prefix_count"], tenant["vlan_count"],
+             tenant["ip_count"]),
+            (self.N + 1, self.N, self.N, 0),
+        )
+        group = self._rows("tenant-groups")["tg"]
+        self.assertEqual((group["tenant_count"], group["child_count"]), (self.N, self.N))
+        regions = self._rows("regions")
+        self.assertEqual(regions["reg"]["child_count"], self.N)
+        self.assertEqual(regions["r0"]["site_count"], 1)
+        self.assertEqual(self._rows("contacts")["c0"]["assignment_count"], 1)
+        self.assertEqual(self._rows("contact-roles")["cr"]["assignment_count"], self.N)
+        self.assertEqual(self._rows("contact-groups")["cg"]["child_count"], self.N)
+        self.assertEqual(self._rows("platform-groups")["pg"]["child_count"], self.N)
+        self.assertEqual(self._rows("device-roles")["role"]["device_count"], 1)
+        self.assertEqual(self._rows("groups")["ops"]["user_count"], 1)
+        self.assertEqual(self._rows("module-types")["mt0"]["interface_template_count"], 0)
+
+    def test_related_rows_read_the_same(self):
+        vc = self._rows("virtual-chassis")["vc0"]
+        self.assertEqual(vc["member_count"], 1)
+        self.assertEqual([d["name"] for d in vc["members"]], ["vcm0"])
+        lt = self._rows("label-templates")["lt0"]
+        self.assertEqual([d["name"] for d in lt["device_types_detail"]], ["dt"])
+        self.assertEqual([r["name"] for r in lt["roles_detail"]], ["role"])
+        self.assertEqual(self._rows("manufacturers")["mf0"]["owning_site"]["name"], "HQ")
+        self.assertEqual(self._rows("nat-rules")["nat0"]["source_prefix"]["vlan"]["name"], "vl0")
+
+
+class StatusJoinTests(_Base):
+    """Every list whose rows show a status joins it (#530): a status read per
+    row cost one query per rack, and would on any other list too."""
+
+    def test_every_list_with_a_status_selects_it(self):
+        from django.urls import get_resolver
+        from rest_framework.request import Request
+        from rest_framework.test import APIRequestFactory
+
+        from .serializers import StatusSerializerMixin
+
+        admin = User.objects.get(username="admin")
+        factory = APIRequestFactory()
+        seen, missing = set(), []
+
+        def visit(patterns):
+            for p in patterns:
+                if hasattr(p, "url_patterns"):
+                    visit(p.url_patterns)
+                    continue
+                cb = getattr(p, "callback", None)
+                cls = getattr(cb, "cls", None)
+                actions = getattr(cb, "actions", None) or {}
+                if cls is None or actions.get("get") != "list" or cls in seen:
+                    continue
+                seen.add(cls)
+                ser = getattr(cls, "serializer_class", None)
+                if not (isinstance(ser, type) and issubclass(ser, StatusSerializerMixin)):
+                    continue
+                django_req = factory.get("/")
+                django_req.user = admin
+                django_req.session = self.client.session
+                view = cls(action="list", request=None, format_kwarg=None, kwargs={}, args=())
+                view.request = Request(django_req)
+                view.request.user = admin
+                if view.get_serializer_class() is not ser:
+                    continue
+                qs = view.get_queryset()
+                sr = qs.query.select_related
+                prefetched = {str(getattr(x, "prefetch_to", x)) for x in qs._prefetch_related_lookups}
+                if not (sr is True or (isinstance(sr, dict) and "status" in sr)
+                        or "status" in prefetched):
+                    missing.append(f"{cls.__module__}.{cls.__name__}")
+
+        visit(get_resolver().url_patterns)
+        self.assertGreater(len(seen), 10)
+        self.assertEqual(sorted(missing), [])

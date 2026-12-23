@@ -6,11 +6,18 @@ glue over this).
 """
 from __future__ import annotations
 
+import os
+import socket
+from unittest import mock
+
+import requests
 from django.contrib.auth.models import Group, User
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
 
 from core.models import Organization, Tenant
+from core.ssrf import _allowlist
 
+from . import saml, sso
 from .models import IdentityProvider, SsoGroupMapping, UserProfile
 from .sso import SsoError, resolve_user
 
@@ -163,6 +170,7 @@ class SsoSuperuserGrantTests(TestCase):
 
     def _claims(self, groups):
         return {
+            "sub": "root-ish-sub",
             "preferred_username": "root-ish",
             "email": "root@example.com",
             "groups": groups,
@@ -187,6 +195,262 @@ class SsoSuperuserGrantTests(TestCase):
         self.provider.save(update_fields=["tenant"])
         user = resolve_user(self.provider, self._claims(["DanbyteAdmins"]))
         self.assertFalse(user.is_superuser)
+
+
+class SsoAccountLinkingGuardTests(TestCase):
+    """Linking an existing account by username/email must never hand out an
+    account bound to another provider, a superuser/staff/Admin account, or -
+    through a tenant-scoped provider - anything beyond that tenant."""
+
+    def setUp(self):
+        org = Organization.objects.create(name="O", slug="o")
+        self.msp = Tenant.objects.create(org=org, name="MSP", slug="msp")
+        self.cust = Tenant.objects.create(org=org, name="Customer", slug="cust")
+        self.corp = IdentityProvider.objects.create(
+            name="Corp IdP", slug="corp", protocol="oidc", tenant=None,
+        )
+        self.cust_idp = IdentityProvider.objects.create(
+            name="Customer IdP", slug="cust", protocol="oidc", tenant=self.cust,
+        )
+
+    def _sso_user(self, name, provider, subject, superuser=False):
+        u = User.objects.create_user(name, f"{name}@corp.example")
+        u.set_unusable_password()
+        u.is_superuser = superuser
+        u.is_staff = superuser
+        u.save()
+        UserProfile.objects.create(
+            user=u, auth_source="sso", sso_provider=provider, sso_subject=subject
+        )
+        return u
+
+    def _unbound(self, name, tenants=(), **profile):
+        u = User.objects.create_user(name, f"{name}@corp.example")
+        u.set_unusable_password()
+        u.save()
+        prof = UserProfile.objects.create(user=u, **profile)
+        prof.tenants.set(tenants)
+        return u
+
+    def _assert_binding(self, user, provider, subject):
+        prof = UserProfile.objects.get(user=user)
+        self.assertEqual(prof.sso_provider_id, provider.id if provider else None)
+        self.assertEqual(prof.sso_subject, subject)
+
+    def test_tenant_provider_cannot_take_over_superuser_of_other_provider(self):
+        boss = self._sso_user("boss", self.corp, "corp-sub-boss", superuser=True)
+        claims = {
+            "sub": "customer-sub-mallory", "preferred_username": "boss",
+            "email": "mallory@customer.example",
+        }
+        with self.assertRaises(SsoError):
+            resolve_user(self.cust_idp, claims)
+        self._assert_binding(boss, self.corp, "corp-sub-boss")
+
+    def test_other_deployment_provider_cannot_take_over_bound_account(self):
+        other = IdentityProvider.objects.create(name="Other", slug="other", protocol="oidc")
+        u = self._sso_user("ann", self.corp, "corp-sub-ann")
+        with self.assertRaises(SsoError):
+            resolve_user(other, {"sub": "x", "preferred_username": "ann"})
+        with self.assertRaises(SsoError):
+            resolve_user(other, {
+                "sub": "y", "preferred_username": "zz", "email": "ann@corp.example",
+                "email_verified": True,
+            })
+        self._assert_binding(u, self.corp, "corp-sub-ann")
+
+    def test_bound_account_still_signs_in_with_its_own_identity(self):
+        u = self._sso_user("ann", self.corp, "corp-sub-ann")
+        got = resolve_user(self.corp, {"sub": "corp-sub-ann", "preferred_username": "ann"})
+        self.assertEqual(got.pk, u.pk)
+
+    def test_tenant_provider_cannot_link_unbound_account_outside_its_tenant(self):
+        # No tenant at all (e.g. a fresh LDAP/admin-created account) and an
+        # account of another tenant are both refused.
+        ops = self._unbound("ops")
+        msp_user = self._unbound("tech", tenants=[self.msp])
+        both = self._unbound("both", tenants=[self.cust, self.msp])
+        for u in (ops, msp_user, both):
+            with self.assertRaises(SsoError):
+                resolve_user(self.cust_idp, {"sub": f"c-{u.username}",
+                                             "preferred_username": u.username})
+            self._assert_binding(u, None, "")
+
+    def test_tenant_provider_cannot_link_ldap_account_of_its_tenant(self):
+        u = self._unbound("dir", tenants=[self.cust], auth_source="ldap")
+        with self.assertRaises(SsoError):
+            resolve_user(self.cust_idp, {"sub": "c-dir", "preferred_username": "dir"})
+        self._assert_binding(u, None, "")
+
+    def test_tenant_provider_cannot_link_member_of_unscoped_group(self):
+        u = self._unbound("grp", tenants=[self.cust])
+        from .models import ObjectPermission
+
+        g = Group.objects.create(name="Everywhere")
+        perm = ObjectPermission.objects.create(name="all", enabled=True)
+        perm.groups.add(g)
+        u.groups.add(g)
+        with self.assertRaises(SsoError):
+            resolve_user(self.cust_idp, {"sub": "c-grp", "preferred_username": "grp"})
+
+    def test_tenant_provider_links_precreated_account_of_its_tenant(self):
+        u = self._unbound("cara", tenants=[self.cust])
+        got = resolve_user(self.cust_idp, {"sub": "c-cara", "preferred_username": "cara"})
+        self.assertEqual(got.pk, u.pk)
+        self._assert_binding(u, self.cust_idp, "c-cara")
+
+    def test_privileged_accounts_are_never_auto_linked(self):
+        su = self._unbound("root1")
+        su.is_superuser = True
+        su.save()
+        staff = self._unbound("staff1")
+        staff.is_staff = True
+        staff.save()
+        admin_role = self._unbound("adm1", role="admin")
+        for u in (su, staff, admin_role):
+            for provider in (self.corp, self.cust_idp):
+                with self.assertRaises(SsoError):
+                    resolve_user(provider, {"sub": f"s-{u.username}",
+                                            "preferred_username": u.username})
+            self._assert_binding(u, None, "")
+
+    def test_tenant_provider_never_signs_in_privileged_bound_account(self):
+        u = self._sso_user("promoted", self.cust_idp, "c-promoted")
+        u.is_superuser = True
+        u.save()
+        with self.assertRaises(SsoError):
+            resolve_user(self.cust_idp, {"sub": "c-promoted",
+                                         "preferred_username": "promoted"})
+
+    def test_deployment_provider_signs_in_bound_superuser(self):
+        boss = self._sso_user("boss", self.corp, "corp-sub-boss", superuser=True)
+        got = resolve_user(self.corp, {"sub": "corp-sub-boss", "preferred_username": "boss"})
+        self.assertEqual(got.pk, boss.pk)
+
+    def test_deployment_provider_links_ordinary_unbound_account(self):
+        u = self._unbound("plain")
+        got = resolve_user(self.corp, {"sub": "corp-plain", "preferred_username": "plain"})
+        self.assertEqual(got.pk, u.pk)
+
+    def test_orphaned_binding_relinks_only_via_deployment_provider(self):
+        old = IdentityProvider.objects.create(name="Old", slug="old", protocol="oidc")
+        u = self._sso_user("mover", old, "old-sub")
+        old.delete()  # SET_NULL leaves the subject behind
+        with self.assertRaises(SsoError):
+            resolve_user(self.cust_idp, {"sub": "c-mover", "preferred_username": "mover"})
+        got = resolve_user(self.corp, {"sub": "corp-mover", "preferred_username": "mover"})
+        self.assertEqual(got.pk, u.pk)
+        self._assert_binding(u, self.corp, "corp-mover")
+
+
+class SsoViewLinkingGuardTests(TestCase):
+    """The OIDC callback and SAML ACS refuse the takeover and log nobody in."""
+
+    def setUp(self):
+        org = Organization.objects.create(name="O", slug="o")
+        cust = Tenant.objects.create(org=org, name="Customer", slug="cust")
+        corp = IdentityProvider.objects.create(name="Corp", slug="corp", protocol="oidc")
+        IdentityProvider.objects.create(
+            name="Cust OIDC", slug="cust-oidc", protocol="oidc", tenant=cust, enabled=True,
+        )
+        IdentityProvider.objects.create(
+            name="Cust SAML", slug="cust-saml", protocol="saml", tenant=cust, enabled=True,
+        )
+        boss = User.objects.create_user("boss", "boss@corp.example")
+        boss.set_unusable_password()
+        boss.is_superuser = boss.is_staff = True
+        boss.save()
+        UserProfile.objects.create(user=boss, sso_provider=corp, sso_subject="corp-sub")
+        self.claims = {"sub": "mallory", "nameid": "mallory", "preferred_username": "boss",
+                       "email": "boss@corp.example", "email_verified": True}
+
+    def _assert_refused(self, r):
+        self.assertEqual(r.status_code, 302)
+        self.assertIn("sso_error=", r["Location"])
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+    def test_oidc_callback_refuses_takeover(self):
+        s = self.client.session
+        s.update({"sso_state": "st", "sso_nonce": "n", "sso_verifier": "v",
+                  "sso_slug": "cust-oidc"})
+        s.save()
+        with mock.patch("auth_api.sso_api.exchange_code", return_value=self.claims) as ex:
+            r = self.client.get("/api/auth/sso/cust-oidc/callback/?code=c&state=st")
+        self._assert_refused(r)
+        ex.assert_called_once()
+
+    def test_saml_acs_refuses_takeover(self):
+        with mock.patch("auth_api.saml.parse_and_validate", return_value=self.claims):
+            r = self.client.post("/api/auth/sso/cust-saml/acs/", {"SAMLResponse": "x"})
+        self._assert_refused(r)
+
+
+class OidcPkceTests(TestCase):
+    """The authorization-code flow sends an S256 PKCE challenge and its verifier."""
+
+    DISCOVERY = {
+        "authorization_endpoint": "https://idp.example/auth",
+        "token_endpoint": "https://idp.example/token",
+        "jwks_uri": "https://idp.example/jwks",
+    }
+
+    def setUp(self):
+        self.provider = IdentityProvider.objects.create(
+            name="Corp", slug="corp", protocol="oidc", enabled=True,
+            oidc_issuer="https://idp.example", oidc_client_id="danbyte",
+        )
+
+    def _start(self):
+        with mock.patch("auth_api.sso.discover", return_value=self.DISCOVERY):
+            r = self.client.get("/api/auth/sso/corp/login/")
+        self.assertEqual(r.status_code, 302)
+        from urllib.parse import parse_qs, urlparse
+
+        return {k: v[0] for k, v in parse_qs(urlparse(r["Location"]).query).items()}
+
+    def test_authorize_url_carries_an_s256_challenge_of_the_session_verifier(self):
+        import base64
+        import hashlib
+
+        params = self._start()
+        verifier = self.client.session["sso_verifier"]
+        self.assertGreaterEqual(len(verifier), 43)
+        self.assertLessEqual(len(verifier), 128)
+        expected = base64.urlsafe_b64encode(
+            hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        self.assertEqual(params["code_challenge_method"], "S256")
+        self.assertEqual(params["code_challenge"], expected)
+
+    def test_each_sign_in_gets_a_new_verifier(self):
+        first = self._start()["code_challenge"]
+        self.assertNotEqual(first, self._start()["code_challenge"])
+
+    def test_callback_sends_the_session_verifier_and_clears_it(self):
+        state = self._start()["state"]
+        verifier = self.client.session["sso_verifier"]
+        with mock.patch("auth_api.sso_api.exchange_code", side_effect=SsoError("x")) as ex:
+            self.client.get(f"/api/auth/sso/corp/callback/?code=c&state={state}")
+        self.assertEqual(ex.call_args.args[4], verifier)
+
+    def test_callback_without_a_verifier_is_refused_before_the_exchange(self):
+        state = self._start()["state"]
+        s = self.client.session
+        del s["sso_verifier"]
+        s.save()
+        with mock.patch("auth_api.sso_api.exchange_code") as ex:
+            r = self.client.get(f"/api/auth/sso/corp/callback/?code=c&state={state}")
+        self.assertIn("sso_error=", r["Location"])
+        ex.assert_not_called()
+
+    def test_token_exchange_posts_the_verifier(self):
+        from auth_api.sso import exchange_code
+
+        resp = mock.Mock(status_code=400)
+        with mock.patch("auth_api.sso.discover", return_value=self.DISCOVERY), \
+                mock.patch("auth_api.sso.requests.post", return_value=resp) as post:
+            with self.assertRaises(SsoError):
+                exchange_code(self.provider, "c", "https://x/cb", "n", "the-verifier")
+        self.assertEqual(post.call_args.kwargs["data"]["code_verifier"], "the-verifier")
 
 
 class SsoUserEditTests(TestCase):
@@ -296,3 +560,73 @@ class SsoProviderListTests(TestCase):
         self.assertEqual(slugs, {"global", "scoped"})
         # Nothing about the tenant is exposed to an anonymous caller.
         self.assertNotIn("tenant", body["providers"][0])
+
+
+def _resolves_to(ip):
+    return mock.patch(
+        "core.ssrf.socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443))],
+    )
+
+
+class IdpPrivateAddressWarningTests(SimpleTestCase):
+    """IdP URLs are set by a deployment admin, so a private or loopback
+    address stays allowed, but it is logged (#321)."""
+
+    def setUp(self):
+        sso._discovery_cache.clear()
+        saml._metadata_cache.clear()
+        _allowlist.cache_clear()
+        db_allowlist = mock.patch("core.ssrf._db_allowlist", return_value=())
+        db_allowlist.start()
+        self.addCleanup(db_allowlist.stop)
+        self.addCleanup(_allowlist.cache_clear)
+
+    def _discover(self, ip):
+        doc = {
+            "issuer": "https://idp.example", "token_endpoint": "https://idp.example/token",
+            "jwks_uri": "https://idp.example/jwks",
+        }
+        fake = mock.Mock(status_code=200, json=mock.Mock(return_value=doc))
+        with _resolves_to(ip), mock.patch.object(sso.requests, "get", return_value=fake) as get:
+            self.assertEqual(sso.discover("https://idp.example"), doc)
+        get.assert_called_once()  # still fetched
+
+    def test_private_oidc_issuer_is_allowed_and_logged(self):
+        with self.assertLogs("danbyte.sso", "WARNING") as logs:
+            self._discover("10.0.0.7")
+        text = "\n".join(logs.output)
+        self.assertIn(
+            "OIDC issuer idp.example resolves to a non-public address (10.0.0.7)", text
+        )
+        self.assertIn("OIDC token_endpoint", text)
+        self.assertIn("OIDC jwks_uri", text)
+
+    def test_public_oidc_issuer_is_not_logged(self):
+        with self.assertNoLogs("danbyte.sso", "WARNING"):
+            self._discover("93.184.216.34")
+
+    def test_allowlisted_address_is_not_logged(self):
+        with mock.patch.dict(os.environ, {"DANBYTE_SSRF_ALLOWLIST": "10.0.0.0/8"}):
+            _allowlist.cache_clear()
+            with self.assertNoLogs("danbyte.sso", "WARNING"):
+                self._discover("10.0.0.7")
+
+    def test_unresolvable_issuer_is_left_to_the_request(self):
+        with mock.patch("core.ssrf.socket.getaddrinfo", side_effect=socket.gaierror("nx")), \
+                mock.patch.object(sso.requests, "get",
+                                  side_effect=requests.ConnectionError("nx")), \
+                self.assertNoLogs("danbyte.sso", "WARNING"), \
+                self.assertRaises(SsoError):
+            sso.discover("https://idp.example")
+
+    def test_loopback_saml_metadata_is_allowed_and_logged(self):
+        fake = mock.Mock(content=b"<not-metadata/>")
+        with _resolves_to("127.0.0.1"), \
+                mock.patch.object(saml.requests, "get", return_value=fake) as get, \
+                self.assertLogs("danbyte.sso", "WARNING") as logs, \
+                self.assertRaises(saml.SamlError):
+            saml.fetch_idp_metadata("https://idp.local/metadata", use_cache=False)
+        get.assert_called_once()
+        self.assertIn("SAML IdP metadata URL idp.local", logs.output[0])
+        self.assertIn("127.0.0.1", logs.output[0])

@@ -37,6 +37,31 @@ what* and Danbyte decides *what that means*.
 A JIT-created account is granted access to the provider's **tenant** (or the
 provider's *default tenant* when it's deployment-wide).
 
+### Linking an existing account
+
+After its first sign-in an account is bound to that provider and the IdP's
+subject, and later sign-ins match by that binding only. On a first sign-in
+Danbyte may instead link an account an admin already created (by username, or
+by email when the IdP marks it verified) - but only when that is safe. It
+refuses, and nobody is signed in, when the account:
+
+- has a local password (an admin must link it deliberately);
+- is already bound to another provider, or to another subject at this one;
+- is a superuser, staff, or **Admin**-role account - through any provider;
+- for a **tenant-scoped** provider: isn't an account of that tenant alone -
+  its tenants must be exactly the provider's tenant, its groups and grants
+  narrowed to it, and it must not be a directory (LDAP) account.
+
+A tenant-scoped provider also never signs in a superuser, staff, or
+Admin-role account, even one it is bound to: those reach every tenant.
+
+To give an existing administrator SSO, create the account without
+administrator rights (or take them away), let the person sign in through the
+deployment-wide provider once, then grant them - or let a superuser group
+mapping grant superuser. When you replace a provider, delete the old one:
+accounts bound to a deleted provider can be linked again by a deployment-wide
+provider (never a tenant-scoped one).
+
 ## Add an OIDC provider (example: Microsoft Entra ID)
 
 **In Entra → App registrations → New registration:**
@@ -112,7 +137,10 @@ mapping as OIDC. There are two ways to point Danbyte at the IdP:
   from it on save - and re-reads them hourly, so the login keeps working when the
   IdP rotates its signing certificate. The fetch goes **directly to the IdP**
   (same trust tier as the OIDC issuer / LDAP / Vault address); for a cloud IdP it
-  needs internet, for an on-prem IdP it only needs the LAN.
+  needs internet, for an on-prem IdP it only needs the LAN. A metadata URL or
+  OIDC issuer on a private or loopback address is allowed and logged as a
+  warning; add the address to the outbound allowlist to silence it (see
+  [Outbound requests](../reference/settings.md#outbound-requests-ssrf-guard)).
 - **Manual**: supply the IdP's **entity ID**, **SSO URL**, and **signing
   certificate** (PEM or base64) by hand. Use this on fully offline installs, or
   any time you'd rather not fetch. The X.509 field accepts several concatenated
@@ -177,9 +205,18 @@ LDAP, so AD accounts sign in via Keycloak:
 - **Account binding is by the IdP's stable subject** (OIDC `sub` / SAML
   `NameID`), never a mutable email. An existing local account that already has a
   password is never silently taken over by an SSO assertion - an administrator
-  must link it deliberately. An unverified email never links an account.
-- The OIDC flow uses `state` + `nonce` and validates the ID token against the
+  must link it deliberately. An unverified email never links an account, and an
+  account bound to one provider is never linked by another (see
+  [Linking an existing account](#linking-an-existing-account)).
+- **MFA is the identity provider's job.** An SSO sign-in doesn't ask for
+  Danbyte's own second factor, even when the account has an authenticator or
+  requires two-factor - enforce MFA at the IdP.
+- The OIDC flow uses `state`, `nonce` and PKCE with S256 (RFC 7636), so an
+  IdP client that requires PKCE works, and validates the ID token against the
   provider's JWKS (issuer, audience, `azp` when multi-audience, nonce, expiry).
+  A token or JWKS Danbyte cannot use (a key of another type than the token's
+  algorithm, a JWKS that is not a JSON object) ends in the SSO error on the
+  login page. Without a `kid`, the one signing key of the token's type is used.
 - **SAML is SP-initiated and replay-safe:** every login is started from Danbyte,
   and each response must carry an `InResponseTo` for a request Danbyte issued and
   hasn't already consumed (tracked in the database, since the IdP's cross-site
@@ -187,7 +224,8 @@ LDAP, so AD accounts sign in via Keycloak:
   are rejected. The assertion signature, issuer, audience (this SP), recipient
   (this ACS), and validity window are all mandatory.
 - The client secret is stored encrypted at rest and never returned by the API.
-- Tenant-scoped providers aren't advertised on the public login page, and a
-  tenant provider can only map (or default to) groups narrowed to its tenant.
+- A tenant provider can only map (or default to) groups narrowed to its
+  tenant, can't grant superuser, and only links or signs in accounts of its
+  tenant.
 - The provider is operator-configured, so Danbyte reaches it directly (TLS-
   verified) - the same trust tier as the LDAP/Vault configuration.

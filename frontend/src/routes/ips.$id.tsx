@@ -3,21 +3,18 @@ import { useHiddenCustomFieldKeys } from "@/components/custom-field-display"
 import { createFileRoute, Link } from "@tanstack/react-router"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import {
-  Copy,
-  CopyPlus,
-  Pencil,
-  Play,
-  Table as TableIcon,
-  Trash2,
-} from "lucide-react"
+import { Copy, Play, Table as TableIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
+import { useObjectReportItem } from "@/components/object-report"
+import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { JournalPanel } from "@/components/audit/journal-panel"
+import { ObjectDocuments } from "@/components/object-documents"
 import { ViolationBadge } from "@/components/compliance/violation-badge"
 
-import { api, type IPAddress, type IPRange, type Paginated } from "@/lib/api"
+import { api, type IPAddress, type IPRange } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { parseCidr, bigIntToIp, ipToBigInt } from "@/lib/prefix-tree"
 import { DhcpBadge } from "@/components/dhcp-badge"
 import { VlanBadge } from "@/components/cells/vlan-badge"
@@ -43,10 +40,21 @@ import {
   DnsRecordsTable,
   useDnsEnabled,
 } from "@/components/integrations/dns-records-table"
+import {
+  EditButton,
+  DeleteButton,
+  CloneMenuItem,
+} from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { useMe, objCan } from "@/lib/use-me"
 import { apiErrorToast } from "@/lib/api-toast"
 import { ObjectSlaPanel } from "@/components/monitoring/sla-add"
+import { ApplicationFlowPane } from "@/components/application-flow-pane"
+import {
+  PrtgSensorsSection,
+  usePrtgSensors,
+} from "@/components/prtg/sensors-tab"
+import { ObjectPinnedSensors } from "@/components/prtg/sensor-pins"
 
 export const Route = createFileRoute("/ips/$id")({ component: IPDetail })
 
@@ -70,9 +78,24 @@ function IPDetail() {
 
 function IPDetailBody({ ip }: { ip: IPAddress }) {
   const [deleteOpen, setDeleteOpen] = useState<IPAddress | null>(null)
+  const report = useObjectReportItem("ipaddress", ip.id, ip.ip_address)
   const [tab, setTab] = useUrlTab<
-    "overview" | "monitoring" | "certificates" | "journal" | "history"
+    | "overview"
+    | "monitoring"
+    | "sensors"
+    | "certificates"
+    | "flows"
+    | "documents"
+    | "journal"
+    | "history"
   >("overview")
+  // PRTG sensors that reach their device on this address; the tab shows once
+  // there is one (none while the integration is off).
+  const prtgSensors = usePrtgSensors({ ip_address: ip.id })
+  const sensorCount = prtgSensors.data?.length ?? 0
+  // The sensor whose panel is open on the Sensors tab; a pinned tile on the
+  // Overview opens it there.
+  const [sensor, setSensor] = useState<string | null>(null)
   const qc = useQueryClient()
   const { canDo, humanIds } = useMe()
 
@@ -103,8 +126,7 @@ function IPDetailBody({ ip }: { ip: IPAddress }) {
   // client-side over the prefix's few ranges, same as the prefix IPs pane.
   const rangesQuery = useQuery({
     queryKey: ["prefix-ip-ranges", ip.prefix?.id],
-    queryFn: () =>
-      api<Paginated<IPRange>>(`/api/ip-ranges/?prefix=${ip.prefix!.id}`),
+    queryFn: () => apiAll<IPRange>(`/api/ip-ranges/?prefix=${ip.prefix!.id}`),
     enabled: !!ip.prefix,
     staleTime: 60_000,
   })
@@ -439,6 +461,11 @@ function IPDetailBody({ ip }: { ip: IPAddress }) {
       }
       title={<span className="font-mono">{ip.ip_address}</span>}
       presence={{ type: "ipaddress", id: ip.id }}
+      edit={
+        objCan(ip, "change", canDo("ipaddress", "change")) && (
+          <EditButton to="/ips/$id/edit" params={{ id: ip.id }} />
+        )
+      }
       actions={
         <>
           <Button
@@ -454,34 +481,25 @@ function IPDetailBody({ ip }: { ip: IPAddress }) {
           <Button variant="outline" size="sm" onClick={copyIp}>
             <Copy className="h-3.5 w-3.5" /> Copy IP
           </Button>
-          <Button variant="outline" size="sm" onClick={copyAllAsTable}>
-            <TableIcon className="h-3.5 w-3.5" /> Copy as table
-          </Button>
-          {canDo("ipaddress", "add") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/ips/new" search={{ clone: ip.id }}>
-                <CopyPlus className="h-3.5 w-3.5" /> Clone
-              </Link>
-            </Button>
-          )}
-          {objCan(ip, "change", canDo("ipaddress", "change")) && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/ips/$id/edit" params={{ id: ip.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {objCan(ip, "delete", canDo("ipaddress", "delete")) && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleteOpen(ip)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
         </>
+      }
+      exports={
+        <>
+          <DropdownMenuItem onSelect={copyAllAsTable}>
+            <TableIcon className="h-3.5 w-3.5" /> Copy as table
+          </DropdownMenuItem>
+          {report.item}
+        </>
+      }
+      more={
+        canDo("ipaddress", "add") && (
+          <CloneMenuItem to="/ips/new" search={{ clone: ip.id }} />
+        )
+      }
+      remove={
+        objCan(ip, "delete", canDo("ipaddress", "delete")) && (
+          <DeleteButton onClick={() => setDeleteOpen(ip)} />
+        )
       }
       hero={
         <DetailHero
@@ -507,7 +525,7 @@ function IPDetailBody({ ip }: { ip: IPAddress }) {
               )}
             </>
           }
-          tags={ip.tags.length > 0 && <TagList tags={ip.tags} />}
+          tags={ip.tags.length > 0 && <TagList tags={ip.tags} listTo="/ips" />}
           description={ip.description}
         >
           {ip.reservation_note && (
@@ -523,11 +541,18 @@ function IPDetailBody({ ip }: { ip: IPAddress }) {
       tabs={[
         { value: "overview", label: "Overview" },
         { value: "monitoring", label: "Monitoring" },
+        ...(sensorCount > 0
+          ? [{ value: "sensors", label: "Sensors", count: sensorCount }]
+          : []),
         {
           value: "certificates",
           label: "Certificates",
           count: ip.certificate_count,
         },
+        ...(canDo("applicationflow", "view")
+          ? [{ value: "flows", label: "Flows" }]
+          : []),
+        { value: "documents", label: "Documents", count: ip.document_count },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -540,6 +565,16 @@ function IPDetailBody({ ip }: { ip: IPAddress }) {
             ipId={ip.id}
             lastSeen={ip.last_seen}
             onOpenMonitoring={() => setTab("monitoring")}
+          />
+        </div>
+
+        <div className="mb-6 empty:hidden">
+          <ObjectPinnedSensors
+            parent={{ ip_address: ip.id }}
+            onOpen={(id) => {
+              setSensor(id)
+              setTab("sensors")
+            }}
           />
         </div>
 
@@ -598,10 +633,25 @@ function IPDetailBody({ ip }: { ip: IPAddress }) {
         />
       </DetailTab>
 
+      <DetailTab value="sensors">
+        <PrtgSensorsSection
+          scope={{ ip_address: ip.id }}
+          selected={sensor ?? undefined}
+          onSelect={setSensor}
+        />
+      </DetailTab>
+
       <DetailTab value="certificates">
         <CertificatesPanel objectType="api.ipaddress" objectId={ip.id} />
       </DetailTab>
 
+      <DetailTab value="flows">
+        <ApplicationFlowPane scope={{ kind: "ip", id: ip.id }} />
+      </DetailTab>
+
+      <DetailTab value="documents">
+        <ObjectDocuments objectType="api.ipaddress" objectId={ip.id} />
+      </DetailTab>
       <DetailTab value="journal">
         <JournalPanel objectType="api.ipaddress" objectId={ip.id} />
       </DetailTab>
@@ -615,6 +665,7 @@ function IPDetailBody({ ip }: { ip: IPAddress }) {
         onOpenChange={(o) => !o && setDeleteOpen(null)}
         onDeleted={() => window.history.back()}
       />
+      {report.dialog}
     </DetailShell>
   )
 }

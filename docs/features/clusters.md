@@ -21,8 +21,18 @@ only place you need to set a site.
 | **Status** | From your status catalog. |
 | **Description**, **tags** | Notes and labels. |
 
-Its detail page lists the **virtual machines** on it (with a count on the tab)
-and its **VM groups**, plus Journal and Change log.
+Its detail page lists the **virtual machines** on it, its **VM groups** and
+its **Hosts**, each with a count on its tab, plus Journal and Change log. Its
+hosts are the devices whose cluster it is, plus the devices its VMs run on (a
+sync links a VM to an existing host device by node name without setting that
+device's cluster): `GET /api/devices/?cluster=<id>`. Before 0.20 the device
+list ignored `cluster`, so the Hosts tab counted and listed every device.
+
+On the [Topology](topology.md#grouped-clusters) Diagram, **Display ▸ Group
+clusters** draws a cluster's hosts (the same devices) as one card with its
+name and host count, its cables counted per neighbour, and opens it into a
+frame round the hosts the way a virtual chassis stacks. A host that is also
+a virtual chassis member stays in its chassis' stack.
 
 The Clusters list has **SLA** and **Availability** columns, read from the
 cluster's hosts: the agreements its hosts are in, and the checks on their
@@ -77,27 +87,26 @@ the VDCs of one org sit together.
 ## VM groups
 
 A **VM group** is a set of virtual machines *below* a cluster - a Cloud
-Director **vApp** today, and the same shape a Proxmox resource pool or a
-vCenter folder would take. It carries a name, a kind, a description, tags and
-custom fields, and it never gates access.
-
-It exists because some platforms have no flat VM list at all: in Cloud
-Director every machine lives in a vApp, so without this the structure an
-operator reads their own console by would be lost on import.
-
-The hypervisor owns membership only until you say otherwise. A
-[sync](virt-vcloud.md#vapps-and-vm-groups) fills a VM's group when it is
-blank, and follows the hypervisor for machines it created itself; a VM you
-move into a group of your own keeps your grouping. Deleting a group leaves
-its VMs alone.
+Director **vApp**, a Proxmox **resource pool**, a vCenter **folder**, or one
+you make by hand. A cluster page's **VM groups** tab lists the cluster's
+groups; [VM groups](vm-groups.md) covers the list, the detail page, and what
+a sync may change.
 
 !!! warning "Delete order"
     A cluster type or group that's still referenced can't be deleted. Move the
     clusters off it first.
 
+## Rendering a cluster's files
+
+An [export template](export-templates.md#rendering-one-object-of-any-type)
+with object type **cluster** renders for one cluster with its hosts, VMs and
+VM groups: `GET /api/clusters/<id>/render/?template=<id>`, or
+`?object=<id>` on the template's own render. A Kolla `globals.yml` or
+`multinode` per cluster is one template.
+
 ## See also
 
 - [Virtual machines](virtual-machines.md) - what runs on a cluster.
-- [VMware Cloud Director sync](virt-vcloud.md) - what fills VM groups in.
+- [VM groups](vm-groups.md) - vApps, pools and folders below a cluster.
 - [Virtual switches & topology](virtual-switches.md) - a cluster's networking.
 - [Sites](../dcim/index.md) - the physical location a cluster points at.

@@ -39,8 +39,15 @@ as well; this is the same catalog, reachable without opening it first.
   then one containing it, then matches in descriptions, comments, serials
   and custom-field values, with the object type weighing in (a device
   outranks a catalog row with the same match).
+- **Related names**: a row also matches on the names it is known by - a
+  device or virtual machine on its role, platform and type, an IP address
+  or range on its IP role, a rack or cabinet on its role, a circuit on its
+  provider and type, a cluster on its type. `firewall` finds the devices
+  with the Firewall role.
 - **IP or CIDR**: an address query also lists the prefixes that contain it,
-  most specific first; an exact prefix comes top.
+  most specific first; an exact prefix comes top. An IPv6 address matches in
+  any spelling - `2001:0db8::1`, upper case or fully expanded all find
+  `2001:db8::1`, here and in the IP list's search box.
 - **Short id**: an all-digit query matches the number printed on labels and
   short links. Every type numbers from 1, so add a type token to pin it.
 - **VLAN id** matches the VLAN.
@@ -75,12 +82,23 @@ Every hit is checked against your permissions for its type, including site
 scope, before it is returned - search never shows an object its page would
 refuse.
 
+A hit is also never found through a related object you can't view. An
+address is found by its device's name only when you can see that device; a
+shared address bound to another site's device is still found by its address,
+DNS name or description.
+
 ### The index
 
-Search runs on one index table that every save and delete keeps current. A
-nightly job rebuilds it to catch bulk edits, and an upgrade rebuilds it
-after migrating. `manage.py rebuild_search_index` does it by hand (add
-`--type device` to limit it). Each row keeps its name and text in folded
+Search runs on one index table that every save and delete keeps current.
+Renaming a row rewrites the rows that show its name - a role's devices, a
+device's interfaces - inline for up to 2,000 rows, on the low queue above
+that. A nightly job rebuilds it to catch bulk edits, an upgrade rebuilds it after
+migrating, and a restore queues a rebuild once the site is back up.
+`manage.py rebuild_search_index` does it by hand (add `--type device` to
+limit it). A rebuild reads each type a thousand rows at a time with their
+relations and tags joined in, and rewrites the rows in place: search keeps
+answering while it runs, each row old until it is rewritten, and rows of
+objects that are gone are dropped at the end of their type. Each row keeps its name and text in folded
 form (lowercase, accents stripped) next to the original, so matching never
 folds at query time. A one- or two-character query, which no index can
 serve, ranks names first and reads descriptions only when they could still
@@ -106,6 +124,35 @@ that appears on both a switch port and an assigned IP shows up once, with both
 links. The row also shows the **description and tags** of any MAC object recorded
 for that address.
 
+The **Location** column says where the network learned each MAC - the same
+answer as the MAC page's [Location](#where-is-this-mac): switch · port (an
+`uplink` chip when it is only seen behind one), then the switch's site and
+location and when it was last seen there. A MAC no polled switch reports
+shows `-`. The column is on by default; it sorts by site, location, switch
+and port, the rail filters it by **Learned at site**, and the search box
+matches its site, location, switch and port names.
+
+The list pages, searches, sorts and filters on the server (#527), like the
+Devices list: one page at a time, the rail's counts over every row the other
+filters leave, the URL holding the page, sort and filters, saved views and
+Download of every match. The rail filters by **Vendor**, **Learned at site**
+(*Not learned*, *No site* for a switch without one), **Interface**, **IP**,
+**MAC object** and **Tags** (the tags of the MAC objects), and the advanced
+filter takes the MAC, the vendor and the Location's site, location, switch
+and port. *Select all* ticks every match across pages for
+[bulk removal](#removing-macs-in-bulk). The search box matches the MAC, the
+vendor, the Location's names and the interfaces, devices, VMs, IP addresses
+and object descriptions you may view.
+
+It reads a stored summary, one row per MAC value (see
+[MAC list summary](../architecture/data-model.md#stored-list-summaries)):
+what the rail and the sorts need - how many interfaces, VM interfaces, IPs and
+objects carry it, its vendor, where it was learned - kept up to date by every
+write that changes one of them, and the rows a page shows are read live for
+that page. After an upgrade that adds it, the summary is built in the
+background; until it finishes the page says **Building** and lists the MACs
+built so far.
+
 **Learned** is the network's own MAC table - see
 [the Learned list](#the-learned-list).
 
@@ -126,6 +173,14 @@ constraints. An IP's device and interface are named only when you may view
 them too, and SNMP sightings list only devices and VMs you may view. A viewer
 limited to one site never learns another site's addresses or ports through a
 shared MAC; a MAC that only such rows carry is not listed at all.
+
+For such a viewer the rail and the sorts read the same scope: Interface, IP
+and MAC object count only the rows they may view, Vendor reads only the MAC
+objects they may view, and Tags only those objects' tags. **Learned at site**
+and the Location sort use where the MAC sits network-wide, and only when
+that switch is one they may view: a MAC their Location column shows behind
+an uplink, because its access port is on a hidden switch, filters as *Not
+learned*.
 
 ### Where is this MAC? {#where-is-this-mac}
 
@@ -161,6 +216,15 @@ become MAC objects or change an IP address on their own.
 
 `GET /api/macs/<mac>/` returns these as `location`, `ips_observed` (each IP
 with its sources) and `names` / `name`, next to the existing keys.
+
+The lists carry the Location too: each row of `GET /api/macs/` (see
+[the API reference](../reference/api.md#mac-list)) and each MAC object from
+`GET /api/mac-addresses/` has a read-only `location` - `kind`
+(`access` or `behind_uplink`), `site`, `location`, `device`, `interface`,
+`port_name`, `vlan`, `since`, `last_seen` and `stale` (last seen more than a
+day ago) - or `null`. It is resolved for the whole page at once, so a page
+costs the same queries however many rows it holds, and it follows the same
+[device scope](#who-sees-what) as the MAC page.
 
 #### The Learned list {#the-learned-list}
 

@@ -5,6 +5,7 @@ import { toast } from "sonner"
 import { Check, ChevronsUpDown } from "lucide-react"
 
 import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type {
   GeocodeCandidate,
   Paginated,
@@ -136,12 +137,12 @@ export function SiteForm({
 
   const regions = useQuery({
     queryKey: ["regions-picker"],
-    queryFn: () => api<Paginated<RegionOption>>("/api/regions/?picker=1"),
+    queryFn: () => apiAll<RegionOption>("/api/regions/?picker=1"),
     staleTime: 10 * 60_000,
   })
   const vrfs = useQuery({
     queryKey: ["vrfs-picker"],
-    queryFn: () => api<Paginated<VRFOption>>("/api/vrfs/?picker=1"),
+    queryFn: () => apiAll<VRFOption>("/api/vrfs/?picker=1"),
     staleTime: 10 * 60_000,
   })
   // Candidates for the site's default: its own prefixes. (The server also
@@ -394,7 +395,7 @@ export function SiteForm({
 
             {/* Edit-only: a brand-new site has no prefixes to choose from yet. */}
             {isEdit && (
-              <FormSelect
+              <FormCombobox
                 label="Default prefix"
                 hint="pre-selected when staff here add an address - a hint, not a limit"
                 value={defaultPrefixId}
@@ -404,6 +405,8 @@ export function SiteForm({
                   value: p.id,
                   label: p.cidr,
                 }))}
+                searchPlaceholder="Search prefixes…"
+                emptyText="No prefixes."
               />
             )}
 

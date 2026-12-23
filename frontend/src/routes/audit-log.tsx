@@ -5,6 +5,7 @@ import type { ColumnDef } from "@tanstack/react-table"
 import { ChevronRight } from "lucide-react"
 
 import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type { ChangeAction, ChangeLogEntry, Paginated } from "@/lib/api"
 import { VIA_LABEL, VIA_OPTIONS } from "@/lib/audit-source"
 import { Badge } from "@/components/ui/badge"
@@ -85,7 +86,7 @@ const TYPE_OPTIONS: { value: string; label: string }[] = [
   { value: "api.cable", label: "Cable" },
   { value: "api.interface", label: "Interface" },
   { value: "api.portreservation", label: "Port reservation" },
-  { value: "api.ipstatus", label: "IP status" },
+  { value: "api.status", label: "Status" },
   { value: "api.iprole", label: "IP role" },
 ]
 
@@ -188,7 +189,10 @@ function AuditLogPage() {
                   setType(v)
                 }}
               >
-                <SelectTrigger className="h-8 w-full text-xs">
+                <SelectTrigger
+                  aria-label="Object type"
+                  className="h-8 w-full text-xs"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -216,6 +220,7 @@ function AuditLogPage() {
                 searchPlaceholder="Search users…"
                 emptyText="No users yet."
                 className="h-8 text-xs"
+                aria-label="User"
               />
             </div>
             <div>
@@ -228,7 +233,10 @@ function AuditLogPage() {
                   setVia(v)
                 }}
               >
-                <SelectTrigger className="h-8 w-full text-xs">
+                <SelectTrigger
+                  aria-label="Source"
+                  className="h-8 w-full text-xs"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -254,14 +262,13 @@ function AuditLogPage() {
           total={q.data?.count}
           columns={columns}
           // The table holds one 50-row page; an audit export must not be
-          // silently truncated to it.
+          // silently truncated to it, nor to the API's page cap: walk the
+          // pages instead of asking for one huge one (#452).
           exportAll={async () => {
             const all = new URLSearchParams(params)
-            all.set("page", "1")
-            all.set("page_size", "10000")
-            const r = await api<Paginated<ChangeLogEntry>>(
-              `/api/changelog/?${all}`
-            )
+            all.delete("page")
+            all.delete("page_size")
+            const r = await apiAll<ChangeLogEntry>(`/api/changelog/?${all}`)
             return r.results
           }}
           flexColumn="object"
@@ -406,13 +413,21 @@ function ChangesCell({ e }: { e: ChangeLogEntry }) {
                     {f}
                   </td>
                   <td className="max-w-[22rem] py-0.5 pr-2 align-top font-mono break-all whitespace-pre-wrap text-red-600 line-through dark:text-red-400">
-                    <FieldVal value={c.old} label={c.old_label} />
+                    <FieldVal
+                      value={c.old}
+                      label={c.old_label}
+                      hidden={c.old_hidden}
+                    />
                   </td>
                   <td className="py-0.5 pr-2 align-top text-muted-foreground">
                     →
                   </td>
                   <td className="max-w-[22rem] py-0.5 align-top font-mono break-all whitespace-pre-wrap text-emerald-600 dark:text-emerald-400">
-                    <FieldVal value={c.new} label={c.new_label} />
+                    <FieldVal
+                      value={c.new}
+                      label={c.new_label}
+                      hidden={c.new_hidden}
+                    />
                   </td>
                 </tr>
               ))}
@@ -426,7 +441,18 @@ function ChangesCell({ e }: { e: ChangeLogEntry }) {
 
 /** FK fields carry a server-resolved label (e.g. the VLAN name); show it with
  * the raw UUID kept muted beside it. */
-function FieldVal({ value, label }: { value: unknown; label?: string }) {
+function FieldVal({
+  value,
+  label,
+  hidden,
+}: {
+  value: unknown
+  label?: string
+  hidden?: boolean
+}) {
+  // A related row the caller may not view: the server sends neither its
+  // name nor its id.
+  if (hidden) return <span className="text-muted-foreground">hidden</span>
   if (label) {
     return (
       <span>

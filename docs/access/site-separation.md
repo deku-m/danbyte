@@ -49,6 +49,118 @@ ergonomics on top:
     journal history. A Site-A viewer never sees Site-B rows through a side door,
     and a note can only be attached to an object the author may actually view.
 
+    Rows attached to an object - documents, contact and certificate
+    assignments, maintenance impacts, planned changes, task links and Zabbix
+    provisioning rules - follow the scope of the object they are attached to,
+    with separation on or off. A site-limited user lists, opens, edits and
+    deletes only the rows on objects they may view; another site's row is a
+    404, even with a grant on the row's own type, and a user who may not view
+    the object's type at all sees none of its rows. Creating one needs view on
+    the object, and an edit or delete checks the object again. A planned
+    create, which names no object yet, stays visible with its task.
+
+    A row the viewer *may* read never names a related row they can't: an IP
+    address shows its prefix, device, interface, switch and VM as empty when
+    those belong to another site - in the API, the spreadsheet export and the
+    context line of a search hit. The same holds for an application flow
+    whose other end is another site's address, range or prefix: that end
+    reads *Hidden* (no address, DNS name, device or VM) in tables, the
+    Application map, the flow diagram and its PDF, and a flow search does
+    not match on it. A flow an
+    [application requirement](../features/application-flows.md#requirements)
+    generated is an ordinary flow with the same rule, and its name reads
+    *Hidden* where it names the hidden host - in the API, its picker, the
+    export, templates, search, custom-field labels, the change log and the
+    requirement's excluded pairs and journal - also once the flow is
+    detached or released, until someone renames it. A pair's
+    `binding_key`, which names its address and host by id, reads `null`
+    there. A support coverage entry in the change log names its device
+    as *Hidden* once the device is at a site the reader can't view. The
+    requirement itself is a
+    tenant-wide catalog the site roles read, its fixed ends hidden the same
+    way, and its list of hosts without an address counts the hosts the
+    reader can't view without naming them. A cooling intake connected to another site's feed or
+    CDU outflow shows its upstream as *Hidden*, an outflow the intakes it
+    serves on another site the same way, and a device's cooling path blanks
+    the hops the reader can't open. A floor-plan tile linked to another
+    site's device, rack, cabinet, panel, feed, cooling source or plan keeps
+    its place but reads *Hidden* in the editor, the 3D room, the exports
+    and the API, and can't be opened; a site-map marker's device the reader
+    can't view is left out of the marker, and the map's cable lines and
+    links carry only the cables they may view
+    ([floor plans](../features/floor-plans.md#tenancy-permissions-audit),
+    [site map](../features/site-map.md#permissions)).
+
+    Counts on catalog objects count only what the reader may view: a
+    platform's devices and virtual machines, a device type's or role's
+    devices, a manufacturer's device and module types, a rack or cabinet
+    role's racks, a status's usage, a region's sites, and the like. So do a
+    tag's usage, a contact's or contact role's assignments, a custom-field
+    group's fields, the circuits on a provider network, a cluster's or VM
+    group's virtual machines, a location's devices, racks, cabinets and
+    rooms, a room's devices, racks and cabinets, a
+    cabinet's devices, a floor plan's tiles, an L2VPN's VTEPs, a module
+    type's interface templates, and the sub-groups of regions, platform
+    groups and contact groups. A tenant's sites, prefixes, VLANs and IP
+    addresses count the same way, each tenant by the grants held in it, and
+    a tenant group counts only the tenants the reader can open. A prefix's
+    child prefixes, IP addresses, static routes and DNS records count only
+    the ones the reader may view; its utilisation still measures every
+    address in it. A VRF's prefixes, VLANs and IP addresses, a shared
+    VLAN's prefixes, the VRFs importing or exporting a route target and an
+    L2VPN's terminations count the same way. The number on a tab matches the table under it, and says
+    nothing about other sites.
+
+## Which rows belong to a site
+
+A row belongs to a site through its own site, or through the object it hangs
+off:
+
+- an **IP address** - its own site, else its prefix's. An address inside
+  Site B's prefix is Site B's even when the prefix doesn't copy its site onto
+  addresses; only an address in a site-less prefix is shared;
+- a **service** - its device's or VM's site, else its address's;
+- **NAT rules, virtual chassis, site-map markers** - their device's (the
+  master's, for a virtual chassis);
+- **IP ranges, DHCP scopes** - their prefix's; DHCP reservations and leases,
+  their scope's prefix's;
+- **VLAN groups** - their site, else their cluster's;
+- **circuit terminations** - their own site, else the site of the VM whose
+  interface they land on;
+- **FHRP group assignments, tunnel and L2VPN terminations** - their
+  interface's device or VM (an L2VPN's VLAN, for a VLAN termination);
+- **routing rows** - BGP address families, redistributions and IGP
+  interfaces, their instance's device or VM; VTEP memberships, their VTEP's
+  device;
+- **virtual disks, virtual switches** - their VM's, their cluster's;
+- **power feeds, cooling feeds** - their power panel's, their cooling
+  source's;
+- **DNS records and drift, certificate bindings** - their IP address's;
+- **config snapshots and state, BMC endpoints, port-utilization rules, Zabbix
+  host links and pending changes, virtualization changes** - their device's
+  or VM's.
+
+A site-limited grant narrows all of these, for reading and writing. Types
+that only *refer* to a site-bound row stay tenant-wide: FHRP groups, wireless
+LANs, prefix-list rules, notification channels, virtualization networks and
+placement rules, Zabbix connections and adoption rules. Check assignments,
+monitoring policies, alert rules and silences follow the object they target,
+and cables follow their ends.
+
+A site limit never writes the tenant itself or its tenant-wide
+configuration, even on a grant for every type (`*`): the tenant row (deleting
+it would take every other site with it), export templates, webhooks, model
+packs, and the PRTG, Zabbix, virtualization and Windows Server connections.
+The grant still reads them. Give those rights with a second grant that has no
+site limit.
+
+A grant limited to some tenants likewise never creates a tenant and never
+adds, changes or deletes a tenant group; both are organisation-wide. It may
+still change the tenants it names.
+
+Circuits, tunnels and L2VPNs are tenant-wide, but their ends are not: a
+circuit, tunnel or L2VPN lists only the terminations the reader may view.
+
 ## Creating prefixes: your space, or a fresh one
 
 A site editor can create prefixes two ways:
@@ -73,8 +185,10 @@ global plan.
 
 ## Local vs global catalog entries
 
-Catalogs - tags, device types, manufacturers, statuses, IP roles, VRFs, route
-targets, custom fields, [zones](../models/zone.md) - are shared per tenant.
+Catalogs - tags, device types, module types, manufacturers, statuses, IP
+roles, VRFs, route targets, custom fields, [zones](../models/zone.md) - are
+shared per tenant. Component templates take the locality of their device or
+module type.
 With separation **on**, they gain a locality dimension so a site can't "fix"
 (break) what every other site relies on:
 
@@ -91,19 +205,35 @@ With separation **on**, they gain a locality dimension so a site can't "fix"
   import mints along the way).
 - **Promote / re-home**: tenant-wide editors (HQ, admins) can promote a good
   local entry to global, or assign a global one to a site, from the entry's
-  detail page.
+  detail page. The entry must belong to the active tenant and the site to
+  the entry's tenant. A legacy tag with no tenant (shared by every tenant)
+  is a superuser's to promote, and is never tied to one tenant's site.
 - VLANs use their existing *site* field as locality: HQ pushes site-less
   (shared) VLANs everyone can read; sites create their own.
 
 With separation **off**, the locality stamp is kept but not enforced -
 catalogs behave tenant-wide exactly as before.
 
+The [site roles](../features/permissions.md#site-roles-local-it-in-one-click)
+read the catalogs their objects use, a silo editor and a viewer included: with
+separation on, global entries and their own sites' local ones; with it off,
+the tenant's whole catalog. Catalogs without locality - device roles,
+platforms, rack and cabinet types, and the like - read tenant-wide either way.
+
 !!! warning "Tags are tenant-scoped now (independent of this mode)"
     Tags used to live in one global table - every tenant saw every other
     tenant's tag names. Tags now belong to the tenant that created them; a
     migration assigned existing tags to the tenant(s) using them (cloning a
     tag that several tenants shared). Old, never-used tags remain visible to
-    all tenants but only a superuser can edit or delete them.
+    all tenants but only a superuser can edit or delete them; pickers mark
+    them with a `global` chip.
+
+    A tag name exists once among what a tenant sees - its tags, its sites'
+    local tags and the global ones (case ignored) - so a site-local tag can't
+    reuse a tenant-wide or global tag's name. Older same-name pairs are
+    resolved with **Merge into…** on the Tags list, which only merges into a
+    tag of the same site, a tenant-wide tag or a global one
+    ([details](../features/tags-and-custom-fields.md#unique-names)).
 
 ## Rollout notes
 

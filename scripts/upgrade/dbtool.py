@@ -12,8 +12,9 @@ the app directory, so each one uses that release's own code and ``.env``::
     python3 dbtool.py mail FILE SUBJECT TEXT         # stdlib SMTP, no Django
 
 The folder this file lives in is dropped from the import path and the current
-directory put first: a restore after a rollback runs the previous release's
-``replace_database`` against the previous release's settings. Everything the
+directory put first: a restore after a rollback runs against the previous
+release's settings, with this release's ``backups/pgswap.py`` (the stage
+copies it here). Everything the
 probe asks is wrapped, so an older release that lacks a piece answers "no"
 instead of failing.
 """
@@ -104,7 +105,37 @@ def probe(mail_path: str = "") -> int:
     except Exception:  # noqa: BLE001
         _say("superuser", 0)
     _say("mail", 1 if mail_path and _capture_mail(mail_path, settings) else 0)
+    _prefix_survey(os.environ.get("DANBYTE_UPGRADE_SRC", ""), connection)
     return 0
+
+
+def _prefix_survey(src: str, connection) -> None:
+    """Prefixes whose cidr is not an address, judged by the TARGET release's
+    migration api 0265 (loaded from its tree): how many it rewrites, and the
+    ones it would stop the upgrade on (#501). Says nothing when the target
+    has no such migration or the survey fails - the migration itself still
+    refuses, and the stage rolls back."""
+    import importlib.util
+
+    path = os.path.join(src, "api", "migrations", "0265_drop_unparseable_prefixes.py")
+    if not src or not os.path.isfile(path):
+        return
+    try:
+        spec = importlib.util.spec_from_file_location("danbyte_target_0265", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if not hasattr(mod, "survey"):
+            return
+        rows = mod.survey(connection)
+    except Exception as exc:  # noqa: BLE001
+        _say("prefix_error", f"{type(exc).__name__}: {exc}"[:300])
+        return
+    stuck = [r for r in rows if r["new"] is None]
+    _say("prefix_repair", len(rows) - len(stuck))
+    _say("prefix_unrepairable", len(stuck))
+    if stuck:
+        text = "; ".join(f"{mod.describe(r)}: {r['why']}" for r in stuck)
+        _say("prefix_unrepairable_rows", text[:1500])
 
 
 def _capture_mail(path: str, settings) -> bool:
@@ -173,10 +204,26 @@ def snapshot(path: str) -> int:
 
 
 def restore(path: str) -> int:
+    """With the stage's own pgswap.py (copied beside this file), so a
+    rollback to an older release restores the way this release does; a
+    copy without it falls back to the release on disk."""
     _setup()
-    from backups.restore import replace_database
+    import importlib.util
 
-    replace_database(path)
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pgswap.py")
+    if not os.path.isfile(here):
+        from backups.restore import replace_database
+
+        replace_database(path)
+        return 0
+    spec = importlib.util.spec_from_file_location("danbyte_stage_pgswap", here)
+    pgswap = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pgswap)
+    from django.db import connection
+
+    connection.close()
+    pgswap.replace_public(path, connection, say=lambda msg: print(msg, flush=True))
+    connection.close()
     return 0
 
 

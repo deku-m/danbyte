@@ -3,7 +3,8 @@ import { TableActions } from "@/components/table-actions"
 import { useQuery } from "@tanstack/react-query"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Region, type Paginated } from "@/lib/api"
+import { type Region } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { nestByParent } from "@/lib/nest"
 import { SITE_VIEW_KEYS } from "@/lib/site-cache"
 import { useMe } from "@/lib/use-me"
@@ -13,6 +14,7 @@ import { buildRegionColumns } from "@/components/columns/region-columns"
 import { ComponentBulkBar } from "@/components/component-bulk-bar"
 import { ListPageShell } from "@/components/list-page-shell"
 import { RegionDeleteDialog } from "@/components/region-delete-dialog"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/regions/")({ component: RegionsPage })
 
@@ -21,13 +23,13 @@ function RegionsPage() {
   const { canDo } = useMe()
   const canAdd = canDo("region", "add")
   const canEdit = canDo("region", "change")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<Region | null>(null)
   const [sel, setSel] = useState<Region[]>([])
 
   const query = useQuery({
     queryKey: ["regions"],
-    queryFn: () => api<Paginated<Region>>("/api/regions/"),
+    queryFn: () => apiAll<Region>("/api/regions/"),
   })
 
   const allRows = query.data?.results ?? []
@@ -70,14 +72,16 @@ function RegionsPage() {
         onChange: setQ,
         placeholder: "Filter regions…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/regions/new">Add region</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="region" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/regions/new">Add region</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

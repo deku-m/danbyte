@@ -22,6 +22,7 @@ export type EdgeSem =
   | "through"
   | "membership"
   | "groupedge"
+  | "dependency"
 
 /** The cable fields the colour modes read. `status_mini` is the cable's
  * status record; payloads that predate it carry only the slug. */
@@ -31,7 +32,7 @@ export type CableLook = Pick<
 >
 
 // Deterministic palette per cable type - informational hue, not state.
-const TYPE_PALETTE = [
+export const TYPE_PALETTE = [
   "#0ea5e9",
   "#8b5cf6",
   "#f59e0b",
@@ -77,16 +78,40 @@ export function statusColor(data?: CableLook | null): string | undefined {
 }
 
 /** The stroke one cable gets under a colour mode; undefined = the default
- * edge colour. */
+ * edge colour. A line to a provider network (#466) wears its circuit's
+ * colour - its type's, else its status's - under every mode, as the site
+ * map's circuit lines do. */
 export function edgeStroke(
-  data: CableLook | undefined,
+  data: (CableLook & { circuit?: unknown }) | undefined,
   mode: EdgeColorMode
 ): string | undefined {
+  if (data?.circuit) return cssColor(data.color) ?? statusColor(data)
   if (mode === "type" && data?.cable_type) return typeColor(data.cable_type)
   if (mode === "status") return statusColor(data)
   if (mode === "speed") return speedColor(data?.speed)
   if (mode === "cable" && data?.color) return cssColor(data.color)
   return undefined
+}
+
+/** A dependency's dash per its medium's line style (#450): solid draws
+ * none. Apart from the LLDP ghost's, the BGP session's and the tunnel's. */
+export const DEPENDENCY_DASH: Record<string, string | undefined> = {
+  solid: undefined,
+  dashed: "9 4",
+  dotted: "1.5 4",
+}
+
+/** A dependency line's colour and dash: its medium's, else the muted
+ * foreground drawn solid. */
+export function dependencyStroke(
+  medium:
+    { color?: string | null; line_style?: string | null } | null | undefined
+): { stroke: string; dash?: string } {
+  const dash = DEPENDENCY_DASH[medium?.line_style ?? "solid"]
+  return {
+    stroke: cssColor(medium?.color) ?? "var(--muted-foreground)",
+    ...(dash ? { dash } : {}),
+  }
 }
 
 /** A bundle's stroke: the members' shared colour under the mode, or
@@ -121,11 +146,28 @@ export interface EdgeLookContext {
   marked?: boolean
   /** A tunnel map's link (`TopoEdge.data.tunnel`): drawn in its own dash. */
   tunnel?: boolean
+  /** A circuit between two of your sites: a provider's service, not a
+   * cable - drawn in its own dash. */
+  circuit?: boolean
+  /** A dependency's dash (its medium's line style, `dependencyStroke`). */
+  dash?: string
 }
 
 /** A tunnel's dash: dash-dot, apart from the LLDP ghost's, the BGP
  * session's and the patch-panel run's. */
 export const TUNNEL_DASH = "8 3 2 3"
+
+/** A site-to-site circuit's dash: long dashes, apart from the
+ * patch-panel run's, the LLDP ghost's and the tunnel's. */
+export const CIRCUIT_DASH = "14 5"
+
+/** Whether a line is a circuit between two of your sites (it carries both
+ * ends), not one to a provider network. */
+export function isSiteCircuit(
+  data: { circuit?: unknown; ends?: unknown[] } | undefined | null
+): boolean {
+  return !!data?.circuit && !!data.ends?.length
+}
 
 /** The drawn look of one edge kind. */
 export function edgeLook(sem: EdgeSem, ctx: EdgeLookContext = {}): EdgeLook {
@@ -138,6 +180,8 @@ export function edgeLook(sem: EdgeSem, ctx: EdgeLookContext = {}): EdgeLook {
         return { width: 2.5, stroke: "var(--map-accent)", label: {} }
       if (ctx.tunnel)
         return { width: 1.5, ...stroke, dash: TUNNEL_DASH, label: {} }
+      if (ctx.circuit)
+        return { width: 1.75, ...stroke, dash: CIRCUIT_DASH, label: {} }
       return {
         width: (ctx.count ?? 1) > 1 ? 1.75 : 1.25,
         ...stroke,
@@ -178,6 +222,15 @@ export function edgeLook(sem: EdgeSem, ctx: EdgeLookContext = {}): EdgeLook {
       }
     case "membership":
       return { width: 1, stroke: "var(--border)", opacity: 0.6 }
+    case "dependency":
+      // Not wiring: the medium's colour and line style, centre to centre
+      // with an arrow at the downstream card (overlay-edge.tsx).
+      return {
+        width: 1.75,
+        stroke: ctx.stroke ?? "var(--muted-foreground)",
+        ...(ctx.dash ? { dash: ctx.dash } : {}),
+        opacity: 0.85,
+      }
     case "groupedge": {
       // Width scales gently with the number of cables folded in.
       const n = ctx.count ?? 1

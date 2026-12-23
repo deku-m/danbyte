@@ -5,11 +5,14 @@ import { CARD as INK, mix } from "@/lib/diagram/theme"
 import { cn } from "@/lib/utils"
 import { cardContent, withCardLines } from "./diagram/card-fields"
 import { CARD, PILL, pillTop } from "./diagram/card-layout"
-import { CardPillBadge } from "./diagram/card-node"
+import { CardPillBadge, CardTitle } from "./diagram/card-node"
 import { hierCardBox } from "./hier-card"
 import type { HierCardData } from "./hier-card"
 import { hierHeight, hierarchyWidth, type HierPortPos } from "./layout"
 import { handleId } from "./port-handles"
+import { portTip } from "./port-names"
+import { IMPACT_RING } from "./what-if"
+import type { ImpactMark } from "./what-if"
 
 export { hierarchyWidth } from "./layout"
 
@@ -24,8 +27,12 @@ export type HierData = TopoNode["data"] &
   HierCardData & {
     /** Search miss or out of the spotlight: drawn faded. */
     dimmed?: boolean
+    /** "What if this fails?" (#450): its ring. */
+    impact?: ImpactMark
     portPos?: Record<string, HierPortPos>
     portSpan?: number
+    /** Port name → the text its chip prints, when not its name (#541). */
+    portText?: Record<string, string>
     /** The device's monitoring state, merged in by the canvas. */
     monitor?: CheckStatus | null
   }
@@ -45,6 +52,7 @@ export function HierarchyNode({ data, selected }: NodeProps) {
         "relative rounded-lg border border-border bg-card transition-opacity",
         d.panel && "border-dashed",
         selected && "outline-2 outline-offset-2 outline-map-accent",
+        d.impact && IMPACT_RING[d.impact],
         d.dimmed && "opacity-30"
       )}
       style={{ width, height }}
@@ -99,19 +107,7 @@ export function HierarchyNode({ data, selected }: NodeProps) {
             <CardPillBadge pill={pill} onFill={!!fill} />
           </span>
         )}
-        <div
-          className="absolute inset-x-0 truncate text-center font-bold"
-          style={{
-            top: box.title.top,
-            height: box.title.lh,
-            lineHeight: `${box.title.lh}px`,
-            fontSize: CARD.TITLE_SIZE,
-            paddingInline: CARD.PAD_X,
-          }}
-          data-tip={box.title.text !== d.name ? d.name : undefined}
-        >
-          {box.title.text}
-        </div>
+        <CardTitle box={box} />
         {box.lines.map((l) => (
           <div
             key={l.key}
@@ -132,6 +128,9 @@ export function HierarchyNode({ data, selected }: NodeProps) {
       {/* Port chips at their aligned offsets, riding the card's edges. */}
       {Object.entries(d.portPos ?? {}).map(([name, pos]) => {
         const id = handleId(name, pos.side)
+        // The chosen text (#541), cut by the chip's width; the hover has
+        // the name and the whole text.
+        const text = d.portText?.[name] ?? name
         return (
           <div
             key={name}
@@ -142,7 +141,7 @@ export function HierarchyNode({ data, selected }: NodeProps) {
               top: pos.off - 8,
               ...(pos.side === "L" ? { left: 5 } : { right: 5 }),
             }}
-            data-tip={name}
+            data-tip={portTip(name, text)}
           >
             <Handle
               type="target"
@@ -157,7 +156,7 @@ export function HierarchyNode({ data, selected }: NodeProps) {
               className={HANDLE}
             />
             <span className="topo-portname max-w-28 truncate font-mono text-[9px] leading-none">
-              {name}
+              {text}
             </span>
           </div>
         )

@@ -11,6 +11,7 @@ import {
   type PlanningSemanticGroup,
   type PlanningStatus,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { useMe } from "@/lib/use-me"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -32,7 +33,7 @@ import {
   toggleInSet,
   type FacetOption,
 } from "@/components/filter-rail"
-import { FormColor, FormSelect } from "@/components/forms"
+import { FormColor, FormSelect, FormCombobox } from "@/components/forms"
 import { ListPageShell } from "@/components/list-page-shell"
 import { RowActions } from "@/components/row-actions"
 import { apiErrorToast } from "@/lib/api-toast"
@@ -109,7 +110,7 @@ export function TaskStatusManager() {
 
   const boardsQ = useQuery({
     queryKey: ["planning-boards"],
-    queryFn: () => api<Paginated<PlanningBoard>>("/api/planning/boards/"),
+    queryFn: () => apiAll<PlanningBoard>("/api/planning/boards/"),
   })
   const boards = boardsQ.data?.results ?? []
   const boardName = useMemo(
@@ -428,7 +429,7 @@ function StatusDialog({
         </DialogHeader>
         <div className="space-y-3">
           {!isEdit && (
-            <FormSelect
+            <FormCombobox
               label="Board"
               value={board}
               onChange={setBoard}
@@ -438,12 +439,15 @@ function StatusDialog({
                   : []),
                 ...boards.map((b) => ({ value: b.id, label: b.name })),
               ]}
+              searchPlaceholder="Search boards…"
+              emptyText="No boards."
             />
           )}
           <div className="flex items-end gap-3">
             <div className="flex-1 space-y-1.5">
               <label className="text-xs text-muted-foreground">Name</label>
               <Input
+                aria-label="Name"
                 autoFocus
                 value={name}
                 onChange={(e) => setName(e.target.value)}
@@ -470,6 +474,7 @@ function StatusDialog({
             <div className="w-24 space-y-1.5">
               <label className="text-xs text-muted-foreground">Weight</label>
               <Input
+                aria-label="Weight"
                 type="number"
                 value={weight}
                 onChange={(e) => setWeight(e.target.value)}

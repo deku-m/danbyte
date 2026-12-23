@@ -4,18 +4,25 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type DeviceType, type Paginated } from "@/lib/api"
+import { api } from "@/lib/api"
+import type { DeviceType, ModelPackLimits } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/data-table"
 import { ListPageShell } from "@/components/list-page-shell"
 import { ImportBundleDialog } from "@/components/device-bundle"
 import { buildDeviceTypeColumns } from "@/components/columns/device-type-columns"
-import { useTableFilters, wireFacetColumns } from "@/components/table-filters"
+import {
+  useUrlTableFilters,
+  wireFacetColumns,
+} from "@/components/table-filters"
 import { DeviceTypeBulkBar } from "@/components/device-type-bulk-bar"
 import { DeviceTypeDeleteDialog } from "@/components/device-type-delete-dialog"
 import { DeviceTypeImportDialog } from "@/components/device-type-import-dialog"
+import { ModelPackInstallDialog } from "@/components/model-pack-install-dialog"
 import { DeviceTypeReimportImagesDialog } from "@/components/device-type-reimport-images-dialog"
 import { useMe, objCan } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/device-types/")({
   component: DeviceTypesPage,
@@ -26,17 +33,24 @@ function DeviceTypesPage() {
   const canAdd = canDo("devicetype", "add")
   const canEdit = canDo("devicetype", "change")
   const canDelete = canDo("devicetype", "delete")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<DeviceType | null>(null)
   const [selectedRows, setSelectedRows] = useState<DeviceType[]>([])
   const [importing, setImporting] = useState(false)
   const [importingBundle, setImportingBundle] = useState(false)
   const [reimportingImages, setReimportingImages] = useState(false)
+  const [installingPack, setInstallingPack] = useState(false)
+  // Same gate as Settings → Device library: the server says who may install.
+  const packLimits = useQuery({
+    queryKey: ["model-packs", "limits"],
+    queryFn: () => api<ModelPackLimits>("/api/model-packs/limits/"),
+    enabled: canAdd,
+  })
 
   const query = useQuery({
     queryKey: ["device-types", q],
     queryFn: () =>
-      api<Paginated<DeviceType>>(
+      apiAll<DeviceType>(
         `/api/device-types/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -59,7 +73,7 @@ function DeviceTypesPage() {
     snapshot,
     restore,
     activeCount,
-  } = useTableFilters(facetColumns, allRows)
+  } = useUrlTableFilters(facetColumns, allRows)
   const tagSelection = selectedValues("tags")
 
   const handleDelete = useCallback((d: DeviceType) => setDeleting(d), [])
@@ -110,6 +124,13 @@ function DeviceTypesPage() {
         onChange: setQ,
         placeholder: "Filter by name, model…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/device-types/new">Add device type</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="devicetype" />
@@ -135,6 +156,17 @@ function DeviceTypesPage() {
               </Button>
             </>
           )}
+          {/* A 3D model pack brings types with models, photos and ports;
+              the same dialog as Settings → Device library. */}
+          {packLimits.data?.can_install && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setInstallingPack(true)}
+            >
+              Install pack…
+            </Button>
+          )}
           {/* Recovery tool - rewrites image fields on EXISTING types, so it
               rides the `change` grant, not `add`. */}
           {canEdit && (
@@ -144,11 +176,6 @@ function DeviceTypesPage() {
               onClick={() => setReimportingImages(true)}
             >
               Reimport images
-            </Button>
-          )}
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/device-types/new">Add device type</Link>
             </Button>
           )}
         </>
@@ -176,6 +203,10 @@ function DeviceTypesPage() {
         />
       )}
       <DeviceTypeImportDialog open={importing} onOpenChange={setImporting} />
+      <ModelPackInstallDialog
+        open={installingPack}
+        onOpenChange={setInstallingPack}
+      />
       <ImportBundleDialog
         open={importingBundle}
         onOpenChange={setImportingBundle}

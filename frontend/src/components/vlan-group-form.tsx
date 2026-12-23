@@ -3,17 +3,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useSiteOptions } from "@/lib/use-site-options"
 import { toast } from "sonner"
 
-import {
-  api,
-  type Paginated,
-  type VLANGroup,
-  type VLANGroupWritePayload,
-} from "@/lib/api"
+import { type VLANGroup, type VLANGroupWritePayload } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import {
   FormCombobox,
   FormFooter,
   FormSection,
-  FormSelect,
   FormText,
   FormTextarea,
   useFieldErrors,
@@ -65,7 +60,7 @@ export function VlanGroupForm({
   const sites = useSiteOptions()
   const clusters = useQuery({
     queryKey: ["clusters-picker"],
-    queryFn: () => api<Paginated<ClusterPick>>("/api/clusters/?picker=1"),
+    queryFn: () => apiAll<ClusterPick>("/api/clusters/?picker=1"),
     staleTime: 10 * 60_000,
   })
 
@@ -168,7 +163,7 @@ export function VlanGroupForm({
             emptyText="No sites."
             error={fieldErrors.site_id}
           />
-          <FormSelect
+          <FormCombobox
             label="Cluster"
             value={clusterId}
             onChange={setClusterId}
@@ -179,6 +174,8 @@ export function VlanGroupForm({
             noneLabel="No cluster"
             placeholder="No cluster"
             error={fieldErrors.cluster_id}
+            searchPlaceholder="Search clusters…"
+            emptyText="No clusters."
           />
         </div>
       </FormSection>

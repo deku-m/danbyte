@@ -51,6 +51,32 @@ refused before the script starts, not halfway through.
 
 Scheduled runs use the parameters saved on the Schedule tab.
 
+### As a deploy target
+
+A script can be the runner behind an
+[automation target](iac-runner.md#danbyte-scripts-as-deploy-targets): a
+device's **Deploy** button then starts it with the deployed ids. For that
+it must declare a parameter named `device_ids`; a target refuses a script
+without one. A deploy also sets `event` (`manual`, `bulk`, `auto`, `drift`,
+`provision`) and `object_type` (`device`, or `virtualmachine` for a
+provision), plus the target's extra vars. A dry-run deploy adds
+`dry_run: true`. As a step of a [deploy pipeline](deploy-pipelines.md) it
+also gets `pipeline_run_id`, `step`, `dry_run` and `steps`, the earlier
+steps with their status and output download links.
+
+From a deploy, `device_ids` is always a list of id strings. Pressing
+**Run** by hand passes whatever the Run dialog sends, so a script used both
+ways should accept either:
+
+```python
+ids = run.param("device_ids") or []
+if isinstance(ids, str):
+    ids = [ids]
+```
+
+The deploy run takes its final status from the script run: exit code 0 is
+`succeeded`, anything else (an error, a timeout, a stop) is `failed`.
+
 ## What a script may do
 
 Every run gets a **run token**: an API key minted for that run only, as the
@@ -155,29 +181,81 @@ Being honest about the boundary:
 - It gets no database credentials, no encryption keys and no Django
   settings. Its whole access is the run token.
 - It cannot read another tenant's data, because the token cannot.
-- It is confined with Landlock, a Linux feature that needs no extra
-  package or root. It can read the system and the Python install, and
-  read and write its own work directory, which holds its outputs and its
-  own copy of the SDK. It cannot read `/proc`, the Danbyte directory and
-  its `.env`, backups, media or other runs' files.
-- It cannot connect to the Redis or database ports, open unix sockets,
-  or signal processes outside its own run.
+- It is confined in layers. **Landlock**, a Linux feature that needs no
+  package or root, is always there. **bubblewrap** adds namespaces around
+  it where the `bwrap` program is installed and allowed to run.
 
-Other network connections stay open, so a script can still reach your
-devices and outside services. It still runs as the Danbyte service
-account, not as a separate user, so treat "who may write a script here" as
-a real permission, which is why publishing to everyone and marking trusted
-each need one.
+What each layer blocks:
 
-Confinement needs Linux 5.13 or later with Landlock enabled. Current
-Ubuntu, Debian and RHEL kernels have it, and the default Docker seccomp
-profile allows it. A host that cannot confine a run refuses it, and the
-run fails with that reason. The port block needs Linux 6.7 and the signal
-block 6.12; on an older kernel the run starts and its log names what is
-not blocked.
-`DANBYTE_SCRIPT_SANDBOX=none` runs sandboxed scripts unconfined instead,
-and says so at the top of every run log. See
+| | Landlock alone | bubblewrap + Landlock |
+|---|---|---|
+| Files | Reads the system and the Python install; reads and writes its own work directory | Sees nothing else at all: the system and Python read-only, the work directory, a minimal `/dev`. The script, its SDK copy and the launcher are read-only |
+| `/proc`, the Danbyte directory, `.env`, backups, media, other runs | Denied | Not there |
+| Network | Redis and database ports refused; everything else open, including your devices | No network: one loopback port, relayed to the Danbyte API. Devices and outside services are unreachable |
+| Unix sockets | Refused | Refused |
+| Other processes | Cannot signal or trace processes outside the run | Its own process namespace: it sees only its own processes |
+| User | The service account | `nobody` (65534) in its own user namespace, which cannot create further namespaces; still the service account to the host |
+| Host name, IPC | The host's | Its own |
+| Processes | 256 more than the service account already runs | 256 for the run |
+
+Both layers apply together: inside bubblewrap the run is still under
+Landlock and the unix-socket filter, so a missing or refused `bwrap`
+leaves Landlock alone, never less. It still runs as the Danbyte service
+account on the host, not as a separate user, so treat "who may write a
+script here" as a real permission, which is why publishing to everyone
+and marking trusted each need one.
+
+The first line of every run log names the layers in force, for example
+`Sandbox: bubblewrap, Landlock, seccomp.` When bubblewrap is installed
+but cannot run, the next line says why. Each worker tests `bwrap` once
+and shares the answer for ten minutes.
+
+### Choosing the level
+
+`DANBYTE_SCRIPT_SANDBOX` picks it. See
 [Settings](../reference/settings.md#scripts-danbyte_script_sandbox).
+
+| Value | Means |
+|---|---|
+| `auto` | Default. bubblewrap + Landlock where `bwrap` works, Landlock alone where it does not |
+| `bwrap` | bubblewrap + Landlock, or the run is refused |
+| `landlock` | Landlock alone. Scripts keep the network, so they can reach your devices |
+| `none` | Unconfined, and every run log says so |
+
+A script that talks to devices directly, rather than through the
+Danbyte API, needs `landlock`: under bubblewrap its only network is the
+API.
+
+Landlock needs Linux 5.13 or later with Landlock enabled. Current Ubuntu,
+Debian and RHEL kernels have it, and the default Docker seccomp profile
+allows it. Every level except `none` refuses a run on a host without
+it, and the run fails with that reason. The port block needs Linux 6.7
+and the signal block 6.12; on an older kernel the run starts and its log
+names what is not blocked.
+
+bubblewrap needs the `bubblewrap` package (`install.sh` installs it unless
+given `--without-bubblewrap`; an existing install it is added to keeps its
+scripts on Landlock until `.env` says otherwise; see
+[Installation](../getting-started/installation.md)) and unprivileged user
+namespaces. Ubuntu 24.04 and later allow them for `bwrap` through its
+AppArmor profile, and Debian allows them by default. Docker's default
+profiles refuse them; see
+[Docker → Script sandbox](../getting-started/docker.md#script-sandbox).
+
+Under bubblewrap the script reaches the API at the same URL, except that
+an address becomes `127.0.0.1` and a port below 1024 becomes 8080; a host
+name is kept, so TLS still checks it. With an `https`
+`DANBYTE_INTERNAL_URL`, use a host name, not an address.
+
+## Versions
+
+The **Versions** tab lists every saved source of the script from the change
+log, with who saved it and when. Tick one to diff it against the current
+source, or two to compare them, and **Restore this version** saves the old
+source as a new version through a normal edit - the owner and `trust` rules
+above still apply. See
+[Versions and restore](export-templates.md#versions-and-restore) for the
+endpoints and what the change log does not keep.
 
 ## Permissions
 
@@ -185,9 +263,27 @@ and says so at the top of every run log. See
 |---|---|
 | `script: view` | See the scripts shared with them |
 | `script: add` / `change` / `delete` | Author and manage scripts |
-| `script: run` | Run one, and stop a run |
-| `script: trust` | Mark a script trusted, edit one without clearing that, and edit or schedule scripts that run as their owner |
+| `script: run` | Run one, and stop a run; also needed to set it on, or deploy through, a script deploy target |
+| `script: trust` | Mark a script trusted, edit one without clearing that, edit or schedule scripts that run as their owner, and set or deploy through a trusted script on a deploy target |
 | `scripts.publish` | Publish a script to everyone in the tenant |
+
+## Bulk changes
+
+Tick rows in the script list - with `script: change` or `delete` - to reveal the
+bulk bar. Every action reaches only the scripts you can see, as the list does:
+
+- **Enable** and **Disable** switch every selected script on or off.
+- **Export** downloads the selected scripts as CSV, Excel or JSON. Export and
+  import, here and from **Import / Export**, read only the scripts you can see:
+  a private script of someone else's never leaves in a file, and an import does
+  not match it.
+- **Edit** sets **Enabled** or the **Description**. The code, who it runs as,
+  its sharing and its schedule stay per script, under the rules above.
+- **Delete** first shows what would happen - with the runs that go along - then
+  deletes the scripts.
+
+`POST /api/scripts/bulk-update/` needs `script: change`;
+`POST /api/scripts/bulk-delete/` needs `script: delete`.
 
 ## From the shell
 

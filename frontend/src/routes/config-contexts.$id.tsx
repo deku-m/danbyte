@@ -1,6 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
-import { Pencil, Trash2 } from "lucide-react"
 import { useCallback, useState } from "react"
 import type { ReactNode } from "react"
 
@@ -8,14 +7,17 @@ import { useUrlTab } from "@/lib/use-url-tab"
 import { api } from "@/lib/api"
 import type { ConfigContext } from "@/lib/api"
 import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
 import { TimeCell } from "@/components/cells/time-ago"
 import { KvCard, dash } from "@/components/kv-card"
 import type { KvRow } from "@/components/kv-card"
+import { Loading } from "@/components/loading"
 import { QueryError } from "@/components/query-error"
+import { TagList } from "@/components/cells/tag-list"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
+import { FileViewer } from "@/components/file-viewer"
 import { ConfigContextDeleteDialog } from "@/components/config-context-delete-dialog"
 import { useMe } from "@/lib/use-me"
 
@@ -34,8 +36,7 @@ function ConfigContextDetail() {
     queryKey: ["config-context", id],
     queryFn: () => api<ConfigContext>(`/api/config-contexts/${id}/`),
   })
-  if (q.isLoading)
-    return <p className="p-6 text-sm text-muted-foreground">Loading…</p>
+  if (q.isLoading) return <Loading />
   if (q.isError)
     return (
       <div className="p-6">
@@ -52,7 +53,8 @@ function scopeCount(c: ConfigContext): number {
     c.regions.length +
     c.sites.length +
     c.device_roles.length +
-    c.platforms.length
+    c.platforms.length +
+    c.tags.length
   )
 }
 
@@ -69,26 +71,15 @@ function Body({ context: c }: { context: ConfigContext }) {
       backLabel="Config contexts"
       title={c.name}
       presence={{ type: "configcontext", id: c.id }}
-      actions={
-        <>
-          {canDo("configcontext", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/config-contexts/$id/edit" params={{ id: c.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("configcontext", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(c)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canDo("configcontext", "change") && (
+          <EditButton to="/config-contexts/$id/edit" params={{ id: c.id }} />
+        )
+      }
+      remove={
+        canDo("configcontext", "delete") && (
+          <DeleteButton onClick={() => setDeleting(c)} />
+        )
       }
       hero={
         <DetailHero
@@ -230,6 +221,14 @@ function ContextOverview({ context: c }: { context: ConfigContext }) {
         {p.name}
       </Link>
     )),
+    {
+      label: "Tags",
+      value: c.tags.length ? (
+        <TagList tags={c.tags} listTo="/devices" />
+      ) : (
+        <span className="text-muted-foreground">Any</span>
+      ),
+    },
   ]
 
   const record: KvRow[] = [
@@ -256,9 +255,13 @@ function ContextOverview({ context: c }: { context: ConfigContext }) {
         ) : (
           // Scrolls in its own box: a context blob can be long *and* wide, and
           // neither may push the page into a horizontal scroll.
-          <pre className="max-h-[32rem] overflow-auto rounded-lg border border-border bg-muted/40 p-3 font-mono text-[12px] leading-relaxed">
-            {JSON.stringify(c.data, null, 2)}
-          </pre>
+          <FileViewer
+            text={JSON.stringify(c.data, null, 2)}
+            filename={`${c.name}.json`}
+            language="json"
+            storageKey="config-context"
+            label="Context data"
+          />
         )}
       </section>
     </div>

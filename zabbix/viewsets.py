@@ -7,7 +7,7 @@ merely inert.
 from __future__ import annotations
 
 from rest_framework.decorators import action
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -17,6 +17,7 @@ from api.views import _get_active_tenant
 from api.viewsets import TenantScopedViewSet
 from auth_api import rbac
 from integrations.toggles import IntegrationToggleMixin, integration_enabled
+from monitoring.external.queue import ChangeQueueMixin
 
 from .models import (
     ZabbixAdoptionRule,
@@ -104,13 +105,29 @@ class ZabbixConnectionViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     @action(detail=True, methods=["post"], url_path="sync-maintenance")
     def sync_maintenance(self, request, pk=None):
         """Reconcile Danbyte's windows into Zabbix now. The same function the
-        timer and the workflow hooks run, so the button cannot drift."""
-        from .maintenance import reconcile
+        timer and the workflow hooks run, so the button cannot drift - and it
+        heals: a window whose period lost its id is adopted by name.
+
+        Never a second pass beside one already queued or running: that is
+        how a period gets created twice. 202 with ``busy`` says which.
+        """
+        from .maintenance import is_queued, reconcile_locked
 
         conn = self.get_object()
         if not conn.sync_maintenance:
             return Response({"detail": "Maintenance sync is off."}, status=400)
-        return Response(reconcile(conn))
+        if is_queued(conn.pk):
+            return Response(
+                {"busy": "queued", "detail": "A maintenance sync is already queued."},
+                status=202,
+            )
+        counts = reconcile_locked(conn)
+        if counts is None:
+            return Response(
+                {"busy": "running", "detail": "A maintenance sync is already running."},
+                status=202,
+            )
+        return Response(counts)
 
 
 class ZabbixMaintenanceViewSet(IntegrationToggleMixin, TenantScopedViewSet):
@@ -154,9 +171,10 @@ class ZabbixHostLinkViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         forget(conn, device)
 
 
-class ZabbixChangeViewSet(IntegrationToggleMixin, TenantScopedViewSet):
+class ZabbixChangeViewSet(IntegrationToggleMixin, ChangeQueueMixin, TenantScopedViewSet):
     """The review queue. Changes are proposed by a sync pass, never created
-    here - so this offers apply, dismiss, and nothing else."""
+    here - so this offers apply, dismiss, restore and apply-all (the shared
+    queue actions), and nothing else."""
 
     integration_keys = ("zabbix",)
     http_method_names = ["get", "post", "head", "options"]
@@ -165,71 +183,23 @@ class ZabbixChangeViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         .order_by("kind", "-created_at")
     )
     serializer_class = ZabbixChangeSerializer
+    change_model = ZabbixChange
+    connection_model = ZabbixConnection
 
-    def get_queryset(self):
-        qs = super().get_queryset()
-        params = self.request.query_params if self.request else {}
-        conn = params.get("connection")
-        if conn:
-            qs = qs.filter(connection_id=conn)
-        # The queue by default; `?ignored=1` is the dismissed pile, which
-        # exists so a mis-click is not a permanent silence.
-        return qs.filter(ignored=params.get("ignored") in ("1", "true"))
-
-    @action(detail=True, methods=["post"])
-    def restore(self, request, pk=None):
-        """Un-dismiss. Back in the queue; the next pass re-checks it anyway."""
-        change = ZabbixChange.objects.filter(
-            pk=pk, tenant=_get_active_tenant(request), ignored=True
-        ).first()
-        if change is None:
-            return Response({"detail": "Not found."}, status=404)
-        change.ignored = False
-        change.save(update_fields=["ignored"])
-        return Response({"ok": True})
-
-    @action(detail=True, methods=["post"])
-    def apply(self, request, pk=None):
-        """Do this one write. The operator's act, not Danbyte's."""
-        from .client import ZabbixError
+    def apply_change(self, change) -> str:
         from .provision import apply_change
 
-        change = self.get_object()
-        try:
-            return Response({"ok": True, "detail": apply_change(change)})
-        except ValueError as exc:
-            return Response({"ok": False, "detail": str(exc)}, status=400)
-        except ZabbixError as exc:
-            return Response({"ok": False, "detail": str(exc)}, status=502)
+        return apply_change(change)
 
-    @action(detail=True, methods=["post"])
-    def dismiss(self, request, pk=None):
-        """Not now. Kept, so the next pass does not raise it again."""
-        change = self.get_object()
-        change.ignored = True
-        change.save(update_fields=["ignored"])
-        return Response({"ok": True})
-
-    @action(detail=False, methods=["post"], url_path="apply-all")
-    def apply_all(self, request):
-        """Apply every applicable proposal for one connection.
-
-        Ambiguous ones are skipped - they need a person, and "apply all" must
-        not quietly resolve them by guessing.
-        """
-        from api.views import _get_active_tenant
-
+    def apply_pending(self, conn) -> dict:
         from .provision import apply_pending
 
-        # Scoped to the active tenant, not just looked up by id: a connection
-        # id is a UUID somebody could have from anywhere.
-        conn = ZabbixConnection.objects.filter(
-            pk=request.data.get("connection"),
-            tenant=_get_active_tenant(request),
-        ).first()
-        if conn is None:
-            return Response({"detail": "Unknown connection."}, status=404)
-        return Response(apply_pending(conn))
+        return apply_pending(conn)
+
+    def remote_errors(self) -> tuple:
+        from .client import ZabbixError
+
+        return (ZabbixError,)
 
 
 class ZabbixProvisionRuleViewSet(IntegrationToggleMixin, TenantScopedViewSet):
@@ -244,9 +214,42 @@ class ZabbixProvisionRuleViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     serializer_class = ZabbixProvisionRuleSerializer
 
     def get_queryset(self):
+        from audit.api import scope_generic_links
+
         qs = super().get_queryset()
         conn = self.request.query_params.get("connection") if self.request else None
-        return qs.filter(connection_id=conn) if conn else qs
+        qs = qs.filter(connection_id=conn) if conn else qs
+        # A rule about a site, role, type, … is in reach only when that
+        # object is; the tenant-wide rule names none.
+        return scope_generic_links(
+            self.request, qs, type_field="scope", resolve=_rule_target_model,
+            keep_unlinked=True,
+        )
+
+    def _check_target(self, serializer):
+        from audit.api import _can_view_object
+
+        scope = serializer.validated_data.get(
+            "scope", getattr(serializer.instance, "scope", None)
+        )
+        oid = serializer.validated_data.get(
+            "object_id", getattr(serializer.instance, "object_id", None)
+        )
+        if oid is None:
+            return
+        model = _rule_target_model(scope)
+        if model is None or not _can_view_object(
+            self.request, model._meta.label_lower, str(oid)
+        ):
+            raise ValidationError({"object_id": "Not found in this tenant."})
+
+    def perform_create(self, serializer):
+        self._check_target(serializer)
+        super().perform_create(serializer)
+
+    def perform_update(self, serializer):
+        self._check_target(serializer)
+        super().perform_update(serializer)
 
     @action(detail=False, methods=["get"])
     def scopes(self, request):
@@ -287,6 +290,22 @@ _SCOPE_ENDPOINT = {
     ZabbixProvisionRule.SCOPE_TYPE: "/api/device-types/",
     ZabbixProvisionRule.SCOPE_MANUFACTURER: "/api/manufacturers/",
 }
+
+#: The model a provision rule's ``scope`` names (``object_id`` is its row).
+_SCOPE_MODEL = {
+    ZabbixProvisionRule.SCOPE_SITE: "Site",
+    ZabbixProvisionRule.SCOPE_ROLE: "DeviceRole",
+    ZabbixProvisionRule.SCOPE_PLATFORM: "Platform",
+    ZabbixProvisionRule.SCOPE_TYPE: "DeviceType",
+    ZabbixProvisionRule.SCOPE_MANUFACTURER: "Manufacturer",
+}
+
+
+def _rule_target_model(scope):
+    from django.apps import apps
+
+    name = _SCOPE_MODEL.get(scope)
+    return apps.get_model("api", name) if name else None
 
 
 class ZabbixHostStatusView(APIView):

@@ -171,6 +171,48 @@ class DevicePlacementTests(DinMountingTestCase):
         self.assertEqual(_context(d, SPECS["device"])["cabinet"], "K1 · R1 @ 120 mm")
 
 
+class SiemensRailTests(CabinetTestCase):
+    """The SIMATIC mounting rails: an S7-1500 type that also fits TS 35 (on an
+    adapter) goes on either; an S7-300-only type is refused on TS 35."""
+
+    def setUp(self):
+        super().setUp()
+        cab = self._cabinet(rails=[
+            rail("R1", 0, 100, 400, "s7-1500"), rail("R2", 0, 250, 400, "s7-300"),
+            rail("R3", 0, 400, 400),
+        ]).json()
+        self.rails = {r.label: r for r in DinRail.objects.filter(cabinet_id=cab["id"])}
+        self.cpu = DeviceType.objects.create(tenant=self.tenant, name="CPU 1515", width_mm=70,
+                                             height_mm=147, din_profiles=["s7-1500", "ts35"])
+        self.s7300 = DeviceType.objects.create(tenant=self.tenant, name="CPU 315", width_mm=40,
+                                               height_mm=125, din_profiles=["s7-300"])
+
+    def mount(self, name, label, dtype):
+        return self.client.post("/api/devices/", {
+            "name": name, "device_type_id": str(dtype.id),
+            "din_rail_id": str(self.rails[label].id), "din_offset_mm": 0}, format="json")
+
+    def test_placement_by_profile(self):
+        self.assertEqual(self.mount("a", "R1", self.cpu).status_code, 201)
+        self.assertEqual(self.mount("b", "R3", self.cpu).status_code, 201)
+        r = self.mount("c", "R2", self.cpu)
+        self.assertEqual(r.json(), {"din_rail_id": ["CPU 1515 does not mount on a S7-300 rail."]})
+        self.assertEqual(self.mount("d", "R2", self.s7300).status_code, 201)
+        r = self.mount("e", "R3", self.s7300)
+        self.assertEqual(r.json(), {"din_rail_id": ["CPU 315 does not mount on a TS 35 rail."]})
+
+    def test_the_profile_filter(self):
+        self.mount("a", "R1", self.cpu)
+        self.mount("d", "R2", self.s7300)
+
+        def names(q):
+            return [d["name"] for d in self.client.get(f"/api/devices/?{q}").json()["results"]]
+
+        self.assertEqual(names("din_profile=s7-1500"), ["a"])
+        self.assertEqual(names("din_profile=s7-300"), ["d"])
+        self.assertEqual(names("din_profile=ts35"), ["a"])
+
+
 class RailsWithDevicesTests(DinMountingTestCase):
     def setUp(self):
         super().setUp()
@@ -186,12 +228,12 @@ class RailsWithDevicesTests(DinMountingTestCase):
     def test_a_rail_keeps_room_and_a_profile_for_its_devices(self):
         r1 = {**self.rails[0], "length_mm": 280}
         r = self.client.patch(self.url, {"rails": [r1, self.rails[1]]}, format="json")
-        self.assertEqual(r.json(), {"rails": [
-            {"length_mm": ["Too short for its devices (needs 290 mm)."]}, {},
-        ]})
+        self.assertEqual(r.json(), {"rails": {
+            "0": {"length_mm": ["Too short for its devices (needs 290 mm)."]},
+        }})
         r1 = {**self.rails[0], "profile": "g32"}
         r = self.client.patch(self.url, {"rails": [r1, self.rails[1]]}, format="json")
-        self.assertEqual(r.json()["rails"][0], {"profile": ["plc-1 cannot mount on a G 32 rail."]})
+        self.assertEqual(r.json()["rails"]["0"], {"profile": ["plc-1 cannot mount on a G 32 rail."]})
         # Moving the rail is fine: its devices move with it.
         r1 = {**self.rails[0], "x_mm": 50, "y_mm": 120, "length_mm": 300}
         r = self.client.patch(self.url, {"rails": [r1, self.rails[1]]}, format="json")

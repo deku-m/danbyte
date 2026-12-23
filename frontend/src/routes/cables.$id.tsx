@@ -1,28 +1,25 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { CustomFieldValues } from "@/components/custom-field-display"
 import { useUrlTab } from "@/lib/use-url-tab"
-import {
-  AutoRouteButton,
-  TraceOnMapButton,
-  TraceOnSiteMapButton,
-} from "@/components/trace-on-map-button"
+import { AutoRouteButton, CableShowOn } from "@/components/trace-on-map-button"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArrowLeftRight, Network, Pencil, Trash2 } from "lucide-react"
+import { ArrowLeftRight } from "lucide-react"
 import { useCallback, useState } from "react"
 
 import { api } from "@/lib/api"
 import type { Cable, Termination, TraceGraph } from "@/lib/api"
 import { StatusBadge } from "@/components/status-badge"
-import { Button } from "@/components/ui/button"
 import { TagList } from "@/components/cells/tag-list"
 import { KvCard, dash } from "@/components/kv-card"
 import type { KvRow } from "@/components/kv-card"
 import { QueryError } from "@/components/query-error"
 import { CableDeleteDialog } from "@/components/cable-delete-dialog"
-import { PrintLabelButton } from "@/components/print-label-button"
+import { PrintLabelMenuItem } from "@/components/print-label-button"
 import { CableRoutingCard } from "@/components/cable-routing-card"
+import { CableWayCard } from "@/components/cable-way-card"
 import { CableTracePath, traceUrl } from "@/components/cable-trace-path"
 import { TraceSection } from "@/components/topology/trace-section"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
@@ -134,7 +131,9 @@ function Body({ cable: c }: { cable: Cable }) {
     const ids = [...(c.a_terminations ?? []), ...(c.b_terminations ?? [])]
       // Off-box ends carry their owner's id under `device`; the topology map
       // takes device ids only, so don't hand it a circuit or a panel.
-      .filter((t) => t.kind !== "circuit_termination" && t.kind !== "power_feed")
+      .filter(
+        (t) => t.kind !== "circuit_termination" && t.kind !== "power_feed"
+      )
       .map((t) => t.device?.id)
       .filter((x): x is string => !!x)
     const uniq = [...new Set(ids)]
@@ -154,43 +153,27 @@ function Body({ cable: c }: { cable: Cable }) {
         </span>
       }
       presence={{ type: "cable", id: c.id }}
+      edit={
+        canDo("cable", "change") && (
+          <EditButton to="/cables/$id/edit" params={{ id: c.id }} />
+        )
+      }
       actions={
         <>
+          <CableShowOn
+            cableId={c.id}
+            topology={
+              topoDevices ? { devices: topoDevices, panels: topoPanels } : null
+            }
+          />
           <AutoRouteButton cableId={c.id} />
-          {topoDevices && (
-            <Button variant="outline" size="sm" asChild>
-              <Link
-                to="/topology"
-                search={{
-                  devices: topoDevices,
-                  ...(topoPanels ? { panels: true } : {}),
-                }}
-              >
-                <Network className="h-3.5 w-3.5" /> Topology
-              </Link>
-            </Button>
-          )}
-          <TraceOnMapButton cableId={c.id} />
-          <TraceOnSiteMapButton cableId={c.id} />
-          <PrintLabelButton objectType="cable" ids={[c.id]} />
-          {canDo("cable", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/cables/$id/edit" params={{ id: c.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("cable", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(c)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
         </>
+      }
+      exports={<PrintLabelMenuItem objectType="cable" ids={[c.id]} />}
+      remove={
+        canDo("cable", "delete") && (
+          <DeleteButton onClick={() => setDeleting(c)} />
+        )
       }
       hero={
         <DetailHero
@@ -200,7 +183,7 @@ function Body({ cable: c }: { cable: Cable }) {
           }
           mono
           badges={<StatusBadge status={c.status} />}
-          tags={c.tags.length > 0 && <TagList tags={c.tags} />}
+          tags={c.tags.length > 0 && <TagList tags={c.tags} listTo="/cables" />}
           description={c.description}
         >
           {/* The flat end-to-end run when it can be drawn; the classic A ↔ B
@@ -285,6 +268,14 @@ function CableOverview({ cable: c }: { cable: Cable }) {
     { label: "Label", value: c.label || dash },
     { label: "Status", value: <StatusBadge status={c.status} /> },
     { label: "Type", value: c.type_display || dash },
+    ...(c.pve_vnet
+      ? [
+          {
+            label: "Proxmox VNet",
+            value: <span className="font-mono">{c.pve_vnet}</span>,
+          } satisfies KvRow,
+        ]
+      : []),
   ]
 
   const physical: KvRow[] = [
@@ -325,7 +316,12 @@ function CableOverview({ cable: c }: { cable: Cable }) {
           layout="cards"
         />
       </div>
-      <CableRoutingCard cableId={c.id} />
+      {/* Trays run between racks: a cable with both ends in one rack has
+          only its way (below). */}
+      {!c.ways?.some((w) => w.end === "AB") && (
+        <CableRoutingCard cableId={c.id} />
+      )}
+      <CableWayCard cableId={c.id} />
       {c.is_fiber && modelling !== "off" && <CableFibers cable={c} />}
     </div>
   )
@@ -365,6 +361,7 @@ function CableFibers({ cable: c }: { cable: Cable }) {
         <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <span>Strands</span>
           <Input
+            aria-label="Strands"
             type="number"
             min={0}
             max={2048}

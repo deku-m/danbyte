@@ -19,6 +19,7 @@ import {
   type TagOption,
   type VRFOption,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { addressInRange, ipToBigInt } from "@/lib/prefix-tree"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -33,7 +34,6 @@ import {
   FormCombobox,
   FormFooter,
   FormSection,
-  FormSelect,
   FormStatusSelect,
   FormText,
   FormTextarea,
@@ -41,6 +41,10 @@ import {
 } from "@/components/forms"
 import { InfoTip } from "@/components/ui/info-tip"
 import { usePlanTarget, useSaveObject } from "@/lib/save-object"
+import {
+  ScanExemptField,
+  useScanExemptDraft,
+} from "@/components/discovery/scan-exempt-field"
 
 export interface IpFormInitial {
   address?: string
@@ -71,6 +75,9 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
   const { fieldErrors, handleApiError, reset } = useFieldErrors()
   const saveObject = useSaveObject()
   const planning = !!usePlanTarget()
+  // Discovery's "Do not scan" (#451): written once the address saved; not
+  // offered while planning (the exempt call is not staged).
+  const scanExempt = useScanExemptDraft("ipaddress", planning ? null : ip)
   // Cloneable fields read from the edit object or the clone seed; the address
   // and device/interface assignment read from `ip`/`initial` only, so a clone
   // starts unaddressed and unassigned.
@@ -231,13 +238,13 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
   // the chosen site/VRF, same as AssignIpDialog).
   const sites = useQuery({
     queryKey: ["sites-picker"],
-    queryFn: () => api<Paginated<SiteOption>>("/api/sites/?picker=1"),
+    queryFn: () => apiAll<SiteOption>("/api/sites/?picker=1"),
     enabled: !isEdit,
     staleTime: 5 * 60_000,
   })
   const vrfs = useQuery({
     queryKey: ["vrfs-picker"],
-    queryFn: () => api<Paginated<VRFOption>>("/api/vrfs/?picker=1"),
+    queryFn: () => apiAll<VRFOption>("/api/vrfs/?picker=1"),
     enabled: !isEdit,
     staleTime: 5 * 60_000,
   })
@@ -279,49 +286,46 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
   }, [rangesOnly, rangeId, ranges])
 
   const statuses = useQuery({
-    queryKey: ["statuses-picker"],
-    queryFn: () => api<Paginated<StatusOption>>("/api/statuses/"),
+    queryKey: ["statuses", "ipaddress"],
+    queryFn: () =>
+      apiAll<StatusOption>("/api/statuses/?available_to=ipaddress"),
     staleTime: 10 * 60_000,
   })
   const roles = useQuery({
     queryKey: ["ip-roles-picker"],
-    queryFn: () => api<Paginated<IPRoleOption>>("/api/ip-roles/"),
+    queryFn: () => apiAll<IPRoleOption>("/api/ip-roles/"),
     staleTime: 10 * 60_000,
   })
   const vms = useQuery({
     queryKey: ["vms-picker"],
     queryFn: () =>
-      api<Paginated<{ id: string; name: string }>>(
-        "/api/virtual-machines/?picker=1"
-      ),
+      apiAll<{ id: string; name: string }>("/api/virtual-machines/?picker=1"),
     staleTime: 5 * 60_000,
   })
   const vmInterfaces = useQuery({
     queryKey: ["vm-interfaces-picker", vmId],
     queryFn: () =>
-      api<Paginated<{ id: string; name: string }>>(
-        `/api/vm-interfaces/?vm=${vmId}`
-      ),
+      apiAll<{ id: string; name: string }>(`/api/vm-interfaces/?vm=${vmId}`),
     enabled: !!vmId,
     staleTime: 60_000,
   })
   const interfaces = useQuery({
     queryKey: ["interfaces-picker", deviceId],
     queryFn: () =>
-      api<Paginated<InterfaceOption>>(`/api/interfaces/?device=${deviceId}`),
+      apiAll<InterfaceOption>(`/api/interfaces/?device=${deviceId}`),
     enabled: !!deviceId,
     staleTime: 60_000,
   })
   const switchInterfaces = useQuery({
     queryKey: ["interfaces-picker", switchId],
     queryFn: () =>
-      api<Paginated<InterfaceOption>>(`/api/interfaces/?device=${switchId}`),
+      apiAll<InterfaceOption>(`/api/interfaces/?device=${switchId}`),
     enabled: !!switchId,
     staleTime: 60_000,
   })
   const tags = useQuery({
     queryKey: ["tags-picker"],
-    queryFn: () => api<Paginated<TagOption>>("/api/tags/"),
+    queryFn: () => apiAll<TagOption>("/api/tags/"),
     staleTime: 10 * 60_000,
   })
 
@@ -353,7 +357,7 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
   const dhcpResQuery = useQuery({
     queryKey: ["dhcp-reservation", "for-ip", address.trim()],
     queryFn: () =>
-      api<Paginated<DhcpReservation>>(
+      apiAll<DhcpReservation>(
         `/api/dhcp-reservations/?${new URLSearchParams({ search: address.trim() })}`
       ),
     enabled: !!address.trim() && !!dhcpScopes.data,
@@ -434,6 +438,7 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
         id: isEdit ? ip!.id : undefined,
         payload,
       })
+      await scanExempt.commit()
       // Primary IP lives on the device/VM, so it takes a second request.
       // Unticking has to clear it, or the box would only ever turn on.
       if (saved.assigned_device && isPrimary !== !!ip?.is_primary_for_device) {
@@ -458,8 +463,9 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
     onSuccess: (saved) => {
       qc.invalidateQueries({ queryKey: ["prefix-ips"] })
       qc.invalidateQueries({ queryKey: ["prefix-space-map"] })
-      // The device and interface IP tabs - Add IP returns to them.
+      // The device, VM and interface IP tabs - Add IP returns to them.
       qc.invalidateQueries({ queryKey: ["device-ips"] })
+      qc.invalidateQueries({ queryKey: ["vm-ips"] })
       qc.invalidateQueries({ queryKey: ["interface-ips"] })
       qc.invalidateQueries({ queryKey: ["ip", saved.id] })
       toast.success(
@@ -568,7 +574,7 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
                   error={fieldErrors.prefix_id}
                 />
                 {ranges.length > 0 && (
-                  <FormSelect
+                  <FormCombobox
                     label="Range"
                     hint={
                       rangesOnly
@@ -586,6 +592,8 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
                         ? `${r.start_address} – ${r.end_address} · ${r.description}`
                         : `${r.start_address} – ${r.end_address}`,
                     }))}
+                    searchPlaceholder="Search ranges…"
+                    emptyText="No ranges."
                   />
                 )}
               </>
@@ -704,7 +712,7 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
                 placeholder="No device"
                 error={fieldErrors.assigned_device_id}
               />
-              <FormSelect
+              <FormCombobox
                 label="Interface"
                 value={interfaceId}
                 onChange={setInterfaceId}
@@ -716,6 +724,8 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
                   label: i.name,
                 }))}
                 error={fieldErrors.assigned_interface_id}
+                searchPlaceholder="Search interfaces…"
+                emptyText="No interfaces."
               />
             </div>
 
@@ -738,7 +748,7 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
                 emptyText="No virtual machines."
                 error={fieldErrors.assigned_vm_id}
               />
-              <FormSelect
+              <FormCombobox
                 label="VM interface"
                 value={vmInterfaceId}
                 onChange={setVmInterfaceId}
@@ -750,6 +760,8 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
                   label: i.name,
                 }))}
                 error={fieldErrors.assigned_vm_interface_id}
+                searchPlaceholder="Search interfaces…"
+                emptyText="No interfaces."
               />
             </div>
 
@@ -765,7 +777,7 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
                 placeholder="No switch"
                 error={fieldErrors.switch_id}
               />
-              <FormSelect
+              <FormCombobox
                 label="Switch port"
                 value={switchInterfaceId}
                 onChange={setSwitchInterfaceId}
@@ -777,6 +789,8 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
                   label: i.name,
                 }))}
                 error={fieldErrors.switch_interface_id}
+                searchPlaceholder="Search ports…"
+                emptyText="No ports."
               />
             </div>
 
@@ -890,6 +904,11 @@ export function IpForm({ ip, initial, clone, onSaved, onCancel }: IpFormProps) {
               </div>
             )}
           </FormSection>
+          {scanExempt.show && (
+            <FormSection title="Discovery" card>
+              <ScanExemptField draft={scanExempt} via={ip?.scan_exempt_via} />
+            </FormSection>
+          )}
         </FormColumn>
       </FormColumns>
 

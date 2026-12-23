@@ -3,6 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type {
   CheckStatus,
   MonitoringEngine,
@@ -26,11 +27,13 @@ import {
   FormSelect,
   FormText,
   useFieldErrors,
+  FormCombobox,
 } from "@/components/forms"
 import { CheckStatusBadge } from "@/components/monitoring/status-badge"
 import { DeviceTypePicker } from "@/components/device-type-picker"
 import { IdMultiSelect } from "@/components/cells/id-multi-select"
 import { useSaveObject } from "@/lib/save-object"
+import { useTimezoneOptions } from "@/lib/use-timezones"
 
 /** Create or edit the Zabbix connection (#162). */
 export function ZabbixConnectionDialog({
@@ -113,6 +116,10 @@ function ConnectionForm({
   const [syncMaint, setSyncMaint] = useState(
     connection?.sync_maintenance ?? false
   )
+  const [serverZone, setServerZone] = useState(
+    connection?.server_timezone ?? ""
+  )
+  const timezoneOptions = useTimezoneOptions()
   const [writeAcks, setWriteAcks] = useState(
     connection?.write_acknowledgements ?? false
   )
@@ -153,7 +160,7 @@ function ConnectionForm({
   // name meant a second Zabbix could answer for the first.
   const engines = useQuery({
     queryKey: ["zabbix-engine-picker"],
-    queryFn: () => api<Paginated<MonitoringEngine>>("/api/monitoring/engines/"),
+    queryFn: () => apiAll<MonitoringEngine>("/api/monitoring/engines/"),
     staleTime: 60_000,
   })
   // Small catalogs, read whole; the device-type catalog is not, and gets the
@@ -224,6 +231,7 @@ function ConnectionForm({
           prune_hosts: prune,
           prune_after_days: Number(pruneAfter) || 0,
           sync_maintenance: syncMaint,
+          server_timezone: serverZone,
           write_acknowledgements: writeAcks,
           read_inventory: readInventory,
           read_host_status: readStatus,
@@ -298,7 +306,7 @@ function ConnectionForm({
             <Field
               label="Engines"
               hint={engineOptions.length ? undefined : "None yet"}
-              info="The monitoring engines that read through this connection. Create one of kind Zabbix under Governance → Monitoring engines, then link it here."
+              info="The monitoring engines that read through this connection. Create one of kind Zabbix under Monitoring → Engines, then link it here."
               error={fieldErrors.engines}
             >
               <IdMultiSelect
@@ -383,6 +391,20 @@ function ConnectionForm({
               checked={syncMaint}
               onChange={setSyncMaint}
             />
+            {syncMaint && (
+              <FormCombobox
+                label="Server time zone"
+                info="Zabbix reads a repeating period's start time in its server's time zone. Set it when that differs from the events' zones: each sync converts the start, and the days when it crosses midnight. Where the two zones change clocks on different dates, the sync after a change moves the period. Blank takes each event's own zone."
+                value={serverZone || null}
+                onChange={(v) => setServerZone(v ?? "")}
+                options={timezoneOptions}
+                noneLabel="Same as each event"
+                placeholder="Same as each event"
+                searchPlaceholder="Search zones…"
+                emptyText="No matching zone."
+                error={fieldErrors.server_timezone}
+              />
+            )}
             <FormCheckbox
               label="Write acknowledgements"
               info="Acknowledging a Danbyte alert that Zabbix raised acknowledges the Zabbix problems behind it, with the operator's name and note. Clearing it clears it there."
@@ -428,7 +450,7 @@ function ConnectionForm({
             />
             {adopt && (
               <>
-                <FormSelect
+                <FormCombobox
                   label="Site"
                   hint="when no host group names one"
                   value={adoptSite}
@@ -436,14 +458,18 @@ function ConnectionForm({
                   options={asOptions(sites.data?.results)}
                   noneLabel="None"
                   error={fieldErrors.adopt_site}
+                  searchPlaceholder="Search sites…"
+                  emptyText="No sites."
                 />
-                <FormSelect
+                <FormCombobox
                   label="Role"
                   value={adoptRole}
                   onChange={setAdoptRole}
                   options={asOptions(roles.data?.results)}
                   noneLabel="None"
                   error={fieldErrors.adopt_role}
+                  searchPlaceholder="Search roles…"
+                  emptyText="No roles."
                 />
                 <DeviceTypePicker
                   value={adoptType}

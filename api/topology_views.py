@@ -25,6 +25,17 @@ A device in a virtual chassis the caller may view carries ``vc`` (its
 chassis, member number and whether it is the master), and a hand-picked map
 (``devices=``) takes ``chassis=``: those chassis' members as they are now.
 ``GET /api/topology/chassis/`` lists the chassis the Diagram can place.
+
+``group_clusters=1`` (#517) puts ``cluster`` on every host of a cluster the
+caller may view - a device whose cluster it is, or one running that
+cluster's VMs - and adds ``clusters``: each cluster's member nodes and its
+cables to other nodes, counted per far node. A virtual chassis member is
+never a cluster host here: its chassis groups it.
+
+A circuit from a site to a provider network adds that network as a node of
+its own and a ``circuit`` edge to it (#466), and a circuit between two sites
+whose ends are both cabled to devices on the map one ``circuit`` edge
+between them - ``api/topology_provider.py``.
 """
 from __future__ import annotations
 
@@ -33,6 +44,7 @@ from collections import deque
 from collections.abc import Mapping
 from datetime import UTC, datetime
 
+from django.core.exceptions import EmptyResultSet
 from django.db import connection
 from django.db.models import Count, Min, Prefetch, Q
 from drf_spectacular.types import OpenApiTypes
@@ -51,11 +63,14 @@ from rest_framework.response import Response
 from .models import (
     Cable,
     CableTermination,
+    Cluster,
     Device,
     FrontPort,
     RearPort,
     VirtualChassis,
+    VirtualMachine,
 )
+from . import topology_provider
 from .natural import natural, natural_key
 from .views import _get_active_tenant
 from auth_api import rbac
@@ -174,11 +189,27 @@ def _status_mini(status, model):
     }
 
 
+def _port_texts(port, prefix="") -> dict:
+    """A port's label and description for the map's port names (#541), each
+    only when set - read off the port object the walk already holds."""
+    out = {}
+    label = (getattr(port, "label", "") or "").strip()
+    description = (getattr(port, "description", "") or "").strip()
+    if label:
+        out[f"{prefix}label"] = label
+    if description:
+        out[f"{prefix}description"] = description
+    return out
+
+
 def _device_node(d, ports, panel=False):
-    """``ports`` = ordered [{name, kind, pair?}] of this device's cabled ends
-    - ``pair`` names the rear port sharing the row (front ⇄ rear strand).
-    Reads only the relations ``_devices_qs`` joins - no per-node queries."""
-    return {
+    """``ports`` = ordered [{name, kind, pair?, label?, description?}] of
+    this device's cabled ends - ``pair`` names the rear port sharing the row
+    (front ⇄ rear strand), with its own ``pair_label``/``pair_description``.
+    ``port_name`` is the device's own choice of what the map prints a port
+    by (#541), present only when set. Reads only the relations
+    ``_devices_qs`` joins - no per-node queries."""
+    node = {
         "id": f"dev:{d.id}",
         "type": "device",
         "data": {
@@ -206,6 +237,9 @@ def _device_node(d, ports, panel=False):
             "ports": ports,
         },
     }
+    if getattr(d, "topology_port_name", ""):
+        node["data"]["port_name"] = d.topology_port_name
+    return node
 
 
 # ─── Cable endpoints ─────────────────────────────────────────────────────────
@@ -537,6 +571,40 @@ def _terminations_touching(tenant, devices, rear_ids, fronts_of_rear_ids):
     )
 
 
+def _links_around(tenant, devices, through_panels=True):
+    """``_physical_links`` narrowed to the cables with an end on ``devices``
+    (ids or a ``values("id")`` queryset) and, with ``through_panels``, every
+    cable reached from those across front⇄rear pass-throughs - what a walk
+    outward from the devices can cross. Same hop tuples and the same cable
+    order as the whole-tenant load, so a walk that takes the first hop on a
+    port picks the same one (#417)."""
+    cable_ids: set = set()
+    asked_rear: set = set()
+    asked_fronts_of: set = set()
+    rear_ids: set = set()
+    fronts_of: set = set()
+    pending = devices
+    while True:
+        rows = _terminations_touching(tenant, pending, rear_ids, fronts_of)
+        pending = None
+        rear_ids, fronts_of = set(), set()
+        for cid, front_rear_id, rear_id in rows:
+            cable_ids.add(cid)
+            if not through_panels:
+                continue
+            if front_rear_id is not None and front_rear_id not in asked_rear:
+                asked_rear.add(front_rear_id)
+                rear_ids.add(front_rear_id)
+            if rear_id is not None and rear_id not in asked_fronts_of:
+                asked_fronts_of.add(rear_id)
+                fronts_of.add(rear_id)
+        if not (rear_ids or fronts_of):
+            break
+    if not cable_ids:
+        return []
+    return _links_from_cables(_cables_qs(tenant).filter(id__in=cable_ids))
+
+
 def _narrowed_graph(tenant, device_filter_q=None, focus_id=None, depth=1,
                     collapse=True, scope_q=None, collect=None):
     # ``collect`` rides into every assembly pass; each one replaces its keys
@@ -829,13 +897,17 @@ def _graph_from_links(tenant, links, device_filter_q=None, focus_id=None,
             rname = obj.rear_port.name if obj.rear_port_id else None
             if rname and rname in by_name and rname not in consumed_rears                     and by_name[rname][0] == "rear":
                 consumed_rears.add(rname)
-                ports.append({"name": name, "kind": kind, "pair": rname})
+                ports.append({
+                    "name": name, "kind": kind, "pair": rname,
+                    **_port_texts(obj),
+                    **_port_texts(by_name[rname][1], "pair_"),
+                })
             else:
-                ports.append({"name": name, "kind": kind})
+                ports.append({"name": name, "kind": kind, **_port_texts(obj)})
         for name, (kind, obj) in by_name.items():
             if kind == "front" or name in consumed_rears:
                 continue
-            ports.append({"name": name, "kind": kind})
+            ports.append({"name": name, "kind": kind, **_port_texts(obj)})
         nodes.append(_device_node(d, ports, panel=panel))
 
     if collect is not None:
@@ -1387,12 +1459,17 @@ def _plain_cable_edges(tenant, f_qs, attr, skip_cable_ids):
     created_at, cable id, rank)`` per group pair and type: the device
     graph's edges between two groups on the cables outside
     ``skip_cable_ids``, which are plain device-to-device hops. One query;
-    the device scope is ``f_qs``'s own SQL."""
+    the device scope is ``f_qs``'s own SQL. A scope Django proves empty
+    (an RBAC constraint such as ``name__in: []``) has no SQL to embed: no
+    devices, so no edges (#368)."""
     qn = connection.ops.quote_name
     term = CableTermination._meta
-    f_sql, f_params = (
-        f_qs.order_by().values_list("id", f"{attr}_id").query.sql_with_params()
-    )
+    try:
+        f_sql, f_params = (
+            f_qs.order_by().values_list("id", f"{attr}_id").query.sql_with_params()
+        )
+    except EmptyResultSet:
+        return []
     devices, joins = [], []
     for i, point in enumerate(_DEVICE_POINT_ATTRS):
         field = term.get_field(point)
@@ -1564,6 +1641,124 @@ def _with_chassis(graph, user, tenant):
     return graph
 
 
+# ─── Clusters (#517) ────────────────────────────────────────────────────────
+#
+# A cluster's hosts drawn as one card (or one frame round them) on the
+# Diagram, the way a virtual chassis' members stack. Like a chassis, a
+# cluster is its own RBAC type: its name and hosts reach the map only for a
+# caller who may view it, and only for the hosts they may view as devices
+# (the graph is already bounded to those).
+
+def _cluster_scope(user, tenant):
+    """The clusters the caller may view in ``tenant``: a queryset, or None
+    when they may view none."""
+    cl_q = rbac.row_filter(user, tenant, "cluster", "view")
+    if cl_q is None:
+        return None
+    qs = Cluster.objects.filter(tenant=tenant)
+    return qs if cl_q is True else qs.filter(cl_q)
+
+
+def _cluster_of(tenant, clusters, ids):
+    """``{device id: (cluster id, name)}`` for the hosts among ``ids``: its
+    own cluster first; failing that the one most of its VMs run in, then by
+    name. Two queries."""
+    of = {
+        str(dev): (str(cl), name)
+        for dev, cl, name in Device.objects.filter(
+            tenant=tenant, id__in=ids, cluster__in=clusters
+        ).values_list("id", "cluster_id", "cluster__name")
+    }
+    rest = [i for i in ids if i not in of]
+    if not rest:
+        return of
+    hosted = (
+        VirtualMachine.objects.filter(
+            tenant=tenant, device_id__in=rest, cluster__in=clusters
+        )
+        .values("device_id", "cluster_id", "cluster__name")
+        .annotate(n=Count("id"))
+        .order_by()
+    )
+    best = {}
+    for row in hosted:
+        dev = str(row["device_id"])
+        rank = (-row["n"], natural_key(row["cluster__name"]), str(row["cluster_id"]))
+        if dev not in best or rank < best[dev][0]:
+            best[dev] = (rank, (str(row["cluster_id"]), row["cluster__name"]))
+    of.update({dev: hit for dev, (_rank, hit) in best.items()})
+    return of
+
+
+def _with_clusters(graph, user, tenant):
+    """Put ``cluster: {id, name}`` on every device node that hosts a cluster
+    the caller may view, and ``clusters`` on the graph: per cluster its
+    ``frame`` id (``cl:<id>``), ``members`` (node ids, by name),
+    ``member_count``, ``inner`` (cables between its members) and ``links`` -
+    its cables to each other node, ``{node, cable_count, edges}``, the far
+    node as it is on the map (the page folds two clusters' rows together
+    when both are drawn as cards).
+
+    A member of a virtual chassis on the map (``vc``) is left to its
+    chassis: a device stacks in one frame only, and the chassis is the
+    tighter fact (one control plane) than the cluster it serves."""
+    graph["clusters"] = []
+    clusters = _cluster_scope(user, tenant)
+    nodes = [
+        n for n in graph.get("nodes", ())
+        if n.get("type") == "device" and n["data"].get("device_id")
+        and "vc" not in n["data"]
+    ]
+    if clusters is None or not nodes:
+        return graph
+    of = _cluster_of(tenant, clusters, [n["data"]["device_id"] for n in nodes])
+    groups = {}
+    member_of = {}
+    for n in nodes:
+        hit = of.get(n["data"]["device_id"])
+        if not hit:
+            continue
+        cid, name = hit
+        n["data"]["cluster"] = {"id": cid, "name": name}
+        groups.setdefault(cid, {"name": name, "members": []})["members"].append(n)
+        member_of[n["id"]] = cid
+    if not groups:
+        return graph
+
+    links = {cid: {} for cid in groups}
+    inner = dict.fromkeys(groups, 0)
+    for e in graph.get("edges", ()):
+        a, b = member_of.get(e["source"]), member_of.get(e["target"])
+        if a and a == b:
+            inner[a] += 1
+            continue
+        for cid, far in ((a, e["target"]), (b, e["source"])):
+            if not cid:
+                continue
+            row = links[cid].setdefault(
+                far, {"node": far, "cable_count": 0, "edges": []}
+            )
+            row["cable_count"] += 1
+            row["edges"].append(e["id"])
+
+    out = []
+    for cid, g in groups.items():
+        members = sorted(
+            g["members"], key=lambda n: (natural_key(n["data"]["name"]), n["id"])
+        )
+        out.append({
+            "id": cid,
+            "name": g["name"],
+            "frame": f"cl:{cid}",
+            "members": [n["id"] for n in members],
+            "member_count": len(members),
+            "inner": inner[cid],
+            "links": list(links[cid].values()),
+        })
+    graph["clusters"] = sorted(out, key=lambda c: (natural_key(c["name"]), c["id"]))
+    return graph
+
+
 def _placed_chassis_q(user, tenant, chassis_ids):
     """The devices of the placed chassis (``chassis=``) the caller may view,
     as a filter: members as they are now, so a member added since the map
@@ -1701,6 +1896,17 @@ _GRAPH_400 = OpenApiResponse(
             ),
         ),
         OpenApiParameter(
+            name="group_clusters",
+            type=OpenApiTypes.STR,
+            location=OpenApiParameter.QUERY,
+            description=(
+                "'1': put `cluster` on the hosts of the clusters the caller "
+                "may view and add `clusters` (members, cables between them, "
+                "cables to other nodes per far node). Default off. A "
+                "virtual chassis member is left to its chassis."
+            ),
+        ),
+        OpenApiParameter(
             name="include",
             type=OpenApiTypes.STR,
             location=OpenApiParameter.QUERY,
@@ -1747,6 +1953,7 @@ _GRAPH_400 = OpenApiResponse(
             "status": serializers.UUIDField(required=False),
             "tag": serializers.CharField(required=False),
             "collapse_panels": serializers.BooleanField(required=False),
+            "group_clusters": serializers.BooleanField(required=False),
             "group_by": serializers.ChoiceField(
                 choices=["site", "location"], required=False
             ),
@@ -1780,6 +1987,7 @@ def topology_view(request):
 
     p = _query_params(request)
     collapse = _flag_param(p, "collapse_panels")
+    group_clusters = _flag_param(p, "group_clusters", default=False)
     # Every id is parsed before any query: a malformed one is a 400, even in
     # a mode that ignores it.
     focus = _uuid_param(p, "device")
@@ -1796,12 +2004,19 @@ def topology_view(request):
     # doesn't apply here, nor does enrichment (there are no device cards).
     group_by = p.get("group_by")
     if group_by in ("site", "location"):
-        return Response(_grouped_graph(
+        grouped = _grouped_graph(
             tenant, group_by,
             device_filter_q=filter_q,
             collapse=collapse,
             scope_q=scope_q,
-        ))
+        )
+        # The provider networks the groups' circuits meet at (#466).
+        topology_provider.add_to_grouped_graph(
+            grouped, request.user, tenant, group_by,
+            _scoped_devices(tenant, filter_q, scope_q),
+            scope_q=scope_q, collapse=collapse,
+        )
+        return Response(grouped)
     include = _include_param(p)
     card_fields = _card_fields_param(p)
 
@@ -1833,6 +2048,10 @@ def topology_view(request):
         collect=collect,
     )
     _with_chassis(graph, request.user, tenant)
+    # Clusters (#517): after the chassis, which take precedence, and before
+    # the provider networks, so a cluster's links count cables only.
+    if group_clusters:
+        _with_clusters(graph, request.user, tenant)
     if include:
         from .topology_enrich import enrich
 
@@ -1841,6 +2060,11 @@ def topology_view(request):
             request=request, user=request.user, tenant=tenant,
             card_fields=card_fields,
         )
+    # The provider networks the cards' circuits meet at (#466) - after the
+    # enrichers, which speak device cards and cables only.
+    topology_provider.add_to_device_graph(
+        graph, request.user, tenant, scope_q=scope_q, collapse=collapse
+    )
     return Response(graph)
 
 
@@ -1953,7 +2177,9 @@ def device_paths(device, viewable_ids=None):
     from .fiber_colors import fiber_color, is_fiber_type
     from .models import FiberSettings
 
-    links = _physical_links(device.tenant)
+    # Only the cables a run from this device can cross: its own, then across
+    # each panel it reaches. The whole tenant's hops were built per call (#417).
+    links = _links_around(device.tenant, {device.id})
     palette = FiberSettings.for_tenant(device.tenant).colors
     by_port = {}
     for cab, da, pa, ka, db, pb, kb in links:

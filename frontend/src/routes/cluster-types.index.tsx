@@ -4,16 +4,18 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type ClusterType, type Paginated } from "@/lib/api"
+import { type ClusterType } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { numidColumn } from "@/components/cells/numid"
 import { timeAgoColumn } from "@/components/cells/time-ago"
 import { ClusterTypeDeleteDialog } from "@/components/cluster-type-delete-dialog"
 import { RowActions } from "@/components/row-actions"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/cluster-types/")({
   component: ClusterTypesPage,
@@ -24,13 +26,13 @@ function ClusterTypesPage() {
   const canAdd = canDo("clustertype", "add")
   const canEdit = canDo("clustertype", "change")
   const canDelete = canDo("clustertype", "delete")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<ClusterType | null>(null)
 
   const query = useQuery({
     queryKey: ["cluster-types", q],
     queryFn: () =>
-      api<Paginated<ClusterType>>(
+      apiAll<ClusterType>(
         `/api/cluster-types/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -49,7 +51,7 @@ function ClusterTypesPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -65,14 +67,16 @@ function ClusterTypesPage() {
         onChange: setQ,
         placeholder: "Filter by name, description…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/cluster-types/new">Add cluster type</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="clustertype" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/cluster-types/new">Add cluster type</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

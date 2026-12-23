@@ -19,8 +19,34 @@ A provider is the company you lease a circuit from.
 2. Give it a **name**.
 3. Optionally fill in the **account number**, **portal URL**, and **NOC email /
    phone** so support details live right next to the circuits.
-4. Optionally fill in the **support** details - see below.
-5. Save.
+4. Optionally pick a **color** - see [Provider colors](#provider-colors).
+5. Optionally fill in the **support** details - see below.
+6. Save.
+
+### Provider colors {#provider-colors}
+
+A provider's **color** paints its provider networks on the maps, so a
+printed plan tells one carrier's cloud from another's at a glance. It is
+blank by default (Danbyte seeds none), and blank draws the neutral card.
+
+- A **provider network** takes its provider's color unless it sets its own
+  on its edit page ("blank uses the provider's") - useful when one carrier
+  sells you two services you want apart.
+- On the [topology](topology.md#provider-networks) the network's card is
+  filled with the color, its text black or white to read on it, like a
+  role-colored device card; the legend keys each color, by the provider's
+  name or, for a network with its own, the network's. The SVG, PDF, PNG and
+  draw.io exports and the topology report carry it.
+- On the [site map](site-map.md#provider-networks) the network's marker is
+  filled with it.
+- Lists, detail pages and the provider pickers show a colored provider or
+  network as its color badge.
+- The circuit lines to a network keep the **circuit's** color (its type's,
+  else its status's).
+
+The API takes `color` as `#rrggbb` (stored lower case) or blank on
+`/api/providers/` and `/api/provider-networks/`; a provider network also
+reads `effective_color`, the color the maps paint it.
 
 ### Provider support details
 
@@ -65,7 +91,41 @@ when it doesn't terminate at your own facility.
 1. Open **Circuits → Provider networks** and click **Add provider network**.
 2. Pick the **provider** and give the network a **name** (e.g. "Telia IP
    transit"). Optionally record the provider's **service ID** for it.
-3. Save.
+3. Optionally pick a **color**; blank uses the provider's (see
+   [Provider colors](#provider-colors)).
+4. Save.
+
+### Provider networks on the maps {#provider-networks}
+
+A WAN of several sites on one carrier service - each site's circuit with its
+A side at the site and its Z side on the carrier's MPLS network - draws on
+the maps as hub and spoke, the provider network in the middle:
+
+- the [topology](topology.md#provider-networks) draws the network as a card
+  of its own - in its [color](#provider-colors), when it has one - and a line to it from the device each circuit's site end is
+  cabled to (through patch panels), or - grouped by site or location - from
+  that device's card; grouped by site, an end that is not cabled still draws
+  from its own site's card;
+- the [site map](site-map.md#provider-networks) draws it as a marker at the
+  centre of the sites it serves, with a line from each.
+
+Every circuit to the same network meets at the one node. Both maps can hide
+the networks and their lines, and show them only to someone who may view
+circuits and provider networks, and only for circuits at sites they may view.
+
+### Circuits between two sites on the topology
+
+A circuit with **both** ends on your own sites - side A cabled to a port on
+one router, side Z to a port on another - is drawn on the
+[topology](topology.md#circuits-between-sites) as one dashed line between
+the two devices, named by its circuit id and in its type's colour (else its
+status's). The cables are walked through patch panels. Grouped by site or
+location it is a line between the two cards when the devices are in
+different groups. Clicking it opens the circuit's panel with both ends.
+
+Both ends must be cabled to devices on the map, and the line needs view on
+circuits and on both devices; otherwise nothing is drawn. The Objects
+sidebar's **Circuits** eye hides these lines.
 
 ## Add a circuit
 
@@ -109,6 +169,32 @@ lives on the side it belongs to.
    [Cabling a circuit](../dcim/cabling.md#cabling-a-circuit). A termination
    takes one cable, and the trace from that port then runs out to the
    circuit. The side then shows what it is **cabled to**.
+
+### Terminate on a virtual machine
+
+A cloud router - a MikroTik CHR, pfSense, OPNsense or VyOS VM - takes the
+provider's link on a virtual NIC, and a virtual NIC has no cable. In the
+termination dialog set **Lands on** to **VM interface**, then pick the
+**virtual machine** and its **interface** (`ether1`). A side lands on a
+device port by cable or on a VM interface, never both:
+
+- Leave **Site** empty and the side takes the VM's site. A site that
+  differs from the VM's is refused; a VM with no site needs one picked.
+- A provider-network side can land on a VM interface too: the VM's site is
+  then the side's site for [site limits](../access/site-separation.md).
+- A VM interface carries one circuit end. A cabled side can't take a VM
+  interface, and a side on a VM interface can't be cabled.
+- Deleting the VM keeps the termination and clears its VM interface.
+
+The side shows the VM and interface instead of **Cabled to**. The VM's
+**Components** tab gets a **Circuit** column naming the circuit and side, the
+[site map](site-map.md) draws the VM at that end of the circuit's line, and a
+[circuit SLA](#circuit-slas) measures the VM interface's addresses.
+
+API: `vm_interface_id` on `POST`/`PATCH /api/circuit-terminations/`;
+`vm_interface` (`{id, name, vm: {id, name}}`) on the termination and in a
+circuit's `terminations`; `circuit_termination` (`{id, side, circuit: {id,
+cid}}`) on `/api/vm-interfaces/`, shown only when you may view that end.
 
 ### Circuit status
 
@@ -163,7 +249,8 @@ and `?type=<id>`.
 ## Link speed on the site map
 
 The [site map](site-map.md#link-speed) works out how fast
-each line between two sites is from what you have already recorded. The
+each line between two sites - or from a site to a provider network - is
+from what you have already recorded. The
 first figure it finds wins, and it says which one it used:
 
 1. **Commit rate** - the circuit's committed rate, when it is set.
@@ -192,7 +279,8 @@ When nothing is known the line has no figure rather than a guess.
 
 A circuit can be a member of a
 [service level agreement](sla.md#members). It is measured on the addresses
-of the interfaces its ends are cabled to, or on a monitor address you pick,
+of the interfaces its ends are cabled to or land on (a VM interface), or on a
+monitor address you pick,
 such as the provider's far-end gateway. Carrier maintenance entered on the
 circuit is excluded like any planned maintenance.
 

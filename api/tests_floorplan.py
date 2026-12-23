@@ -16,6 +16,8 @@ from .models import (
     FloorTileType,
     Interface,
     Location,
+    PowerFeed,
+    PowerPanel,
     Rack,
     Site,
 )
@@ -251,6 +253,23 @@ class TileTests(_Base):
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertIsNone(resp.json()["linked"])
 
+    def test_power_links_open_the_detail_pages(self):
+        panel = PowerPanel.objects.create(tenant=self.tenant, site=self.site, name="MDB-1")
+        feed = PowerFeed.objects.create(tenant=self.tenant, power_panel=panel, name="F-1")
+        for x, (kind, obj, route) in enumerate((
+            ("powerpanel", panel, f"/power-panels/{panel.id}"),
+            ("powerfeed", feed, f"/power-feeds/{feed.id}"),
+        )):
+            resp = self.client.post(
+                "/api/floor-plan-tiles/",
+                {"floor_plan_id": str(self.plan.id), "x": 2 * x, "y": 8,
+                 "tile_type_id": str(self.tt.id),
+                 "link_kind": kind, "link_id": str(obj.id)},
+                format="json",
+            )
+            self.assertEqual(resp.status_code, 201, resp.content)
+            self.assertEqual(resp.json()["linked"]["route"], route)
+
     def test_nested_plan_link_round_trips(self):
         child = FloorPlan.objects.create(
             tenant=self.tenant, location=self.loc, name="Cage 1"
@@ -394,6 +413,11 @@ class BulkTileTests(_Base):
         self.assertEqual(rack_state["used_units"], 1)
         self.assertEqual(rack_state["u_height"], self.rack.u_height)
         self.assertIn("power", rack_state)
+        # Heat against cooling capacity (#434), the rack page's own figure.
+        self.assertEqual(
+            rack_state["cooling"],
+            self.client.get(f"/api/racks/{self.rack.id}/").json()["cooling"],
+        )
         self.assertEqual(rack_state["device_count"], 1)
         self.assertEqual(rack_state["check"], "down")
 
@@ -720,6 +744,38 @@ class SceneTests(_Base):
         ):
             self.assertIn(key, devs["inherits"])
 
+    def test_scene_racked_device_carries_its_size(self):
+        """A racked device carries its own measured size, else its type's,
+        so the 3D room stands earless gear at its real size in its units."""
+        from decimal import Decimal
+
+        from .models import DeviceType
+
+        dt = DeviceType.objects.create(
+            tenant=self.tenant, name="Desktop router", u_height=1,
+            width_mm=Decimal("310.6"), height_mm=Decimal("28.9"),
+            depth_mm=Decimal("205.7"),
+        )
+        Device.objects.create(
+            tenant=self.tenant, name="router", device_type=dt,
+            rack=self.rack, position=5, face="front",
+        )
+        Device.objects.create(
+            tenant=self.tenant, name="own", device_type=dt,
+            rack=self.rack, position=7, face="front", width_mm=Decimal("300"),
+        )
+        FloorPlanTile.objects.create(
+            floor_plan=self.plan, tile_type=self.tt, x=0, y=0,
+            rack=self.rack, link_kind="rack",
+        )
+        body = self.client.get(f"/api/floor-plans/{self.plan.id}/scene/").json()
+        devs = {d["name"]: d for d in body["tiles"][0]["rack"]["devices"]}
+        self.assertAlmostEqual(devs["router"]["width_mm"], 310.6)
+        self.assertAlmostEqual(devs["router"]["height_mm"], 28.9)
+        self.assertAlmostEqual(devs["router"]["depth_mm"], 205.7)
+        self.assertAlmostEqual(devs["own"]["width_mm"], 300)
+        self.assertAlmostEqual(devs["own"]["height_mm"], 28.9)
+
     def test_scene_carries_power_component_names(self):
         """power_ports / power_outlets ride device_geo so the 3D room can lay
         out synthetic port quads (and strip outlets) for power components no
@@ -810,12 +866,15 @@ class CablePathTests(_Base):
         self.assertEqual(entry["a_tiles"], [str(tile_a.id)])
         self.assertEqual(entry["b_tiles"], [str(tile_b.id)])
         self.assertEqual(entry["tray_ids"], [str(tray.id)])
-        # Endpoint device + port ride along (3D anchors runs to port quads).
+        # Endpoint device + port ride along (3D anchors runs to port quads),
+        # with the device's name for the 2D cable popover.
         self.assertEqual(
-            entry["a_points"], [{"device": str(dev_a.id), "port": "eth0"}]
+            entry["a_points"],
+            [{"device": str(dev_a.id), "port": "eth0", "device_name": "sw-a"}],
         )
         self.assertEqual(
-            entry["b_points"], [{"device": str(dev_b.id), "port": "eth0"}]
+            entry["b_points"],
+            [{"device": str(dev_b.id), "port": "eth0", "device_name": "sw-b"}],
         )
 
 

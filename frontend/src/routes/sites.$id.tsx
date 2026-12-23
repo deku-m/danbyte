@@ -3,11 +3,12 @@ import { CustomFieldValues } from "@/components/custom-field-display"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
-import { Network, Pencil, Plus, Trash2 } from "lucide-react"
+import { Download, Network, Plus } from "lucide-react"
 import { useCallback, useMemo, useState } from "react"
 
 import {
   api,
+  sbomUrl,
   type Location,
   type ObjectPermission,
   type Paginated,
@@ -16,6 +17,7 @@ import {
   type VirtualMachine,
   type VLAN,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { TagList } from "@/components/cells/tag-list"
 import { StatusBadge } from "@/components/status-badge"
 import { VrfCell } from "@/components/cells/vrf-cell"
@@ -24,6 +26,8 @@ import { buildVlanColumns } from "@/components/columns/vlan-columns"
 import { buildVmColumns } from "@/components/columns/vm-columns"
 import { EmptyState } from "@/components/empty-state"
 import { Loading } from "@/components/loading"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
+import { DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ViolationBadge } from "@/components/compliance/violation-badge"
 import { Button } from "@/components/ui/button"
@@ -46,6 +50,7 @@ import { ContactsPanel } from "@/components/contacts-panel"
 import { SiteRoleDialog } from "@/components/site-role-dialog"
 import { SiteAssignPrefixDialog } from "@/components/site-assign-prefix-dialog"
 import { SiteCapacityTab, showCapacityTab } from "@/components/site-capacity"
+import { SiteFloorPlans } from "@/components/site-floor-plans"
 import { Badge } from "@/components/ui/badge"
 import { useMe } from "@/lib/use-me"
 
@@ -82,6 +87,7 @@ function SiteDetailBody({ site: s }: { site: Site }) {
     | "racks"
     | "cabinets"
     | "capacity"
+    | "floorplans"
     | "vms"
     | "prefixes"
     | "vlans"
@@ -101,6 +107,7 @@ function SiteDetailBody({ site: s }: { site: Site }) {
   // How full the site's racks are (#247): only where there are racks to
   // read, for those who may see them.
   const showCapacity = showCapacityTab(s, canDo("rack", "view"))
+  const showFloorPlans = canDo("floorplan", "view")
   const [deleting, setDeleting] = useState<Site | null>(null)
   const openDelete = useCallback(() => setDeleting(s), [s])
   const closeDelete = useCallback((o: boolean) => {
@@ -114,6 +121,11 @@ function SiteDetailBody({ site: s }: { site: Site }) {
       backLabel="Sites"
       title={s.name}
       presence={{ type: "site", id: s.id }}
+      edit={
+        canDo("site", "change") && (
+          <EditButton to="/sites/$id/edit" params={{ id: s.id }} />
+        )
+      }
       actions={
         <>
           <Button variant="outline" size="sm" asChild>
@@ -122,35 +134,28 @@ function SiteDetailBody({ site: s }: { site: Site }) {
             </Link>
           </Button>
           <Button variant="outline" size="sm" asChild>
-            <Link to="/topology" search={{ site: s.id }}>
+            <Link to="/topology/map" search={{ site: s.id }}>
               <Network className="h-3.5 w-3.5" /> Topology
             </Link>
           </Button>
-          {canDo("site", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/sites/$id/edit" params={{ id: s.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("site", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={openDelete}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
         </>
       }
+      exports={
+        (canDo("device", "view") || canDo("virtualmachine", "view")) && (
+          <DropdownMenuItem asChild>
+            <a href={sbomUrl({ site: [s.id] })} download>
+              <Download className="h-3.5 w-3.5" /> SBOM
+            </a>
+          </DropdownMenuItem>
+        )
+      }
+      remove={canDo("site", "delete") && <DeleteButton onClick={openDelete} />}
       hero={
         <DetailHero
           title={s.name}
           badges={<ViolationBadge objectId={s.id} prominent />}
           subtitle={s.location}
-          tags={s.tags.length > 0 && <TagList tags={s.tags} />}
+          tags={s.tags.length > 0 && <TagList tags={s.tags} listTo="/sites" />}
           description={s.description}
         >
           {s.vrfs.length > 0 && (
@@ -172,6 +177,9 @@ function SiteDetailBody({ site: s }: { site: Site }) {
         { value: "racks", label: "Racks", count: s.rack_count },
         { value: "cabinets", label: "Cabinets", count: s.cabinet_count },
         ...(showCapacity ? [{ value: "capacity", label: "Capacity" }] : []),
+        ...(showFloorPlans
+          ? [{ value: "floorplans", label: "Floor plans" }]
+          : []),
         { value: "vms", label: "Virtual machines", count: s.vm_count },
         { value: "prefixes", label: "Prefixes", count: s.prefix_count },
         { value: "vlans", label: "VLANs", count: s.vlan_count },
@@ -225,6 +233,11 @@ function SiteDetailBody({ site: s }: { site: Site }) {
       {showCapacity && (
         <DetailTab value="capacity">
           <SiteCapacityTab siteId={s.id} />
+        </DetailTab>
+      )}
+      {showFloorPlans && (
+        <DetailTab value="floorplans">
+          <SiteFloorPlans siteId={s.id} />
         </DetailTab>
       )}
       <DetailTab value="prefixes">
@@ -294,7 +307,7 @@ function SiteAccessPanel({
   const [adding, setAdding] = useState(false)
   const q = useQuery({
     queryKey: ["object-permissions"],
-    queryFn: () => api<Paginated<ObjectPermission>>("/api/object-permissions/"),
+    queryFn: () => apiAll<ObjectPermission>("/api/object-permissions/"),
     enabled: !viewerOnly,
   })
   const perms = (q.data?.results ?? []).filter((p) =>
@@ -462,6 +475,8 @@ function SiteLocationsTable({ siteId }: { siteId: string }) {
       tableId="site-locations-embedded"
       flexColumn="name"
       embedded
+      searchable
+      searchPlaceholder="Search locations…"
     />
   )
 }
@@ -536,6 +551,8 @@ function SitePrefixesTable({
           columns={columns}
           flexColumn="description"
           tableId="prefix-embedded"
+          searchable
+          searchPlaceholder="Search prefixes…"
         />
       )}
       <SiteAssignPrefixDialog
@@ -572,7 +589,15 @@ function SiteVmsTable({ siteId }: { siteId: string }) {
   const columns = useMemo<ColumnDef<VirtualMachine>[]>(
     () =>
       buildVmColumns({
-        include: ["name", "status", "cluster", "vcpus", "memory", "primary_ip"],
+        include: [
+          "name",
+          "status",
+          "power",
+          "cluster",
+          "vcpus",
+          "memory",
+          "primary_ip",
+        ],
       }),
     []
   )
@@ -610,6 +635,8 @@ function SiteVmsTable({ siteId }: { siteId: string }) {
             total={placed.data?.count}
             columns={columns}
             flexColumn="primary_ip"
+            searchable
+            searchPlaceholder="Search virtual machines…"
           />
         )}
       </section>
@@ -627,6 +654,8 @@ function SiteVmsTable({ siteId }: { siteId: string }) {
             data={hostedRows}
             columns={columns}
             flexColumn="primary_ip"
+            searchable
+            searchPlaceholder="Search virtual machines…"
           />
         </section>
       )}
@@ -655,7 +684,16 @@ function SiteVlansTable({ siteId }: { siteId: string }) {
     return (
       <p className="text-sm text-muted-foreground">No VLANs at this site.</p>
     )
-  return <DataTable data={rows} columns={columns} flexColumn="description" />
+  return (
+    <DataTable
+      data={rows}
+      total={q.data?.count}
+      columns={columns}
+      flexColumn="description"
+      searchable
+      searchPlaceholder="Search VLANs…"
+    />
+  )
 }
 
 /** The site's IANA zone plus its current local time - so an operator can read
@@ -701,7 +739,11 @@ function SiteOverview({
           } satisfies KvRow,
         ]
       : []),
-    { label: "Address", value: s.location || dash },
+    {
+      label: "Address",
+      value: s.location || dash,
+      copy: s.location || undefined,
+    },
     {
       label: "Time zone",
       value: s.time_zone ? <SiteLocalTime tz={s.time_zone} /> : dash,

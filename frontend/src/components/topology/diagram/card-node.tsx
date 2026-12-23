@@ -9,8 +9,11 @@ import { cn } from "@/lib/utils"
 import { cardContent } from "./card-fields"
 import type { CardPill } from "./card-fields"
 import { CARD, PILL, nubRect, pillTop } from "./card-layout"
+import type { CardBox } from "./card-layout"
 import { PhotoNode } from "./photo-node"
 import type { DiagramCardData } from "./types"
+import { IMPACT_RING } from "../what-if"
+import { portTip } from "../port-names"
 
 // A Diagram card: a solid rounded box in the device role's colour, the name
 // bold and centred at the top, the card lines centred under it, and at most
@@ -61,6 +64,25 @@ export function CardPillBadge({
   )
 }
 
+/** A card's name, whole: one row, or the rows `cardLayout` wrapped it
+ * onto, each centred where the layout put it. Never cut. */
+export function CardTitle({ box }: { box: CardBox }) {
+  return box.titleRows.map((r, i) => (
+    <div
+      key={i}
+      className="absolute inset-x-0 text-center font-bold whitespace-nowrap"
+      style={{
+        top: r.top,
+        height: r.lh,
+        lineHeight: `${r.lh}px`,
+        fontSize: CARD.TITLE_SIZE,
+      }}
+    >
+      {r.text}
+    </div>
+  ))
+}
+
 export const CardNode = memo(function CardNode(props: NodeProps) {
   const { data, selected } = props
   const d = data as DiagramCardData
@@ -74,6 +96,7 @@ export const CardNode = memo(function CardNode(props: NodeProps) {
         "relative rounded-lg transition-opacity",
         !fill && "bg-muted text-foreground",
         selected && "outline-2 outline-offset-2 outline-map-accent",
+        d.impact && IMPACT_RING[d.impact],
         d.dimmed && "opacity-30"
       )}
       style={{
@@ -118,19 +141,7 @@ export const CardNode = memo(function CardNode(props: NodeProps) {
           <CardPillBadge pill={pill} onFill={!!fill} />
         </span>
       )}
-      <div
-        className="absolute inset-x-0 truncate text-center font-bold"
-        style={{
-          top: box.title.top,
-          height: box.title.lh,
-          lineHeight: `${box.title.lh}px`,
-          fontSize: CARD.TITLE_SIZE,
-          paddingInline: CARD.PAD_X,
-        }}
-        data-tip={box.title.text !== d.name ? d.name : undefined}
-      >
-        {box.title.text}
-      </div>
+      <CardTitle box={box} />
       {box.lines.map((l) => (
         <div
           key={l.key}
@@ -155,7 +166,7 @@ export const CardNode = memo(function CardNode(props: NodeProps) {
             className="topo-nub absolute rounded-[2px] bg-muted-foreground/70"
             style={{ left: r.x, top: r.y, width: r.w, height: r.h }}
             data-port={n.port}
-            data-tip={n.port}
+            data-tip={n.port && portTip(n.port, n.text)}
           />
         )
       })}

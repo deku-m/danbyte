@@ -30,16 +30,33 @@ The four things a permission can allow on a type of object are **view**, **add**
 **change**, and **delete**.
 
 A few extra **capability** verbs apply to specific types and are never implied
-by *change*: **connect** (on devices - open a [Connect launcher or the SSH
-terminal](device-access.md)), **reveal** (on device credentials, wireless
+by *change*: **connect** (on devices and virtual machines, each its own grant -
+open a [Connect launcher or the SSH terminal](device-access.md)), **reveal** (on device credentials, [shared credentials](device-access.md#shared-credentials), wireless
 LANs and IPSec profiles - read the referenced secret), **subscribe** (on notification channels -
 self-service opt-in/out), **view credits** (on SLA agreements - see the
-[service credits](sla.md#service-credits) an agreement owes), **set default**
+[service credits](sla.md#service-credits) an agreement owes), **view cost**
+(on support contracts - see and set [what a contract
+costs](support-coverage.md#cost)),
+**set default**
 (on topology views - choose the [view Topology opens
 with](topology.md#default-view) for the tenant; tenant admins can without it,
-and its row limits say which views), and **grant
+and its row limits say which views), **view config** (on devices and on virtual
+machines, each its own grant - read the
+[configuration backups from Oxidized](oxidized.md#who-can-read-a-config);
+no built-in group holds it, because a config carries secrets), **scan** (on
+inventory profiles - start a [discovery run](discovery-safety.md#permissions)
+with **Run now**; no built-in group holds it), and **grant
 superuser** (on users - see below). The
 permission form only offers these on the types that use them.
+
+Some jobs on one feature are separate types so they can be granted apart.
+**Compliance triage** - acknowledging, snoozing and reopening
+[compliance violations](compliance.md#triage-acknowledge-and-snooze) - needs
+*change* on Compliance triage, not on Compliance rules: a rule editor does
+not triage, and a triager does not edit rules. *View* on Compliance triage
+shows its entries in the change log. It is tenant-wide; site limits on the
+grant do not narrow it, but a triager still acts only on objects they can
+view.
 
 ### Granting superuser without being one
 
@@ -67,9 +84,17 @@ hand. They can't be deleted.
 
 | Group | What members can do |
 |---|---|
-| **Administrator** | View, add, change, and delete everything - including managing users, groups, and permissions (its grant names those types). |
-| **Operator** | View, add, and change every object except users, groups and permissions - but not delete. No Admin pages or tenant settings. |
+| **Administrator** | View, add, change, and delete everything - including managing users, groups, and permissions (its grant names those types) - and see SLA service credits and contract costs (*view credits*, *view cost*). |
+| **Operator** | View, add, and change every object except users, groups and permissions - but not delete. Includes compliance triage. No Admin pages or tenant settings. |
 | **Read-only** | View every object except users, groups and permissions; change nothing. |
+
+An all-object grant carries only the verbs it lists. The Administrator grant
+lists *view credits* and *view cost*: administrators manage the grants and
+could give themselves both. Operator and Read-only hold neither, and no
+built-in group holds *reveal*, *view config*, *connect* or the other
+capability verbs. Upgrading to 0.18 adds the two verbs to the built-in
+Administrator grant; a copy of it, or one shared with another group, is left
+as it is.
 
 !!! tip "Upgrades don't lock anyone out"
     When permissions were introduced, every existing user was placed into a
@@ -143,6 +168,10 @@ rows*.
    object types**. All object types leaves out Users, Groups and
    Permissions; with it ticked, those three are offered on their own, and
    ticking them makes the grant an administrator grant.
+   Types are grouped by area - power panels and feeds and cooling sources
+   and feeds, for one, under **Power & cooling**; cooling intakes and
+   outflows and their templates sit with the other device components under
+   **DCIM**.
 4. Tick the **actions** you're granting: view, add, change, delete.
 5. (Optional) Limit it to certain **tenants**. A tenant named here also
    **grants access to that tenant**: members of the group can switch to it
@@ -150,9 +179,12 @@ rows*.
    authorisation. Leave empty to cover every tenant
    the person can reach.
 6. (Optional) Limit it to certain **sites**. This narrows the object types that
-   *belong to* a site - devices, prefixes, IPs, VLANs, racks, interfaces, and
-   the like - to those sites only. Object types with no site (VRFs, route
-   targets, tags, catalog entries) are unaffected. Leave empty for all sites.
+   *belong to* a site - devices, prefixes, IPs, VLANs, racks, interfaces,
+   services, NAT rules, and the like - to those sites only. An IP address
+   belongs to its prefix's site when it has none of its own. Object types with
+   no site (VRFs, route targets, tags, catalog entries) are unaffected. Leave
+   empty for all sites. The full list is under
+   [Which rows belong to a site](../access/site-separation.md#which-rows-belong-to-a-site).
 
     **Shared objects** (a prefix or VLAN with no site - e.g. a supernet the
     whole company allocates from) are *readable* under a site-scoped grant:
@@ -169,6 +201,42 @@ rows*.
 8. Assign the permission to **groups** and/or **users**.
 9. Save.
 
+### Many at once
+
+Tick rows on the Users, Groups or Permissions list to reveal the bulk bar. Like
+every change to access, a bulk change needs a deployment administrator: a
+grant limited to tenants is refused.
+
+| List | Bulk actions |
+|---|---|
+| **Users** | **Activate**, **Deactivate** and **Delete**. Nothing else about an account changes in bulk. |
+| **Groups** | **Delete**. |
+| **Permissions** | **Enable**, **Disable**, **Edit** (the **Enabled** switch and the **Description**) and **Delete**. What a grant reaches and who holds it stay one grant at a time. |
+
+Delete first shows what would happen and names each row it keeps, with the
+reason. Some rows never go, one at a time or many - a single delete answers
+the same reason, and a single edit refuses the same switch-off:
+
+- **Your own account** is neither deleted nor deactivated.
+- **A superuser's account** is deleted or deactivated only by a superuser, and
+  the **last active superuser** stays.
+- **Built-in groups** stay.
+- **The built-in Administrator grant** is neither deleted nor disabled.
+- **The grants and groups you manage users through** stay when the change
+  would take all of them, so nobody locks themselves out of this page.
+
+Every account deleted, activated or deactivated in bulk, every group deleted
+and every grant changed is in the [change log](change-log.md). Users and
+groups have no export.
+
+| Endpoint | |
+|---|---|
+| `POST /api/users/bulk-update/` | `{ids, fields: {is_active}}`; ids are whole numbers |
+| `POST /api/users/bulk-delete/` | `{ids, dry_run}` |
+| `POST /api/groups/bulk-delete/` | `{ids, dry_run}` |
+| `POST /api/object-permissions/bulk-update/` | `{ids, fields}` with `enabled`, `description` |
+| `POST /api/object-permissions/bulk-delete/` | `{ids, dry_run}` |
+
 ### Site roles (local IT, in one click)
 
 A common need is *local IT who runs their own site but shouldn't touch others*.
@@ -176,7 +244,8 @@ Rather than hand-build the grants, open **Admin → Access → Permissions** and
 click **Site role**:
 
 - **Site editor** - can add, edit, and delete everything **in the chosen
-  site(s)**, and can **read everything elsewhere** except users, groups and
+  site(s)** - devices, racks, locations, [rooms](../dcim/rooms.md) and the
+  rest - and can **read everything elsewhere** except users, groups and
   permissions. This is the local-IT recipe: full control of their own site,
   look-but-don't-touch everywhere else.
 - **Site viewer** - read-only access to the chosen site(s), and **nothing
@@ -186,11 +255,63 @@ Pick the role, the site(s), and the users or groups to grant it to. Danbyte
 assembles the underlying permissions for you (a site-scoped edit grant plus an
 unscoped read grant for the editor; a single site-scoped read grant for the
 viewer). You can fine-tune or delete those permissions afterwards like any other.
+Site roles built before rooms and floor plan stacks existed gain them on
+upgrade; a hand-built grant is left alone.
+
+Both roles can open the sites they cover. Neither can rename or delete a
+site - that stays with administrators. The roles leave out records synced from
+other systems and device configuration history (config snapshots and state,
+DHCP, DNS, Zabbix, BMC, virtualization changes, certificate bindings); grant
+those on their own when someone needs them.
 
 An editor **reads everything** by default (the "see all, edit only mine" model,
 good for cross-site troubleshooting). Tick **"Can only see their own sites"**
 for a strict silo - the read-all grant is dropped and they see nothing outside
-their sites.
+their sites. The silo editor gets a separate `- site record` grant instead,
+for viewing their own sites, and a `- catalog view` grant for the catalogs
+their objects use.
+
+Both roles **read the catalogs** their site's objects point at - device types
+and roles, platforms, manufacturers, statuses, tags, custom fields, VRFs, IP
+roles, rack, cabinet and module types, cluster types, routing policies,
+support contracts (without their cost), applications, application groups, device profiles and the like - so the pickers in **Add device** and an import by name work. They
+never change those catalogs: that stays with administrators, or with the site
+editor's own local entries under
+[enhanced site separation](../access/site-separation.md#local-vs-global-catalog-entries).
+Module types became local or global in 0.21: a site editor role made while
+separation is on writes its sites' local module types; one made before keeps
+reading them only until it is made again.
+
+!!! note "Upgrading to 0.18"
+    Site roles created earlier gain view on their sites, and the services, NAT
+    rules, VLAN groups, IP ranges, virtual chassis and other types that became
+    site-scoped. Site viewers and silo site editors gain view on the catalogs
+    above. A grant edited away from the role's shape is left as it is.
+
+!!! note "Upgrading to 0.19"
+    Site roles created earlier gain installed software (the Software tab on
+    their devices and VMs), application flows (`applicationflow`, the
+    flows of their sites' addresses, prefixes and ranges) and application
+    group assignments (`applicationgroupassignment`), and site viewers and
+    silo site editors gain view on applications and application groups. A grant edited away from
+    the role's shape is left as it is. They also gain the PRTG rows of their
+    sites' devices and VMs - device links (`prtgdevicelink`), sensors
+    (`prtgsensor`) and the review queue (`prtgchange`) - so the
+    [Sensors tab](prtg.md#sensors) shows to local IT - and the sensor pins
+    (`prtgsensorpin`) of the [Overview's Sensors card](prtg.md#pinned-sensors), and
+    the per-device sensor overrides (`prtgsensoroverride`) of the
+    [Coverage card](prtg.md#sensors).
+    PRTG connections stay with administrators. Last, they gain device profile
+    assignments (`deviceprofileassignment`), and site viewers and silo site
+    editors view on [device profiles](device-profiles.md#permissions)
+    (`deviceprofile`). They also gain the
+    [building outlines](site-map.md#building-outlines) of their sites
+    (`sitemapoutline`), and site viewers and silo site editors view on
+    [location types](regions-locations.md#location-types) (`locationtype`)
+    and [area types](floor-plans.md#area-types) (`areatype`). Site viewers
+    and silo site editors also view the
+    [sensitivity labels](sensitivity-labels.md#permissions)
+    (`sensitivitylabel`) their PDF reports are marked with.
 
 ### Set it up when you create the user
 
@@ -281,6 +402,12 @@ When you create a user, choose how they get their password:
   their own password. You never see or handle their password.
 - **Set a password** - you type an initial password yourself.
 
+Every password you set - creating a user, editing one, the Django admin, or
+`DJANGO_SUPERUSER_PASSWORD` for `manage.py bootstrap` - must pass the same
+checks as a password set through a link: at least 8 characters, not too close
+to the username, name or email, not a common password, and not all digits.
+The API answers a weak one with a `400` and the reasons under `password`.
+
 Editing an existing user, the same option lets you **email a password-reset
 link**. It starts unticked, so saving an edit sends nothing unless you tick it.
 
@@ -301,14 +428,70 @@ relay. If the deployment has no mail server of its own, they use the
 tenant's instead so they still arrive - set up deployment email to keep
 them out of tenant relays.
 
+## Passwords
+
+### Changing your own password
+
+Anyone with a local Danbyte password changes it under **Preferences →
+Password**: the current password, then the new one twice. The new password
+must pass the same checks as one an administrator sets; each failed rule is
+shown under the field.
+
+- The browser you change it from stays signed in. **Every other session of
+  the account is signed out**, including a sign-in waiting for its second
+  factor.
+- **API tokens keep working.** They are separate credentials: revoke them
+  under **Preferences → API tokens** if you think they leaked too.
+- A wrong current password counts toward the same lockout as a failed
+  sign-in (10 per address and account, 30 per account, for 15 minutes).
+- The change is in the change log as an update to the user, without the
+  password.
+- Only a signed-in browser session can do it. A request made with an API
+  token is refused.
+- Accounts that sign in through the company directory or single sign-on have
+  no Danbyte password: the card says where the password is managed instead.
+
+### Forgot password (reset by email)
+
+Off by default. An administrator turns it on with `PASSWORD_RESET_ENABLED`
+(see [Settings](../reference/settings.md#password-reset-password_reset_enabled)).
+**Forgot password?** then shows on the sign-in page, as long as deployment
+email is enabled with a mail server of its own (**Settings → Email**) and the
+**Public base URL** is set (**Settings → Security → Outbound delivery**).
+
+- Enter your username or email address. The answer is always the same,
+  whether or not the account exists, and the mail goes out in the background.
+- Mail goes only to active accounts with a local password and an email
+  address. Directory, single sign-on, disabled and not-yet-activated accounts
+  get nothing.
+- The link points at the public URL, works once and expires after an hour
+  (`PASSWORD_RESET_LINK_TIMEOUT`). Signing in with the old password also
+  cancels it. One account gets at most one reset mail a minute.
+- Requests have the same limits as sign-in, counted separately.
+- Setting the new password signs out every session of the account and does
+  not sign you in. Sign in with the new password; two-factor sign-in still
+  applies.
+
+An administrator can still send a reset link from the user's page, as
+described under [Inviting people](#inviting-people).
+
 ## Two-factor sign-in (MFA)
 
-You can require a second step at sign-in for any account.
+You can require a second step at sign-in for any account, and anyone can add
+one to their own.
 
 - Turn it on per user with **require two-factor sign-in**.
 - People set up their second factor under their own **Preferences → Two-factor
   authentication**, using either an authenticator app (scan a QR code) or a
   6-digit code sent to their email.
+- An authenticator someone sets up themselves is asked for at every password
+  sign-in (local or directory), whether or not two-factor is required on the
+  account. A code sent to their email also works when the account has an
+  email address and email codes are allowed. Removing the authenticator goes
+  back to the password alone, unless two-factor is required.
+- Single sign-on doesn't ask for Danbyte's second factor: the identity
+  provider authenticates the person, so set up MFA there. API tokens are
+  separate, scoped credentials and don't use it either.
 - An account that requires two-factor but has no second factor yet is asked to
   set up an authenticator app right after entering its password, and is not
   signed in until that is done.
@@ -317,6 +500,9 @@ You can require a second step at sign-in for any account.
   removed: add an email address first, or have an administrator clear it with
   `danbyte-admin users clear-mfa`.
 - An authenticator code is accepted once.
+- The Django admin (`/admin/`) and the job queue page (`/django-rq/`) have no
+  sign-in form of their own: they send you to the normal sign-in, second factor
+  included, and back again afterwards.
 
 ## Company directory (LDAP / Active Directory)
 

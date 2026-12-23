@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
+import type { ReactNode } from "react"
+import { createPortal } from "react-dom"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { cn } from "@/lib/utils"
 import { useDateFormat } from "@/lib/datetime"
@@ -10,6 +19,7 @@ import {
   type Updater,
   type VisibilityState,
   type RowSelectionState,
+  type Table as TanstackTable,
   flexRender,
   getCoreRowModel,
   getExpandedRowModel,
@@ -26,9 +36,12 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Pin,
+  PinOff,
 } from "lucide-react"
 
 import { ColumnsMenu } from "@/components/column-menu"
+import { TableScrollProxy, useTableScroll } from "@/components/table-scroll"
 import type { ColumnGroup } from "@/components/column-menu"
 import {
   collectRowKeys,
@@ -44,8 +57,25 @@ import type { DcimChoices } from "@/lib/api"
 import { useDeviceFieldVisibility, useListFields } from "@/lib/list-fields"
 import { tableApi } from "@/lib/tables"
 import { useTablePreference } from "@/lib/use-table-preference"
+import {
+  NO_PIN_LAYOUT,
+  UNPINNABLE,
+  lastStuck,
+  pinLayout,
+  pinnedColumns,
+  samePinLayout,
+  togglePin,
+  type PinLayout,
+} from "@/lib/column-pins"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
 import { useUserPrefs } from "@/lib/use-user-prefs"
-import { exportTable, type ExportFormat } from "@/lib/table-export"
+import { coerce, exportTable, type ExportFormat } from "@/lib/table-export"
+import { listCapExportNote, useListCap } from "@/lib/list-cap"
+import { useListToolbar } from "@/lib/list-toolbar"
 import { naturalSortingFn } from "@/lib/natural-sort"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -62,6 +92,7 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import {
@@ -101,6 +132,10 @@ interface DataTableProps<T> {
    * handed it. When the parent empties it (a bulk bar's Clear, a finished
    * bulk action) the ticks clear to match. */
   selectedRows?: readonly T[]
+  /** Fired when the rows on screen change - the current page after search,
+   * filters and sorting (group header rows left out) - so a page can fetch
+   * per-row extras for what is shown instead of the whole list. */
+  onPageRowsChange?: (rows: T[]) => void
   /** Initial column-visibility map. Useful for hiding columns that are
    * only kept around for grouping (e.g. vrfName behind a VRF group
    * header). */
@@ -137,6 +172,9 @@ interface DataTableProps<T> {
   /** Optional per-row tailwind classes (e.g. a status-based background tint).
    * Row hover/selection still win (declared `!important` in tokens.css). */
   rowClassName?: (original: T) => string | undefined
+  /** Rows that only show something between the real ones (the prefix list's
+   * free rows): never selectable, never exported, not counted. */
+  isPlaceholderRow?: (original: T) => boolean
   /** Optional per-row inline style - use for tints derived from user-chosen
    * colors (arbitrary hex) that can't be expressed as a Tailwind class. Row
    * hover/selection still win (declared `!important` in tokens.css). */
@@ -154,13 +192,19 @@ interface DataTableProps<T> {
    * appears when rows are ticked; with nothing selected the toolbar bar is
    * omitted entirely so there's no empty spacer above the table. */
   embedded?: boolean
-  /** Grouped views show the whole hierarchy by default. Opt in to paging the
-   * post-expansion rows (group banners interleaved) when a grouped table can
-   * hold hundreds of interactive rows - e.g. the monitoring policy tables. */
+  /** Grouped views page like any list: the page counts the rows after
+   * expansion, group banners interleaved (#479). Pass `false` only for a
+   * grouped table that must show its whole hierarchy and stays small. */
   pagedWhenGrouped?: boolean
+  /** Never page or show the row-count footer: a fixed short list, like a
+   * top ten, where "10 rows" and a page size are chrome. */
+  unpaged?: boolean
   /** Show a filter box above the table. Embedded panes (device components,
    * detail tabs) suppress the Export/Columns toolbar but still want to find a
-   * row in a long list - this is that box, and it filters every column. */
+   * row in a long list - this is that box, and it filters every shown column.
+   * It filters the rows `data` holds: a capped list (`total`) says so under
+   * the table, and a `serverPagination` table must search on the server
+   * instead. */
   searchable?: boolean
   /** Placeholder for the filter box. */
   searchPlaceholder?: string
@@ -176,6 +220,17 @@ interface DataTableProps<T> {
     /** Total matching rows on the server (not just this page). */
     totalRows: number
     onPageChange: (page: number) => void
+    /** Rows per page, when the caller lets the pager's Rows control set it
+     * (the user's "Default page size" preference). */
+    pageSize?: number
+    onPageSizeChange?: (size: number) => void
+    /** Every id the list's filters match, for "Select all N" across pages.
+     * Without it the header checkbox ticks the page only. */
+    selectAll?: () => Promise<string[]>
+    /** The filters the rows answer to. A selection spans pages while this
+     * stays the same, and clears when it changes - a row that no longer
+     * matches leaves the selection, as on a client-side list. */
+    selectionScope?: string
   }
   /** Server-sorted lists hand their sort state in, so a `SortHeader` click
    * asks the server for a different order instead of shuffling the page it
@@ -184,7 +239,15 @@ interface DataTableProps<T> {
   serverSorting?: {
     sorting: SortingState
     onSortingChange: (sorting: SortingState) => void
+    /** Which columns the server sorts by - catalog columns included. A
+     * column it cannot sort shows a plain header. Omit and catalog columns
+     * do not sort while hand-written ones keep their headers. */
+    sortable?: (id: string) => boolean
   }
+  /** A server-paged list's slim rows carry only its own columns' fields: the
+   * table offers every catalog column regardless of the rows, and reports
+   * the catalog fields shown so the page can ask the server for them. */
+  onAutoFieldsChange?: (keys: string[]) => void
   /** Catalog columns (#243): every field the list's rows carry and every
    * custom field, offered hidden in the Columns menu. On by default for a
    * `tableId` registered with an `api` in lib/tables.ts. `false` opts out;
@@ -198,7 +261,13 @@ interface DataTableProps<T> {
         get?: (row: T) => unknown
         exclude?: string[]
       }
+  /** Columns can be pinned to the left edge from the Columns menu (on by
+   * default). `false` for a table where a pinned column makes no sense - a
+   * two-column list that never scrolls sideways. */
+  pinnable?: boolean
 }
+
+const NO_PINS: string[] = []
 
 // Headless data table for every list page in Danbyte. Hands the column
 // definitions in - TanStack Table handles sort + filter + group +
@@ -212,6 +281,7 @@ export function DataTable<T>({
   renderGroupHeader,
   onSelectedRowsChange,
   selectedRows,
+  onPageRowsChange,
   initialColumnVisibility,
   flexColumn,
   stickyHeader,
@@ -222,16 +292,20 @@ export function DataTable<T>({
   exportName,
   exportTitle,
   rowClassName,
+  isPlaceholderRow,
   rowStyle,
   onRowHover,
   onRowClick,
   embedded,
   pagedWhenGrouped,
+  unpaged,
   searchable,
   searchPlaceholder,
   serverPagination,
   serverSorting,
+  onAutoFieldsChange,
   autoColumns,
+  pinnable = true,
 }: DataTableProps<T>) {
   const [localSorting, setLocalSorting] = useState<SortingState>([])
   const sorting = serverSorting ? serverSorting.sorting : localSorting
@@ -254,18 +328,43 @@ export function DataTable<T>({
   // a `striped` prop overrides it for this specific table.
   const { values: displayPrefs, setPref } = useUserPrefs()
   const { formatDateTime } = useDateFormat()
-  const capped = serverPagination ? null : truncationNotice(total, data.length)
+  const capped = serverPagination
+    ? null
+    : truncationNotice(total, data.length, !!globalFilter.trim())
+  // A capped list page (ListPageShell's `page`): the Download covers the rows
+  // that arrived, so it says so (#412). A table that fetches everything for
+  // export (`exportAll`) is not cut off.
+  const listCap = useListCap()
+  // A list page's toolbar row (ListPageShell, #507): the page's main table
+  // moves its selection, Download and Columns up beside the search box
+  // rather than drawing a second row of controls under it.
+  const listToolbar = useListToolbar()
+  const tableKey = useId()
+  const rootRef = useRef<HTMLDivElement>(null)
+  const claim = listToolbar?.claim
+  useLayoutEffect(() => {
+    if (!claim || embedded || !rootRef.current) return
+    return claim(tableKey, rootRef.current)
+  }, [claim, embedded, tableKey])
+  const toolbarSlot =
+    listToolbar && listToolbar.owner === tableKey ? listToolbar.slot : null
+  const exportNote =
+    listCap && !exportAll && !serverPagination
+      ? listCapExportNote(listCap)
+      : null
   const stripes = striped ?? displayPrefs.table_stripes === true
 
   // ─── Pagination ────────────────────────────────────────────────────────
   // Client-side paging driven by the user's "Default page size" preference
-  // (Settings → Preferences). Grouped/tree views aren't paged - they show the
-  // whole hierarchy. `0` (or grouping) means "show all".
+  // (Settings → Preferences). Grouped views page too, unless the table opts
+  // out with `pagedWhenGrouped={false}`: an unpaged grouped list of
+  // thousands of rows froze the Prefixes page (#479). `0` means "show all".
   const prefPageSize = Number(displayPrefs.page_size) || 25
   const paged =
     !serverPagination &&
+    !unpaged &&
     prefPageSize > 0 &&
-    (!groupBy || pagedWhenGrouped === true)
+    (!groupBy || pagedWhenGrouped !== false)
   const [pagination, setPagination] = useState({
     pageIndex: 0,
     pageSize: paged ? prefPageSize : 100000,
@@ -299,6 +398,10 @@ export function DataTable<T>({
   const savedAutoShown = pref.order.some(
     (id) => !ownIds.has(id) && !pref.hidden.includes(id)
   )
+  // Slim server rows name only the table's own fields: the catalog is offered
+  // whole, and what is shown is asked of the server (onAutoFieldsChange).
+  const serverRows = !!onAutoFieldsChange
+  const serverSortable = serverSorting?.sortable
   const [catalogWanted, setCatalogWanted] = useState(false)
   const catalogQuery = useListFields(autoApi, catalogWanted || savedAutoShown)
   const catalog = catalogQuery.data
@@ -354,21 +457,24 @@ export function DataTable<T>({
     }
     const fields = catalog.fields.filter(
       (f) =>
-        keys.has(f.key.split(".")[0]) &&
+        (serverRows || keys.has(f.key.split(".")[0])) &&
         !blank.has(f.key) &&
         !(f.setting && deviceFields[f.setting] === false)
     )
+    // A server-sorted table sorts its catalog columns where the server can;
+    // the wrap below turns the rest into plain headers.
+    const autoSortable = !serverSorting || !!serverSortable
     return [
       ...listFieldColumns<T>(fields, {
         get,
-        sortable: !serverSorting,
+        sortable: autoSortable,
         choiceLabel,
       }),
-      ...(keys.has("custom_fields")
+      ...(serverRows || keys.has("custom_fields")
         ? customFieldColumns<T>(catalog.custom_fields, {
             get,
             defaultHidden: true,
-            sortable: !serverSorting,
+            sortable: autoSortable,
             queryClient: qc,
           })
         : []),
@@ -380,18 +486,33 @@ export function DataTable<T>({
     deviceFields,
     dcimQuery.data,
     serverSorting,
+    serverSortable,
+    serverRows,
     qc,
   ])
   const excludeSig = (autoColumns && autoColumns.exclude?.join(" ")) || ""
-  const columns = useMemo(
-    () =>
-      mergeAutoColumns(
-        ownColumns,
-        autoCols,
-        excludeSig ? excludeSig.split(" ") : []
-      ),
-    [ownColumns, autoCols, excludeSig]
-  )
+  const columns = useMemo(() => {
+    const merged = mergeAutoColumns(
+      ownColumns,
+      autoCols,
+      excludeSig ? excludeSig.split(" ") : []
+    )
+    if (!serverSortable) return merged
+    // The server sorts what it says it can; any other column gets a plain
+    // header rather than an arrow that would reorder nothing.
+    return merged.map((c): ColumnDef<T, unknown> =>
+      c.id && c.enableSorting !== false && !serverSortable(c.id)
+        ? ({
+            ...c,
+            enableSorting: false,
+            header:
+              typeof c.header === "function"
+                ? resolveColumnLabel(c.id, c)
+                : c.header,
+          } as ColumnDef<T, unknown>)
+        : c
+    )
+  }, [ownColumns, autoCols, excludeSig, serverSortable])
 
   // Natural leaf-column ids (in definition order) and the subset the user is
   // allowed to manage (hide / reorder). Pinned columns (select, actions) have
@@ -445,6 +566,23 @@ export function DataTable<T>({
     initialColumnVisibility,
   ])
 
+  // The catalog columns on show, for a server-paged list to ask for their
+  // fields (slim rows carry only the table's own).
+  const shownAutoSig = useMemo(() => {
+    if (!serverRows) return ""
+    const auto = new Set(autoCols.map((c) => c.id))
+    return columns
+      .filter((c) => c.id && auto.has(c.id) && columnVisibility[c.id] !== false)
+      .map((c) => c.id as string)
+      .sort()
+      .join(" ")
+  }, [serverRows, autoCols, columns, columnVisibility])
+  const autoFieldsRef = useRef(onAutoFieldsChange)
+  autoFieldsRef.current = onAutoFieldsChange
+  useEffect(() => {
+    autoFieldsRef.current?.(shownAutoSig ? shownAutoSig.split(" ") : [])
+  }, [shownAutoSig])
+
   // The saved order, re-derived whenever the column set changes - data-gated
   // columns (monitoring, range) and catalog columns mount after their fetch,
   // and an order computed without them would exile them past the pinned
@@ -484,7 +622,11 @@ export function DataTable<T>({
   // changes / re-check boxes; staging a draft and saving once fixes that.)
   // Saved ids that are not mounted right now - a catalog column before the
   // catalog loaded, a data-gated column - are carried through, not dropped.
-  const applyLayout = (order: string[], hidden: string[]) => {
+  const applyLayout = (
+    order: string[],
+    hidden: string[],
+    pinnedIds?: string[]
+  ) => {
     if (pref.isForced) return
     const mounted = new Set(manageableIds)
     const nextOrder = carryUnmounted(order, pref.order, mounted)
@@ -492,8 +634,20 @@ export function DataTable<T>({
       ...hidden,
       ...pref.hidden.filter((id) => !mounted.has(id) && !hidden.includes(id)),
     ]
+    // Pins of columns not mounted right now are carried, like the order.
+    const nextPinned = pinnedIds && [
+      ...pinnedIds,
+      ...pref.pinned.filter(
+        (id) => !mounted.has(id) && !pinnedIds.includes(id)
+      ),
+    ]
     setSessionVisibility({})
-    if (tableId) pref.setLayout({ order: nextOrder, hidden: nextHidden })
+    if (tableId)
+      pref.setLayout({
+        order: nextOrder,
+        hidden: nextHidden,
+        ...(nextPinned ? { pinned: nextPinned } : {}),
+      })
   }
   const resetLayout = () => {
     setSessionVisibility({})
@@ -517,10 +671,50 @@ export function DataTable<T>({
   // without one keep TanStack's index keys.
   const keyById = useMemo(() => hasDistinctIds(data), [data])
 
+  // TanStack only searches columns with an accessor; a searchable table gives
+  // its cell-only columns one that reads their text (see searchAccessor).
+  const tableColumns = useMemo(
+    () => (searchable ? columns.map(searchAccessor) : columns),
+    [columns, searchable]
+  )
+  const defsById = useMemo(
+    () => new Map(tableColumns.map((c) => [c.id, c])),
+    [tableColumns]
+  )
+
+  // ─── Pinned columns ────────────────────────────────────────────────────
+  // Pins live in the saved layout next to order + hidden (session state on a
+  // table without one). A pinned column keeps its place in the table and
+  // sticks to the left edge only once scrolling would carry it past it,
+  // after the pinned columns before it (pinLayout, below). The row tick sticks
+  // too whenever anything is pinned. Nothing is reordered, so exports and
+  // prints keep the table's own column order.
+  const [sessionPins, setSessionPins] = useState<string[]>([])
+  const pinned = !pinnable ? NO_PINS : tableId ? pref.pinned : sessionPins
+  const [frameWidth, setFrameWidth] = useState(0)
+  const canPin = (id: string) =>
+    pinnable && !UNPINNABLE.has(id) && manageableIds.includes(id)
+  const hasSelect = allIds.includes("select")
+  const pinKey = pinned.join(" ")
+  const manageableKey = manageableIds.join(" ")
+  const pinnedSet = useMemo(() => {
+    const manageable = new Set(manageableKey.split(" "))
+    return pinnedColumns(pinKey ? pinKey.split(" ") : [], {
+      hasSelect,
+      isShown: (id) => columnVisibility[id] !== false,
+      canPin: (id) => manageable.has(id),
+      frameWidth,
+    })
+  }, [pinKey, manageableKey, hasSelect, columnVisibility, frameWidth])
+  const setPins = (next: string[]) => {
+    if (!tableId) setSessionPins(next)
+    else if (!pref.isForced) pref.setLayout({ pinned: next })
+  }
+
   const table = useReactTable({
     data,
     getRowId: keyById ? rowIdOf : undefined,
-    columns,
+    columns: tableColumns,
     state: {
       sorting,
       columnFilters,
@@ -542,11 +736,21 @@ export function DataTable<T>({
     onRowSelectionChange: setRowSelection,
     onExpandedChange: setExpanded,
     onPaginationChange: setPagination,
-    enableRowSelection: true,
+    enableRowSelection: isPlaceholderRow
+      ? (row) => !isPlaceholderRow(row.original)
+      : true,
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
     getFilteredRowModel: getFilteredRowModel(),
     onGlobalFilterChange: setGlobalFilter,
+    // The search box matches the words a row shows - object references by
+    // name, not by being skipped (see cellSearchText).
+    getColumnCanGlobalFilter: columnSearchable,
+    globalFilterFn: (row, columnId, value) =>
+      matchesSearch(
+        cellSearchText(row, columnId, defsById.get(columnId)),
+        value
+      ),
     getGroupedRowModel: getGroupedRowModel(),
     getExpandedRowModel: getExpandedRowModel(),
     getPaginationRowModel: getPaginationRowModel(),
@@ -556,21 +760,28 @@ export function DataTable<T>({
     // group header - without this, expanded() doesn't reach them.
     getSubRows: (row) =>
       (row as unknown as { subRows?: unknown[] }).subRows as
-        | never[]
-        | undefined,
+        never[] | undefined,
   })
 
   // Footer figures, in one place for the pager's "is there anything to page"
   // question and the row count's grammar.
   const rowTotal =
-    serverPagination?.totalRows ?? table.getFilteredRowModel().rows.length
+    serverPagination?.totalRows ??
+    (isPlaceholderRow
+      ? table
+          .getFilteredRowModel()
+          .rows.filter((r) => !isPlaceholderRow(r.original)).length
+      : table.getFilteredRowModel().rows.length)
   const pageTotal = serverPagination?.pageCount ?? table.getPageCount()
 
   // A ticked row that leaves the list - deleted, refetched away, or hidden by
   // the list's filters or this table's own search box - leaves the selection
   // too, so a bulk action never reaches a row nobody can see. Rows on other
   // pages stay: that is what "Select all N" ticks.
+  // A server-paged table holds one page: a tick on another page is kept (the
+  // selection spans pages) and clears with the filters instead (below).
   useEffect(() => {
+    if (serverPagination) return
     setRowSelection((prev) => {
       const keys = Object.keys(prev)
       if (keys.length === 0) return prev
@@ -595,13 +806,51 @@ export function DataTable<T>({
       setRowSelection((prev) => (Object.keys(prev).length ? {} : prev))
   }, [selectedRows])
 
+  // Server pages: the filters changed, so the ticks on other pages may no
+  // longer match - start over, as a client-side list drops filtered rows.
+  const scope = serverPagination?.selectionScope
+  const firstScope = useRef(true)
+  useEffect(() => {
+    if (firstScope.current) {
+      firstScope.current = false
+      return
+    }
+    setRowSelection((prev) => (Object.keys(prev).length ? {} : prev))
+  }, [scope])
+  // Rows seen on any page, so a selection spanning pages hands its rows up.
+  const seenRows = useRef(new Map<string, T>())
+  if (serverPagination && keyById)
+    for (const r of data) seenRows.current.set(rowIdOf(r, 0), r)
+
   const selectedCount = Object.keys(rowSelection).length
   // The header checkbox ticks the page in front of you. When that is only
   // part of the list, the bar says so and offers the rest.
-  const spansPages = paged && pageTotal > 1 && grouping.length === 0
+  const spansPages = paged && pageTotal > 1
   const allRowsSelected = spansPages && table.getIsAllRowsSelected()
   const pageSelected =
-    spansPages && !allRowsSelected && table.getIsAllPageRowsSelected()
+    spansPages && !allRowsSelected && pageSelectionState(table) === true
+  // Server pages: "Select all N" asks the server for every matching id.
+  const serverAll = serverPagination?.selectAll
+  const [selectingAll, setSelectingAll] = useState(false)
+  const serverAllSelected =
+    !!serverAll && selectedCount > 0 && selectedCount >= rowTotal
+  const serverPageSelected =
+    !!serverAll &&
+    !serverAllSelected &&
+    rowTotal > data.length &&
+    data.length > 0 &&
+    // Grouped (the prefix list's VRFs): the page's data rows, not banners.
+    pageSelectionState(table) === true
+  const selectEverything = async () => {
+    if (!serverAll) return
+    setSelectingAll(true)
+    try {
+      const ids = await serverAll()
+      setRowSelection(Object.fromEntries(ids.map((id) => [id, true])))
+    } finally {
+      setSelectingAll(false)
+    }
+  }
 
   // Bubble the actual row originals up so parents don't have to map keys.
   // Only when the selection actually CHANGED: a parent typically stores this
@@ -611,10 +860,17 @@ export function DataTable<T>({
   const lastEmitted = useRef<T[] | null>(null)
   useEffect(() => {
     if (!onSelectedRowsChange) return
-    const leaves = table
-      .getSelectedRowModel()
-      .flatRows.filter((r) => !r.getIsGrouped())
-      .map((r) => r.original as T)
+    // Across server pages the selection is its keys: a row seen on some page
+    // hands up itself, one ticked by "Select all" its id.
+    const leaves =
+      serverPagination && keyById
+        ? Object.keys(rowSelection).map(
+            (id) => seenRows.current.get(id) ?? ({ id } as T)
+          )
+        : table
+            .getSelectedRowModel()
+            .flatRows.filter((r) => !r.getIsGrouped())
+            .map((r) => r.original as T)
     const prev = lastEmitted.current
     if (
       prev &&
@@ -628,10 +884,94 @@ export function DataTable<T>({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rowSelection, data])
 
+  // The rows on screen, re-emitted only when they change (same guard).
+  const lastPage = useRef<T[] | null>(null)
+  useEffect(() => {
+    if (!onPageRowsChange) return
+    const pageRows = table
+      .getRowModel()
+      .rows.filter((r) => !r.getIsGrouped())
+      .map((r) => r.original as T)
+    const prev = lastPage.current
+    if (
+      prev &&
+      prev.length === pageRows.length &&
+      prev.every((row, i) => row === pageRows[i])
+    )
+      return
+    lastPage.current = pageRows
+    onPageRowsChange(pageRows)
+  })
+
+  const hscroll = useTableScroll(stickyHeader)
+
+  // Where each pinned column sticks: measured from its header cell after
+  // every render (a column resizing, showing or hiding moves the ones after
+  // it), and again whenever the frame or the table changes size.
+  const [pins, setPinLayoutState] = useState<PinLayout>(NO_PIN_LAYOUT)
+  const [, setMeasure] = useState(0)
+  useEffect(() => {
+    const frame = hscroll.frameRef.current
+    if (!frame) return
+    setFrameWidth(frame.clientWidth)
+    if (typeof ResizeObserver === "undefined") return
+    const ro = new ResizeObserver(() => {
+      setFrameWidth(frame.clientWidth)
+      setMeasure((n) => n + 1)
+    })
+    ro.observe(frame)
+    const t = frame.querySelector("table")
+    if (t) ro.observe(t)
+    return () => ro.disconnect()
+  }, [hscroll.frameRef])
+  useLayoutEffect(() => {
+    const frame = hscroll.frameRef.current
+    let next = NO_PIN_LAYOUT
+    if (frame && pinnedSet.size) {
+      // The leaf header row, in display order.
+      const rows = frame.querySelectorAll("thead tr")
+      const last = rows[rows.length - 1]
+      const cols = last
+        ? [...last.querySelectorAll<HTMLElement>("th[data-col]")].map((th) => ({
+            id: th.dataset.col ?? "",
+            width: th.getBoundingClientRect().width,
+          }))
+        : []
+      next = pinLayout(cols, pinnedSet, frame.clientWidth)
+    }
+    setPinLayoutState((prev) => (samePinLayout(prev, next) ? prev : next))
+  })
+  // Which pinned column is stuck furthest right right now - only it carries
+  // the divider, and only while it is actually stuck.
+  const [stuck, setStuck] = useState<string | null>(null)
+  useEffect(() => {
+    const scroller = hscroll.frameRef.current?.querySelector<HTMLElement>(
+      "[data-slot=table-container]"
+    )
+    if (!scroller || !Object.keys(pins.left).length) {
+      setStuck(null)
+      return
+    }
+    const update = () => setStuck(lastStuck(pins, scroller.scrollLeft))
+    update()
+    scroller.addEventListener("scroll", update, { passive: true })
+    return () => scroller.removeEventListener("scroll", update)
+  }, [pins, hscroll.frameRef])
+  /** Sticky props for a pinned column's cell; none for the rest. */
+  const pinProps = (id: string) =>
+    id in pins.left
+      ? {
+          "data-pinned": "",
+          "data-pin-last": stuck === id ? "" : undefined,
+          style: { left: pins.left[id] },
+        }
+      : {}
+
   return (
     // min-w-0: a table placed straight into a flex row may shrink below its
     // columns' width - the frame below then scrolls instead of the row growing.
     <div
+      ref={rootRef}
       className={cn(
         "flex min-w-0 flex-col gap-2",
         stickyHeader && "min-h-0 flex-1"
@@ -640,7 +980,11 @@ export function DataTable<T>({
       {searchable && (
         <Input
           value={globalFilter}
-          onChange={(e) => setGlobalFilter(e.target.value)}
+          onChange={(e) => {
+            setGlobalFilter(e.target.value)
+            // Matches start on page one, not past the end of a shorter list.
+            table.setPageIndex(0)
+          }}
           placeholder={searchPlaceholder ?? "Search…"}
           className="h-8 max-w-xs text-[13px]"
           aria-label="Filter rows"
@@ -654,8 +998,8 @@ export function DataTable<T>({
           the bar only appears there when rows are selected. It wraps rather
           than overflowing, so a narrow pane never cuts Download / Columns off. */}
       {(!embedded || selectedCount > 0) && (
-        <div className="flex min-h-6 flex-wrap items-center justify-between gap-x-2 gap-y-1">
-          <span className="flex items-center gap-2 text-xs text-muted-foreground">
+        <ToolbarBar slot={toolbarSlot}>
+          <span className="flex items-center gap-2 text-xs text-muted-foreground empty:hidden">
             {selectedCount > 0 && (
               <span className="font-medium text-foreground">
                 {selectedCount} selected
@@ -677,6 +1021,27 @@ export function DataTable<T>({
                 size="sm"
                 className="h-auto p-0 text-xs text-foreground"
                 onClick={() => table.toggleAllRowsSelected(false)}
+              >
+                Clear
+              </Button>
+            )}
+            {serverPageSelected && (
+              <Button
+                variant="link"
+                size="sm"
+                className="h-auto p-0 text-xs text-foreground"
+                disabled={selectingAll}
+                onClick={() => void selectEverything()}
+              >
+                {selectingAll ? "Selecting…" : `Select all ${rowTotal}`}
+              </Button>
+            )}
+            {serverAllSelected && (
+              <Button
+                variant="link"
+                size="sm"
+                className="h-auto p-0 text-xs text-foreground"
+                onClick={() => setRowSelection({})}
               >
                 Clear
               </Button>
@@ -703,7 +1068,12 @@ export function DataTable<T>({
                       <ChevronDown className="ml-1 h-3 w-3" />
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-44">
+                  <DropdownMenuContent align="end" className="min-w-44">
+                    {exportNote && selectedCount === 0 && (
+                      <DropdownMenuLabel className="num font-normal whitespace-nowrap text-amber-800 dark:text-amber-300">
+                        {exportNote}
+                      </DropdownMenuLabel>
+                    )}
                     {(
                       [
                         ["html", "HTML page (shareable)"],
@@ -720,6 +1090,10 @@ export function DataTable<T>({
                             name: base,
                             title: exportTitle || prettifyName(base),
                             generatedAt: formatDateTime(new Date()),
+                            note:
+                              exportNote && selectedCount === 0
+                                ? exportNote
+                                : undefined,
                           }
                           // A selection always wins; otherwise a server-paged
                           // table exports everything its filters match.
@@ -733,12 +1107,18 @@ export function DataTable<T>({
                             .getVisibleLeafColumns()
                             .map((c) => c.columnDef.meta?.prepareExport)
                             .filter((f) => !!f)
-                          if (!all && !prepares.length) {
+                          if (!all && !prepares.length && !isPlaceholderRow) {
                             exportTable(table, fmt, opts)
                             return
                           }
                           void (async () => {
-                            const rows = all ? await all() : undefined
+                            const rows = all
+                              ? await all()
+                              : isPlaceholderRow
+                                ? exportSourceRows(table).filter(
+                                    (r) => !isPlaceholderRow(r)
+                                  )
+                                : undefined
                             const source = rows ?? exportSourceRows(table)
                             await Promise.all(prepares.map((f) => f(source)))
                             exportTable(table, fmt, opts, rows)
@@ -769,6 +1149,9 @@ export function DataTable<T>({
                   onIntent={() => autoApi && setCatalogWanted(true)}
                   onApply={applyLayout}
                   onReset={resetLayout}
+                  pinned={pinned}
+                  canPin={pinnable ? canPin : undefined}
+                  defaultName={pref.presetName}
                 />
               ) : (
                 <DropdownMenu
@@ -791,23 +1174,55 @@ export function DataTable<T>({
                     {table
                       .getAllColumns()
                       .filter((c) => c.getCanHide())
-                      .map((c) => (
-                        <DropdownMenuCheckboxItem
-                          key={c.id}
-                          checked={c.getIsVisible()}
-                          onCheckedChange={(v) => c.toggleVisibility(!!v)}
-                        >
-                          <span className="truncate">
-                            {resolveColumnLabel(c.id, c.columnDef)}
-                          </span>
-                        </DropdownMenuCheckboxItem>
-                      ))}
+                      .map((c) => {
+                        const label = resolveColumnLabel(c.id, c.columnDef)
+                        const isPinned = pinned.includes(c.id)
+                        return (
+                          <div key={c.id} className="flex items-center">
+                            <DropdownMenuCheckboxItem
+                              className="min-w-0 flex-1"
+                              checked={c.getIsVisible()}
+                              onCheckedChange={(v) => c.toggleVisibility(!!v)}
+                            >
+                              <span className="truncate">{label}</span>
+                            </DropdownMenuCheckboxItem>
+                            {canPin(c.id) && c.getIsVisible() && (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <DropdownMenuItem
+                                    aria-label={`${isPinned ? "Unpin" : "Pin"} ${label}`}
+                                    className={cn(
+                                      "h-7 w-7 shrink-0 justify-center p-0",
+                                      isPinned
+                                        ? "text-foreground"
+                                        : "text-muted-foreground"
+                                    )}
+                                    onSelect={(e) => {
+                                      e.preventDefault()
+                                      setPins(togglePin(pinned, c.id))
+                                    }}
+                                  >
+                                    {isPinned ? (
+                                      <PinOff className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <Pin className="h-3.5 w-3.5" />
+                                    )}
+                                  </DropdownMenuItem>
+                                </TooltipTrigger>
+                                <TooltipContent side="left" variant="default">
+                                  {isPinned ? "Unpin" : "Pin left"}
+                                </TooltipContent>
+                              </Tooltip>
+                            )}
+                          </div>
+                        )
+                      })}
                   </DropdownMenuContent>
                 </DropdownMenu>
               )}
             </div>
           )}
-        </div>
+        </ToolbarBar>
       )}
 
       {/* Table.
@@ -820,10 +1235,15 @@ export function DataTable<T>({
           table's width and the page clips it with no scrollbar at all.
           With `stickyHeader` the frame may shrink below the table's height,
           and the table container inside it (the element that scrolls, and so
-          the one a sticky header sticks to) shrinks with it. */}
+          the one a sticky header sticks to) shrinks with it.
+          A table wider than the frame gets a floating scrollbar under it
+          (sticky to the viewport's bottom edge) and edge shadows on the
+          sides with more columns - see table-scroll.tsx. */}
       <div
+        ref={hscroll.frameRef}
+        data-pins={stuck ? "" : undefined}
         className={cn(
-          "overflow-x-auto rounded-lg border border-border",
+          "relative overflow-x-auto rounded-lg border border-border",
           stickyHeader &&
             "flex min-h-0 flex-col [&>[data-slot=table-container]]:min-h-0"
         )}
@@ -844,6 +1264,8 @@ export function DataTable<T>({
                 {hg.headers.map((h) => (
                   <TableHead
                     key={h.id}
+                    data-col={h.column.id}
+                    {...pinProps(h.column.id)}
                     className={
                       "text-xs " +
                       (flexColumn && h.column.id === flexColumn
@@ -862,6 +1284,11 @@ export function DataTable<T>({
                       // scroll horizontally, instead of vanishing off the edge.
                       (h.column.id === "actions"
                         ? "sticky right-0 z-20 bg-[color-mix(in_oklab,var(--muted)_40%,var(--background))] shadow-[inset_1px_0_0_var(--border)]"
+                        : "") +
+                      // A pinned column sticks to the left at its measured
+                      // offset (pinProps), over an opaque header tint.
+                      (h.column.id in pins.left
+                        ? " sticky z-20 bg-[color-mix(in_oklab,var(--muted)_40%,var(--background))]"
                         : "")
                     }
                   >
@@ -900,7 +1327,7 @@ export function DataTable<T>({
                         <button
                           type="button"
                           onClick={row.getToggleExpandedHandler()}
-                          className="inline-flex items-center gap-2 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase hover:text-foreground"
+                          className="sticky left-2 inline-flex items-center gap-2 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase hover:text-foreground"
                         >
                           {row.getIsExpanded() ? (
                             <ChevronDown className="h-3 w-3" />
@@ -910,7 +1337,11 @@ export function DataTable<T>({
                           {renderGroupHeader && sampleRow ? (
                             renderGroupHeader({
                               value: groupVal,
-                              count: row.subRows.length,
+                              count: isPlaceholderRow
+                                ? row.subRows.filter(
+                                    (r) => !isPlaceholderRow(r.original)
+                                  ).length
+                                : row.subRows.length,
                               sampleRow,
                             })
                           ) : (
@@ -952,6 +1383,7 @@ export function DataTable<T>({
                     {row.getVisibleCells().map((cell) => (
                       <TableCell
                         key={cell.id}
+                        {...pinProps(cell.column.id)}
                         className={
                           "py-2 text-sm " +
                           // Never truncate. The flex column still absorbs extra
@@ -971,7 +1403,11 @@ export function DataTable<T>({
                           // (see the header note) so it never scrolls out of reach.
                           (cell.column.id === "actions"
                             ? "sticky right-0 bg-background shadow-[inset_1px_0_0_var(--border)]"
-                            : "")
+                            : "") +
+                          // Pinned: sticky at its offset; styles.css paints
+                          // the row's own stripe / hover / selected tint over
+                          // an opaque base so nothing shows through.
+                          (cell.column.id in pins.left ? " sticky z-[1]" : "")
                         }
                       >
                         {flexRender(
@@ -996,6 +1432,7 @@ export function DataTable<T>({
           </TableBody>
         </Table>
       </div>
+      <TableScrollProxy scroll={hscroll} className="-mt-2" />
 
       {/* One capped page of a longer list says so - a detail tab that fetches
           500 rows otherwise looks complete at exactly 500. */}
@@ -1017,13 +1454,17 @@ export function DataTable<T>({
               {rowTotal} {rowTotal === 1 ? "row" : "rows"}
             </span>
             <div className="flex shrink-0 items-center gap-2">
-              {!serverPagination && (
+              {(!serverPagination || serverPagination.onPageSizeChange) && (
                 <span className="flex items-center gap-1">
                   Rows
                   <Select
-                    value={String(prefPageSize)}
+                    value={String(serverPagination?.pageSize ?? prefPageSize)}
                     onValueChange={(v) => {
                       const n = Number(v)
+                      if (serverPagination?.onPageSizeChange) {
+                        serverPagination.onPageSizeChange(n)
+                        return
+                      }
                       table.setPageSize(n)
                       setPref("page_size", n)
                     }}
@@ -1103,12 +1544,95 @@ export function DataTable<T>({
 /** What to say under a table holding one capped page of a longer list, or
  * null when it holds the lot. `total` is what the server reported; `shown`
  * is what arrived. */
+/** The table's control bar: its own row, or - for a list page's main table -
+ * portaled into the page's toolbar row beside the search box. */
+function ToolbarBar({
+  slot,
+  children,
+}: {
+  slot: HTMLElement | null
+  children: ReactNode
+}) {
+  if (slot) return createPortal(children, slot)
+  return (
+    <div className="flex min-h-6 flex-wrap items-center justify-between gap-x-2 gap-y-1">
+      {children}
+    </div>
+  )
+}
+
 export function truncationNotice(
   total: number | undefined,
-  shown: number
+  shown: number,
+  searching = false
 ): string | null {
   if (total == null || !Number.isFinite(total) || total <= shown) return null
+  // The search box filters the rows that arrived, so with a capped list it
+  // says so rather than let a miss read as "not there".
+  if (searching)
+    return `Searching the first ${shown.toLocaleString()} of ${total.toLocaleString()} - open the full list to search the rest.`
   return `Showing the first ${shown.toLocaleString()} of ${total.toLocaleString()} - filter or open the full list to see the rest.`
+}
+
+// ─── Search box ─────────────────────────────────────────────────────────
+
+/** Columns that hold controls, never data. */
+const SEARCH_SKIP = new Set(["select", "actions"])
+
+/** Whether the search box looks at a column: every shown data column, whatever
+ * its first row holds (TanStack's default skips a column whose first value is
+ * empty or an object - a device list whose first row has no serial would never
+ * match a serial). */
+export function columnSearchable(column: {
+  id: string
+  getIsVisible: () => boolean
+}): boolean {
+  return !SEARCH_SKIP.has(column.id) && column.getIsVisible()
+}
+
+/** A cell-only column (no accessor) given one, so the search box can read it:
+ * its `meta.export` text, else the row field the column is named after. It
+ * stays unsortable unless it said otherwise, and `meta.searchOnly` keeps the
+ * export from writing it as a new column. Columns with an accessor, control
+ * columns and id-less columns pass through untouched. */
+export function searchAccessor<T>(def: ColumnDef<T, unknown>): ColumnDef<T> {
+  const id = def.id
+  if (!id || SEARCH_SKIP.has(id) || "columns" in def) return def
+  if ("accessorKey" in def || "accessorFn" in def) return def
+  const exported = def.meta?.export?.value
+  return {
+    ...def,
+    accessorFn: (r: T) =>
+      exported
+        ? exported(r)
+        : r && typeof r === "object"
+          ? (r as Record<string, unknown>)[id]
+          : undefined,
+    enableSorting: def.enableSorting ?? false,
+    meta: { ...def.meta, searchOnly: true },
+  }
+}
+
+/** The words a cell offers the search box - what the export writes for it: a
+ * column's `meta.export` text, else its value with object references read as
+ * their names. */
+export function cellSearchText<T>(
+  row: { original: T; getValue: (columnId: string) => unknown },
+  columnId: string,
+  def: ColumnDef<T, unknown> | undefined
+): string {
+  const exported = def?.meta?.export?.value
+  if (exported) return coerce(exported(row.original))
+  return coerce(row.getValue(columnId))
+}
+
+/** Case-insensitive substring match; an empty query matches everything. */
+export function matchesSearch(text: string, query: unknown): boolean {
+  const q = String(query ?? "")
+    .trim()
+    .toLowerCase()
+  if (!q) return true
+  return text.toLowerCase().includes(q)
 }
 
 // Turn a file-base name ("ip-ranges") into a heading ("Ip Ranges") for the
@@ -1379,6 +1903,46 @@ function rowIdOf<T>(row: T, index: number, parent?: { id: string }): string {
     : String((row as { id: string | number }).id)
 }
 
+// The data rows on the current page of a grouped table. A group banner is
+// not one: ticking it would tick its whole group, rows on other pages too.
+function groupedPageRows<T>(table: TanstackTable<T>) {
+  return table
+    .getRowModel()
+    .rows.filter((r) => !r.getIsGrouped() && r.getCanSelect())
+}
+
+// The header checkbox state for the page in front of you.
+function pageSelectionState<T>(
+  table: TanstackTable<T>
+): boolean | "indeterminate" {
+  if (!table.getState().grouping.length)
+    return (
+      table.getIsAllPageRowsSelected() ||
+      (table.getIsSomePageRowsSelected() && "indeterminate")
+    )
+  const rows = groupedPageRows(table)
+  const ticked = rows.filter((r) => r.getIsSelected()).length
+  if (rows.length > 0 && ticked === rows.length) return true
+  return ticked > 0 ? "indeterminate" : false
+}
+
+// Tick or clear the page's rows; on a grouped table only its data rows.
+function togglePageRows<T>(table: TanstackTable<T>, value: boolean) {
+  if (!table.getState().grouping.length) {
+    table.toggleAllPageRowsSelected(value)
+    return
+  }
+  const ids = groupedPageRows(table).map((r) => r.id)
+  table.setRowSelection((old) => {
+    const next = { ...old }
+    for (const id of ids) {
+      if (value) next[id] = true
+      else delete next[id]
+    }
+    return next
+  })
+}
+
 // Selection cell helpers
 export const selectionColumn = <T,>(): ColumnDef<T> => ({
   id: "select",
@@ -1386,11 +1950,8 @@ export const selectionColumn = <T,>(): ColumnDef<T> => ({
   enableHiding: false,
   header: ({ table }) => (
     <Checkbox
-      checked={
-        table.getIsAllPageRowsSelected() ||
-        (table.getIsSomePageRowsSelected() && "indeterminate")
-      }
-      onCheckedChange={(v) => table.toggleAllPageRowsSelected(!!v)}
+      checked={pageSelectionState(table)}
+      onCheckedChange={(v) => togglePageRows(table, !!v)}
       aria-label="Select all"
     />
   ),

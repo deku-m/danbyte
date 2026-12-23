@@ -3,42 +3,50 @@ import { TableActions } from "@/components/table-actions"
 import { useQuery } from "@tanstack/react-query"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Paginated, type Platform } from "@/lib/api"
+import { type Platform } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/data-table"
 import { buildPlatformColumns } from "@/components/columns/platform-columns"
-import { useTableFilters } from "@/components/table-filters"
+import { useEolSettings } from "@/components/cells/eol-cell"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { PlatformDeleteDialog } from "@/components/platform-delete-dialog"
+import { SafeBulkEditBar } from "@/components/safe-bulk-edit-bar"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/platforms/")({
   component: PlatformsPage,
 })
 
 function PlatformsPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<Platform | null>(null)
+  const [selected, setSelected] = useState<Platform[]>([])
   const { canDo, humanIds } = useMe()
   const canAdd = canDo("platform", "add")
   const canEdit = canDo("platform", "change")
   const canDelete = canDo("platform", "delete")
+  const selectable = canEdit || canDelete
 
   const query = useQuery({
     queryKey: ["platforms", q],
     queryFn: () =>
-      api<Paginated<Platform>>(
+      apiAll<Platform>(
         `/api/platforms/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
   const rows = query.data?.results ?? []
 
   const handleDelete = useCallback((p: Platform) => setDeleting(p), [])
+  const { enabled: eolOn } = useEolSettings()
   const columns = useMemo(
     () =>
       buildPlatformColumns<Platform>({
-        selection: true,
+        selection: selectable,
         humanIds,
+        eol: eolOn,
         actions: {
           editTo: "/platforms/$id/edit",
           editParams: (p) => ({ id: p.id }),
@@ -47,7 +55,7 @@ function PlatformsPage() {
           canDelete: () => canDelete,
         },
       }),
-    [handleDelete, canEdit, canDelete, humanIds]
+    [handleDelete, canEdit, canDelete, selectable, humanIds, eolOn]
   )
   const {
     rail,
@@ -56,7 +64,7 @@ function PlatformsPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -72,14 +80,16 @@ function PlatformsPage() {
         onChange: setQ,
         placeholder: "Filter by name, description…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/platforms/new">Add platform</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="platform" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/platforms/new">Add platform</Link>
-            </Button>
-          )}
         </>
       }
       query={query}
@@ -89,6 +99,17 @@ function PlatformsPage() {
         columns={wiredColumns}
         flexColumn="description"
         tableId="platforms"
+        onSelectedRowsChange={selectable ? setSelected : undefined}
+        selectedRows={selectable ? selected : undefined}
+      />
+      <SafeBulkEditBar
+        selected={selected}
+        endpoint="/api/platforms/"
+        noun={["platform", "platforms"]}
+        invalidate={[["platforms"]]}
+        onCleared={() => setSelected([])}
+        canEdit={canEdit}
+        canDelete={canDelete}
       />
       <PlatformDeleteDialog
         platform={deleting}
@@ -97,4 +118,3 @@ function PlatformsPage() {
     </ListPageShell>
   )
 }
-

@@ -10,6 +10,9 @@ reaches admin-configured BMCs.
 """
 from __future__ import annotations
 
+import logging
+from urllib.parse import urlsplit
+
 import requests
 
 from .secret_store import (
@@ -19,6 +22,23 @@ from .secret_store import (
     looks_like_tenant_id,
     secret_path_segments,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def vault_addr_problem(value: str, *, allow_http: bool) -> str:
+    """Why ``value`` may not be the Vault address, or ``""`` when it may.
+
+    https always; http only with the explicit opt-in, because the token and
+    every secret value travel to it (#569)."""
+    parts = urlsplit((value or "").strip())
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.hostname:
+        return "Vault address must be an https:// URL."
+    if scheme == "http" and not allow_http:
+        return ("Vault address must be https://. Turn on Allow plain HTTP to "
+                "use an http:// Vault.")
+    return ""
 
 
 class VaultSecretStore:
@@ -41,6 +61,12 @@ class VaultSecretStore:
         addr = (dep.vault_addr or "").strip()
         token = (dep.secrets or {}).get("vault_token", "")
         if not addr or not token:
+            return None
+        problem = vault_addr_problem(addr, allow_http=bool(dep.vault_allow_http))
+        if problem:
+            # Fail closed: never send the token to an address the settings
+            # would refuse today (#569).
+            logger.warning("Vault store disabled: %s", problem)
             return None
         return cls(
             addr,
@@ -126,6 +152,43 @@ class VaultSecretStore:
         inner = data.get("data")
         # KV v2 → {"data": {...}, "metadata": {...}}; KV v1 → the values flat.
         return inner if isinstance(inner, dict) else data
+
+    def _list(self, path: str) -> list[str]:
+        """The keys directly under ``path`` on the mount's metadata tree
+        (a trailing ``/`` marks a folder). Missing → ``[]``."""
+        r = self._req("LIST", f"{self.addr}/v1/{self.mount}/metadata/{path}")
+        if r.status_code == 404:
+            return []
+        if r.status_code != 200:
+            raise SecretStoreError(f"Vault list failed ({r.status_code}): {r.text[:200]}")
+        return list((r.json().get("data") or {}).get("keys") or [])
+
+    def managed_refs(self, tenant_id=None) -> list[tuple[str, str]]:
+        """``(tenant id, ref)`` of every secret under a managed folder of a
+        tenant folder on the mount - one tenant, or every UUID-named folder
+        (a deleted tenant's too). Never the values."""
+        from .secret_refs import MANAGED_SECRETS
+
+        if tenant_id is not None:
+            tenants = [str(tenant_id)]
+        else:
+            tenants = [k.rstrip("/") for k in self._list("")
+                       if k.endswith("/") and looks_like_tenant_id(k.rstrip("/"))]
+        out = []
+        for tenant in tenants:
+            folders = set(self._list(f"{tenant}/"))
+            for spec in MANAGED_SECRETS:
+                if f"{spec.folder}/" not in folders:
+                    continue
+                for key in self._list(f"{tenant}/{spec.folder}/"):
+                    if not key.endswith("/"):
+                        out.append((tenant, f"{spec.folder}/{key}"))
+                        continue
+                    # issuer/<id>/account
+                    for leaf in self._list(f"{tenant}/{spec.folder}/{key}"):
+                        if not leaf.endswith("/"):
+                            out.append((tenant, f"{spec.folder}/{key}{leaf}"))
+        return out
 
     def delete(self, tenant_id, ref: str) -> None:
         # metadata delete removes all versions permanently - the request's key is

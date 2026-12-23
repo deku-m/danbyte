@@ -3,7 +3,7 @@ import { PortUtilizationCard } from "@/components/port-utilization-card"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { invalidatePortCounts } from "@/lib/port-utilization"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Crown, Pencil, Plus, Trash2, Unlink } from "lucide-react"
+import { Crown, Pencil, Plus, Unlink } from "lucide-react"
 import { useCallback, useMemo, useState } from "react"
 import { toast } from "sonner"
 
@@ -35,6 +35,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { ScrollFrame } from "@/components/table-scroll"
 import { TagList } from "@/components/cells/tag-list"
 import { CustomFieldValues } from "@/components/custom-field-display"
 import { KvCard, dash, mono, type KvRow } from "@/components/kv-card"
@@ -47,6 +48,7 @@ import { VirtualChassisDeleteDialog } from "@/components/virtual-chassis-delete-
 import { FaceplateLegend } from "@/components/device-faceplate"
 import { useLegendCollector } from "@/components/speed-scale"
 import { StackElevation } from "@/components/stack-elevation"
+import { ModelViewerFrame } from "@/components/model-viewer-card"
 import { SegmentedTabs } from "@/components/segmented-tabs"
 import {
   StackInterfacesTable,
@@ -61,12 +63,15 @@ import {
 import { VcAddMemberDialog } from "@/components/vc-add-member-dialog"
 import { VcMembershipDialog } from "@/components/vc-membership-dialog"
 import { VcSnmpPane } from "@/components/vc-snmp-pane"
-import { SpecSheetButton } from "@/components/spec-sheet-button"
+import { SpecSheetMenuItems } from "@/components/spec-sheet-button"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
 import { useMe } from "@/lib/use-me"
 import { apiErrorToast } from "@/lib/api-toast"
+import { useSaveObject } from "@/lib/save-object"
+import { Switch } from "@/components/ui/switch"
 import { naturalCompare } from "@/lib/natural-sort"
 
 export const Route = createFileRoute("/virtual-chassis/$id")({
@@ -143,32 +148,25 @@ function Body({ vc }: { vc: VirtualChassis }) {
       backLabel="Virtual chassis"
       title={vc.name}
       presence={{ type: "virtualchassis", id: vc.id }}
-      actions={
-        <>
-          <SpecSheetButton kind="vc" id={vc.id} />
-          {canDo("virtualchassis", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/virtual-chassis/$id/edit" params={{ id: vc.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("virtualchassis", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(vc)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canDo("virtualchassis", "change") && (
+          <EditButton to="/virtual-chassis/$id/edit" params={{ id: vc.id }} />
+        )
+      }
+      exports={<SpecSheetMenuItems kind="vc" id={vc.id} />}
+      remove={
+        canDo("virtualchassis", "delete") && (
+          <DeleteButton onClick={() => setDeleting(vc)} />
+        )
       }
       hero={
         <DetailHero
           title={vc.name}
-          tags={vc.tags.length > 0 && <TagList tags={vc.tags} />}
+          tags={
+            vc.tags.length > 0 && (
+              <TagList tags={vc.tags} listTo="/virtual-chassis" />
+            )
+          }
           description={vc.description}
         />
       }
@@ -240,7 +238,17 @@ function Overview({
 }) {
   const { humanIds } = useMe()
   // Photo faceplates by default; the toggle forces the schematic.
-  const [renderMode, setRenderMode] = useState(false)
+  const [view, setStackView] = useState<"image" | "rendered" | "model">("image")
+  const renderMode = view === "rendered"
+  // The stack in 3D, anchored on the master (else the first member): the
+  // same whole-stack view as a member's device page (stack-viewer).
+  const anchorId = vc.master?.id ?? (members.length ? members[0].id : null)
+  const anchor = useQuery({
+    queryKey: ["device", anchorId],
+    queryFn: () => api<Device>(`/api/devices/${anchorId}/`),
+    enabled: !!anchorId,
+  })
+  const anchorModel = anchor.data?.model_3d_effective ?? null
   // One legend under the stack, keyed to what the members actually drew.
   const { content: legend, report: onLegend } = useLegendCollector()
 
@@ -255,6 +263,18 @@ function Overview({
       : []),
     { label: "Name", value: vc.name },
     { label: "Domain", value: mono(vc.domain), copy: vc.domain || undefined },
+    {
+      label: "Topology",
+      value: vc.stack_topology === "chain" ? "Chain" : "Ring",
+    },
+    {
+      label: "Auto-connect stack ports",
+      value: <AutoConnectSwitch vc={vc} field="auto_connect_stack" />,
+    },
+    {
+      label: "Auto-connect StackPower",
+      value: <AutoConnectSwitch vc={vc} field="auto_connect_power" />,
+    },
     {
       label: "Master",
       value: vc.master ? (
@@ -328,22 +348,43 @@ function Overview({
               Stack
             </h2>
             <SegmentedTabs
-              value={renderMode ? "rendered" : "image"}
-              onValueChange={(v) => setRenderMode(v === "rendered")}
+              value={view}
+              onValueChange={(v) => setStackView(v)}
               items={[
                 { value: "image", label: "Photo" },
                 { value: "rendered", label: "Rendered" },
+                ...(anchorModel
+                  ? [{ value: "model" as const, label: "3D" }]
+                  : []),
               ]}
             />
           </div>
-          <StackElevation
-            members={members}
-            masterId={vc.master?.id ?? null}
-            interfacesByMember={ifacesByMember}
-            mode={renderMode ? "rendered" : "image"}
-            onLegend={onLegend}
-          />
-          <FaceplateLegend className="mt-2" content={legend} />
+          {view === "model" && anchorModel && anchor.data ? (
+            <div className="overflow-hidden rounded-lg border border-border bg-card">
+              <ModelViewerFrame
+                stackOnly
+                source={{
+                  model: anchorModel,
+                  sizeMm: anchor.data.device_type ?? undefined,
+                  deviceId: anchor.data.id,
+                  deviceName: anchor.data.name,
+                  manufacturerId: anchor.data.device_type?.manufacturer_id,
+                  stackId: vc.id,
+                }}
+              />
+            </div>
+          ) : (
+            <>
+              <StackElevation
+                members={members}
+                masterId={vc.master?.id ?? null}
+                interfacesByMember={ifacesByMember}
+                mode={renderMode ? "rendered" : "image"}
+                onLegend={onLegend}
+              />
+              <FaceplateLegend className="mt-2" content={legend} />
+            </>
+          )}
           {/* Every member's ports summed - the device page's card, stack-wide. */}
           <div className="mt-6">
             <PortUtilizationCard vcId={vc.id} />
@@ -500,7 +541,7 @@ function MembersTable({
             : "Devices join from their own edit form (Stack membership)."}
         </p>
       ) : (
-        <div className="overflow-hidden rounded-lg border border-border">
+        <ScrollFrame className="rounded-lg border border-border">
           <Table>
             <TableHeader>
               <TableRow>
@@ -631,7 +672,7 @@ function MembersTable({
               ))}
             </TableBody>
           </Table>
-        </div>
+        </ScrollFrame>
       )}
 
       <VcAddMemberDialog
@@ -685,5 +726,58 @@ function MembersTable({
         </AlertDialogContent>
       </AlertDialog>
     </section>
+  )
+}
+
+/**
+ * A stack's auto-connect switch on its Overview (docs/dcim/virtual-chassis.md
+ * → Auto-connect): on, Danbyte records the derived ring as cables and keeps
+ * them in step; off, it deletes the ones it still manages. Turning it
+ * either way needs stack change and cable add and delete.
+ */
+function AutoConnectSwitch({
+  vc,
+  field,
+}: {
+  vc: VirtualChassis
+  field: "auto_connect_stack" | "auto_connect_power"
+}) {
+  const qc = useQueryClient()
+  const { canDo } = useMe()
+  const saveObject = useSaveObject()
+  const may =
+    canDo("virtualchassis", "change") &&
+    canDo("cable", "add") &&
+    canDo("cable", "delete")
+  const on = !!vc[field]
+  const save = useMutation({
+    mutationFn: (value: boolean) =>
+      saveObject<VirtualChassis>({
+        objectType: "api.virtualchassis",
+        endpoint: "/api/virtual-chassis/",
+        id: vc.id,
+        payload: { [field]: value },
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["virtual-chassis", vc.id] })
+      qc.invalidateQueries({ queryKey: ["device-leds"] })
+      qc.invalidateQueries({ queryKey: ["stack-links"] })
+      qc.invalidateQueries({ queryKey: ["cables"] })
+      invalidatePortCounts(qc)
+    },
+    onError: (e) => apiErrorToast(e),
+  })
+  return (
+    <Switch
+      size="sm"
+      checked={save.isPending ? !!save.variables : on}
+      disabled={!may || save.isPending}
+      aria-label={
+        field === "auto_connect_stack"
+          ? "Auto-connect stack ports"
+          : "Auto-connect StackPower"
+      }
+      onCheckedChange={(v) => save.mutate(v)}
+    />
   )
 }

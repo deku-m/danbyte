@@ -3,12 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Pencil, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
-import {
-  api,
-  type Paginated,
-  type TenantGroup,
-  type TenantGroupWritePayload,
-} from "@/lib/api"
+import { api, type TenantGroup, type TenantGroupWritePayload } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -34,6 +30,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { ScrollFrame } from "@/components/table-scroll"
 import {
   FormCombobox,
   FormFooter,
@@ -71,7 +68,7 @@ export function TenantGroupsSection() {
 
   const query = useQuery({
     queryKey: ["tenant-groups"],
-    queryFn: () => api<Paginated<TenantGroup>>("/api/tenant-groups/"),
+    queryFn: () => apiAll<TenantGroup>("/api/tenant-groups/"),
   })
   const groups = query.data?.results ?? []
 
@@ -120,7 +117,7 @@ export function TenantGroupsSection() {
             never gate access.
           </p>
         ) : (
-          <div className="overflow-hidden rounded-lg border border-border">
+          <ScrollFrame className="rounded-lg border border-border">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -183,7 +180,7 @@ export function TenantGroupsSection() {
                 ))}
               </TableBody>
             </Table>
-          </div>
+          </ScrollFrame>
         ))}
 
       <TenantGroupDialog

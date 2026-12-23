@@ -4,7 +4,17 @@
 
 // Type-only import (erased at compile time - api.ts stays runtime-import-free).
 // The faceplate doc types live beside their algorithms in faceplate-layout.ts.
+import type { RackMountBlock, RackMountInfo } from "./rack-mount"
+import type {
+  LookPayload,
+  RackFrame,
+  RackLookFields,
+  RackLookOverrides,
+  ResolvedRackLook,
+} from "./rack-look"
 import type { FaceplateDoc } from "@/lib/faceplate-layout"
+import type { BuilderOp, Expr } from "@/lib/filter-expr"
+import type { ModelPortsDoc } from "@/lib/model-ports"
 
 const CSRF_COOKIE = "csrftoken"
 
@@ -62,7 +72,9 @@ export async function apiStatus<T>(
       headers.set("Content-Type", "application/json")
     }
   }
-  const res = await fetch(path, { credentials: "include", ...init, headers })
+  const res = isMutation
+    ? await fetch(path, { credentials: "include", ...init, headers })
+    : await fetchRead(path, { credentials: "include", ...init, headers })
   // Skip the global handler ONLY for the /api/me/ auth probe - a 401 there is
   // the normal "logged out" signal, not a session that just expired. Match the
   // exact path (query string stripped); `includes("/api/me")` wrongly swallowed
@@ -74,6 +86,66 @@ export async function apiStatus<T>(
   if (!res.ok) throw await apiErrorOf(res, path)
   if (res.status === 204) return { data: undefined as T, status: res.status }
   return { data: (await res.json()) as T, status: res.status }
+}
+
+// Large list pages (#452). The server lets one user have two pages above
+// 1,000 rows in flight (API_LARGE_PAGE_THRESHOLD) and answers the next with
+// 429 and Retry-After. The web app reads at most 1,000 a request, so it never
+// meets that limit; a read above it still queues for one of two slots here.
+// Any read answered 429 with a Retry-After is sent again after the wait.
+export const LARGE_PAGE_ROWS = 1000
+export const LARGE_PAGE_SLOTS = 2
+const READ_RETRIES = 5
+let largeInFlight = 0
+const largeWaiting: (() => void)[] = []
+
+function isLargePage(path: string): boolean {
+  const size = Number(new URL(path, "http://x").searchParams.get("page_size"))
+  return Number.isFinite(size) && size > LARGE_PAGE_ROWS
+}
+
+async function takeLargeSlot(): Promise<void> {
+  if (largeInFlight < LARGE_PAGE_SLOTS) {
+    largeInFlight++
+    return
+  }
+  // Released slots pass straight to the next waiter; the count stays put.
+  await new Promise<void>((resolve) => largeWaiting.push(resolve))
+}
+
+function releaseLargeSlot(): void {
+  const next = largeWaiting.shift()
+  if (next) next()
+  else largeInFlight--
+}
+
+function retryAfterMs(res: Response): number | null {
+  const raw = res.headers.get("Retry-After")
+  const s = Number(raw)
+  if (raw === null || !Number.isFinite(s)) return null
+  return Math.min(Math.max(s, 1), 30) * 1000
+}
+
+async function fetchWithRetry(
+  path: string,
+  init: RequestInit
+): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(path, init)
+    const wait = res.status === 429 ? retryAfterMs(res) : null
+    if (wait === null || attempt >= READ_RETRIES) return res
+    await new Promise((r) => setTimeout(r, wait))
+  }
+}
+
+async function fetchRead(path: string, init: RequestInit): Promise<Response> {
+  if (!isLargePage(path)) return fetchWithRetry(path, init)
+  await takeLargeSlot()
+  try {
+    return await fetchWithRetry(path, init)
+  } finally {
+    releaseLargeSlot()
+  }
 }
 
 // The ApiError a failed response carries. Reads the body ONCE as text, then
@@ -123,8 +195,8 @@ export function apiErrorMessage(
       const rec = body as Record<string, unknown>
       if (typeof rec.detail === "string" && rec.detail) return rec.detail
       for (const [key, val] of Object.entries(rec)) {
-        const first = Array.isArray(val) ? val[0] : val
-        if (typeof first === "string" && first)
+        const first = firstErrorText(val)
+        if (first)
           return key === "non_field_errors" ? first : `${key}: ${first}`
       }
     }
@@ -133,6 +205,66 @@ export function apiErrorMessage(
   }
   if (err instanceof Error && err.message) return err.message
   return fallback
+}
+
+const INDEX_KEY = /^\d+$/
+
+/** True for a dict of per-item errors keyed by the item's index, the shape
+ * DRF gives a nested list (`{"1": {"name": ["…"]}}`). */
+function isIndexDict(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const keys = Object.keys(value)
+  return keys.length > 0 && keys.every((k) => INDEX_KEY.test(k))
+}
+
+/**
+ * The per-item errors of a list field, by the position each item was sent
+ * at, or null when `value` is not a per-item answer. DRF answers a nested
+ * list as a dict keyed by index holding the failing items only
+ * (`{"1": {...}}`); a hand-built answer (or one from before 0.20) is a list
+ * with `{}` for the items that passed. Both read the same here. A list of
+ * plain messages is about the list as a whole, not its items: null.
+ */
+export function itemErrors(value: unknown): unknown[] | null {
+  if (Array.isArray(value)) {
+    return value.some((v) => v && typeof v === "object") ? value : null
+  }
+  if (!isIndexDict(value)) return null
+  const out: unknown[] = []
+  for (const [k, v] of Object.entries(value)) out[Number(k)] = v
+  for (let i = 0; i < out.length; i++) if (out[i] === undefined) out[i] = {}
+  return out
+}
+
+/**
+ * The first message in a DRF error value of any shape: a string, a list of
+ * messages, a field dict, or per-item errors (either shape), which name the
+ * item ("row 2, name: …").
+ */
+export function firstErrorText(value: unknown): string | null {
+  if (typeof value === "string") return value || null
+  const items = itemErrors(value)
+  if (items) {
+    for (let i = 0; i < items.length; i++) {
+      const text = firstErrorText(items[i])
+      if (text) return `row ${i + 1}, ${text}`
+    }
+    return null
+  }
+  if (Array.isArray(value)) {
+    for (const v of value) {
+      const text = firstErrorText(v)
+      if (text) return text
+    }
+    return null
+  }
+  if (value && typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      const text = firstErrorText(v)
+      if (text) return k === "non_field_errors" ? text : `${k}: ${text}`
+    }
+  }
+  return null
 }
 
 // ─── Domain types ──────────────────────────────────────────────────────
@@ -148,7 +280,23 @@ export interface Tag {
   /** Site this catalog entry is scoped to - null means tenant-wide (Global).
    * Only present from the Tags management API. */
   owning_site?: { id: string; name: string } | null
+  /** Deployment-global (no tenant): every tenant sees it. Only present from
+   * the Tags management and picker APIs. */
+  is_global?: boolean
   permissions?: ObjectPerms
+}
+
+/** Tag names used more than once among the tags this tenant sees. */
+export interface TagDuplicates {
+  count: number
+  results: { name: string; ids: number[] }[]
+}
+
+/** POST /api/tags/<id>/merge/ answer. */
+export interface TagMergeResult {
+  moved: number
+  already_tagged: number
+  into: Tag
 }
 
 export interface TagWritePayload {
@@ -178,6 +326,9 @@ export interface TagUsage {
 export interface ObjectPerms {
   change: boolean
   delete: boolean
+  /** Prefixes only: may a prefix be created inside this one? False for a
+   * site-limited creator under shared or another site's space. */
+  add_child?: boolean
   /** Only present on types that report extra verbs (scripts). */
   run?: boolean
   trust?: boolean
@@ -195,9 +346,14 @@ export interface VLANMini {
 }
 
 export interface Prefix {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   cidr: string
+  /** Built-in discovery never contacts it (#451). Read-only here - set with
+   * POST /api/discovery/exempt/. */
+  scan_exempt?: boolean
   /** Backs a DHCP scope. */
   dhcp?: boolean
   status: StatusMini | null
@@ -227,6 +383,8 @@ export interface Prefix {
   /** The allocation ranges' accounting when `allocate_from_ranges` is on;
    * null when the prefix allocates from its whole network. */
   allocation: PrefixAllocation | null
+  /** The site's gateway policy may create a gateway in this prefix. */
+  auto_gateway: boolean
   monitoring_engine?: { id: string; name: string; is_local: boolean } | null
   tags: Tag[]
   custom_fields: Record<string, unknown>
@@ -286,11 +444,7 @@ export interface ConnectProtocolWritePayload {
 // default. /api/me/ carries the RESOLVED values; the raw editable ones live
 // on /api/me/prefs/, /api/tenant-settings/ and /api/deployment/email/.
 export type DateFormat =
-  | "YYYY-MM-DD"
-  | "DD.MM.YYYY"
-  | "DD/MM/YYYY"
-  | "MM/DD/YYYY"
-  | "DD MMM YYYY"
+  "YYYY-MM-DD" | "DD.MM.YYYY" | "DD/MM/YYYY" | "MM/DD/YYYY" | "DD MMM YYYY"
 export type TimeStyle = "24h" | "12h"
 
 export interface DateTimeSettings {
@@ -326,6 +480,12 @@ export interface Me {
   /** Hide the local username/password form when SSO providers exist (#119).
    * Cosmetic de-emphasis - the API keeps accepting local credentials. */
   hide_local_login?: boolean
+  /** Login page: offer "Forgot password?" (reset by email is on and mail
+   * can be sent). Anonymous answer only. */
+  password_reset_available?: boolean
+  /** Where this account's password lives; only "local" can change it here.
+   * "none" is a local account with no password yet. */
+  password_source?: "local" | "ldap" | "sso" | "none"
   /** Whether to surface per-tenant human-readable numbers (numid) in the UI. */
   human_ids_enabled?: boolean
   /** Faceplates / photo ports draw "marked connected" ports lit like cabled. */
@@ -340,6 +500,8 @@ export interface Me {
   ssh_terminal_enabled?: boolean
   /** First-run wizard: true once this tenant has completed or skipped it. */
   onboarding_dismissed?: boolean
+  /** First-time setup: true once a deployment admin completed or skipped it. */
+  setup_completed?: boolean
   active_tenant?: { id: string; name: string; slug: string } | null
   /** Site-editor delegation: global toggle + sites this user may invite
    * viewers to ("all" for admins/global editors, else a list of site ids). */
@@ -362,6 +524,9 @@ export interface Me {
   }
   /** Resolved date/time display settings (user → tenant → deployment). */
   datetime?: DateTimeSettings
+  /** The tenant's rack capacity levels, in percent: above `warn` a rack is
+   * filling up, above `critical` it is full. */
+  capacity_thresholds?: { warn: number; critical: number }
 }
 
 // ─── Session login + MFA (POST /api/auth/...) ───────────────────────────────
@@ -401,6 +566,23 @@ export const auth = {
       method: "POST",
       body: JSON.stringify({ uid, token, password }),
     }),
+  /** Session only: an API token can't change a password. */
+  changePassword: (current_password: string, new_password: string) =>
+    api<{ ok: boolean; sessions_ended: number }>("/api/auth/password/change/", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    }),
+  /** Always the same answer, whether or not the account exists. */
+  requestPasswordReset: (identifier: string) =>
+    api<{ detail: string }>("/api/auth/password-reset/", {
+      method: "POST",
+      body: JSON.stringify({ identifier }),
+    }),
+  confirmPasswordReset: (uid: string, token: string, password: string) =>
+    api<{ ok: boolean }>("/api/auth/password-reset/confirm/", {
+      method: "POST",
+      body: JSON.stringify({ uid, token, password }),
+    }),
   totpSetup: () =>
     api<TotpSetup>("/api/auth/mfa/totp/setup/", { method: "POST" }),
   totpConfirm: (code: string) =>
@@ -431,6 +613,10 @@ export type RBACAction =
   | "trust"
   | "view_credits"
   | "set_default"
+  | "view_config"
+  | "view_cost"
+  | "provision"
+  | "scan"
 
 export interface RBACUser {
   id: number
@@ -546,13 +732,20 @@ export interface ColumnPrefData {
   order: string[]
   /** Column ids the user has hidden. */
   hidden: string[]
+  /** Column ids pinned to the left edge, in pin order. Absent on layouts
+   * saved before pins existed - read as none. */
+  pinned?: string[]
 }
 
 export interface ColumnPref {
-  /** Where the effective layout came from. `tenant_forced` = admin lock. */
-  source: "user" | "default" | "tenant_forced" | "none"
+  /** Where the effective layout came from. `tenant_forced` = admin lock,
+   * `preset` = a layout preset assigned to you, a group or everyone. */
+  source: "user" | "preset" | "default" | "tenant_forced" | "none"
   data: ColumnPrefData | null
   is_forced: boolean
+  /** The layout preset that supplies your default for this table - what
+   * Reset returns to - even while your own layout wins. */
+  preset?: { id: string; name: string } | null
 }
 
 /** One row of the bulk summary (GET /api/prefs/columns/) - table_id → this. */
@@ -560,6 +753,8 @@ export interface ColumnPrefSummary {
   source: ColumnPref["source"]
   is_forced: boolean
   has_user_row: boolean
+  /** The layout preset that supplies your default for the table. */
+  preset?: { id: string; name: string } | null
 }
 
 // ─── Space map ─────────────────────────────────────────────────────────
@@ -674,6 +869,8 @@ export interface TagOption {
   slug: string
   color: string
   text_color: string
+  /** Deployment-global (no tenant) - marked in pickers. */
+  is_global?: boolean
 }
 
 // ─── Write payloads ────────────────────────────────────────────────────
@@ -696,6 +893,7 @@ export interface PrefixWritePayload {
   description?: string
   auto_assign_site?: boolean
   allocate_from_ranges?: boolean
+  auto_gateway?: boolean
   tag_ids?: number[]
   custom_fields?: Record<string, unknown>
 }
@@ -771,6 +969,8 @@ export interface RIROption {
 }
 
 export interface Aggregate {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   prefix: string
@@ -858,6 +1058,8 @@ export interface PrefixMini {
 }
 
 export interface IPAddress {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   ip_address: string
@@ -907,6 +1109,12 @@ export interface IPAddress {
   /** Every check parked: nothing runs, nothing counts. Read-only here - set
    * with POST /api/monitoring/ips/<id>/exclude/. */
   monitoring_excluded?: boolean
+  /** Built-in discovery never contacts it (#451). Read-only here - set with
+   * POST /api/discovery/exempt/. */
+  scan_exempt?: boolean
+  /** The exempt prefix that covers it (detail only); ids null when the
+   * prefix is not visible to the caller. */
+  scan_exempt_via?: { id: string | null; cidr: string | null } | null
   /** Availability counts from here (a reset); null = all history counts. */
   availability_since?: string | null
   is_primary_for_device: boolean
@@ -965,12 +1173,17 @@ export const STATUSABLE_MODELS: { value: string; label: string }[] = [
   { value: "cable", label: "Cables" },
   { value: "circuit", label: "Circuits" },
   { value: "powerfeed", label: "Power feeds" },
+  { value: "coolingsource", label: "Cooling sources" },
+  { value: "coolingfeed", label: "Cooling feeds" },
   { value: "wirelesslan", label: "Wireless LANs" },
   { value: "tunnel", label: "Tunnels" },
   { value: "location", label: "Locations" },
+  { value: "room", label: "Rooms" },
   { value: "inventoryitem", label: "Inventory items" },
+  { value: "module", label: "Modules" },
   { value: "maintenanceevent", label: "Maintenance & outage events" },
   { value: "natrule", label: "NAT rules" },
+  { value: "applicationflow", label: "Application flows" },
   { value: "l2vpn", label: "L2VPNs" },
   { value: "staticroute", label: "Static routes" },
   { value: "bgpsession", label: "BGP sessions" },
@@ -1004,6 +1217,9 @@ export interface Status {
   requires_note: boolean
   suppresses_alerts: boolean
   is_closed: boolean
+  /** Planned work, not yet built: a cable in it draws as a planned run on
+   * floor plans. */
+  is_planned: boolean
   /** The check state this status speaks for, "" when it is not a monitoring
    * status. See MONITORING_STATES. */
   monitoring_state: string
@@ -1027,6 +1243,7 @@ export interface StatusWritePayload {
   requires_note?: boolean
   suppresses_alerts?: boolean
   is_closed?: boolean
+  is_planned?: boolean
   monitoring_state?: string
 }
 
@@ -1094,12 +1311,7 @@ export interface ManufacturerOption {
 }
 
 export type DeviceStatus =
-  | "active"
-  | "planned"
-  | "staged"
-  | "offline"
-  | "inventory"
-  | "decommissioning"
+  "active" | "planned" | "staged" | "offline" | "inventory" | "decommissioning"
 
 // ─── Site map (geographic) ───────────────────────────────────────────────
 export interface SiteMapSite {
@@ -1167,7 +1379,9 @@ export interface SiteMapMarker {
   longitude: number
   label: string
   description: string
+  /** Null with `device_hidden` when the reader may not view the device. */
   device: SiteMapDeviceInfo | null
+  device_hidden?: boolean
   type: {
     id: string
     name: string
@@ -1193,19 +1407,86 @@ export interface SiteMapConnection {
   capacity?: SiteMapCapacity | null
   links?: SiteMapLink[]
   link_count?: number
+  /** A circuit to a provider network (#466): `site_z` is the network's
+   * marker (`pn:<id>`, at its placed point), not a site. */
+  provider_network?: { id: string; name: string }
 }
+
+/** A provider network on the site map (#466): placed at the centroid of
+ * the sites it serves (off them), with the circuits that reach it. */
+export interface SiteMapProviderNetwork {
+  id: string
+  name: string
+  service_id: string
+  /** Its marker's colour (#540): its own, else its provider's; blank is
+   * the neutral marker. */
+  color?: string
+  provider: { id: string; name: string; color?: string }
+  latitude: number
+  longitude: number
+  site_ids: string[]
+  circuits: {
+    id: string
+    cid: string
+    site: { id: string; name: string }
+    type: string | null
+    status: { name: string; color: string } | null
+    color: string
+    commit_rate_kbps: number | null
+  }[]
+}
+
+/** `GET /api/site-map/connections/`. */
+export interface SiteMapConnections {
+  connections: SiteMapConnection[]
+  provider_networks?: SiteMapProviderNetwork[]
+  /** `?include=dependencies` (#450). */
+  dependencies?: SiteMapDependencyLine[]
+}
+
+/** One end of a device-to-device dependency line on the site map. */
+export interface SiteMapDependencyEnd {
+  lat: number
+  lng: number
+  device_id: string
+  device_name: string
+  site_id: string | null
+}
+
+/** A dependency line on the site map (#450): between two devices with
+ * their own coordinates (upstream at `a`), or the dependencies between two
+ * placed sites aggregated per medium and kind (upstreams at `site_a`). */
+export type SiteMapDependencyLine =
+  | {
+      id: string
+      kind: "devices"
+      dependency_kind: DependencyKind
+      medium: DependencyMediumRef | null
+      redundancy_group: string
+      a: SiteMapDependencyEnd
+      z: SiteMapDependencyEnd
+    }
+  | {
+      id: string
+      kind: "sites"
+      dependency_kind: DependencyKind
+      medium: DependencyMediumRef | null
+      site_a: SiteMapConnection["site_a"]
+      site_z: SiteMapConnection["site_z"]
+      count: number
+      pairs: {
+        upstream: { id: string; name: string }
+        downstream: { id: string; name: string }
+        redundancy_group: string
+      }[]
+    }
 
 /** Where a site map line's speed comes from (#246): a circuit's `commit`
  * rate, its terminations' `port` / upstream speeds, the `interface`s cabled
  * to it, a tunnel's own figure (`override`), or the lower end speed of a
  * `cable` link. */
 export type LinkCapacitySource =
-  | "commit"
-  | "port"
-  | "interface"
-  | "override"
-  | "cable"
-  | "mixed"
+  "commit" | "port" | "interface" | "override" | "cable" | "mixed"
 
 /** One link's speed in kbps; `up_kbps` only when the other direction
  * differs. `label` is the short form: `10G`, `500M`, `100/20M`. */
@@ -1271,17 +1552,46 @@ export interface SiteMapLineCapacity {
   link_count: number
 }
 
+/** The vector basemap's label language (core DeploymentSettings
+ * MAP_LABEL_CHOICES). */
+export type MapLabelLanguage =
+  "en" | "en_local" | "browser" | "browser_local" | "local"
+
 export interface SiteMapPayload {
   tiles: {
     url: string
     attribution: string
     osm_default: boolean
     satellite: { url: string; attribution: string }
+    /** The street basemap kind (#467). `url` above stays the raster
+     * fallback for a browser without WebGL. */
+    basemap?: "raster" | "vector"
+    vector?: { url: string; attribution: string; osm_default: boolean }
+    /** The label language for this user (their preference, else the
+     * deployment default). */
+    labels?: MapLabelLanguage
   }
   sites: SiteMapSite[]
   devices: SiteMapDevice[]
   markers: SiteMapMarker[]
   regions: SiteMapRegion[]
+  /** The boxes of the floor plans made from the map the reader may view. */
+  plan_footprints?: SiteMapPlanFootprint[]
+}
+
+/** A floor plan's box on the Site map (its geo anchor). An aligned floor
+ * plan (a building) is one footprint: `id` its ground level, `name` the
+ * floor plan's, `levels` every level's name in order. */
+export interface SiteMapPlanFootprint {
+  id: string
+  name: string
+  /** The floor plan (stack) it is a floor of. */
+  stack: string
+  site_id: string | null
+  /** [south, west, north, east] in degrees. */
+  bbox: [number, number, number, number]
+  /** The floors it stands for, lowest first (one for a single floor). */
+  levels?: string[]
 }
 
 /** GeoJSON Polygon/MultiPolygon geometry - an OSM-sourced region boundary. */
@@ -1316,6 +1626,24 @@ export interface GeocodeCandidate {
 /** Derived, most-severe-passed-milestone lifecycle state. "" = no dates. */
 export type LifecycleState = "" | "supported" | "eos" | "security_ended" | "eol"
 
+/** A platform's OS lifetime as the bars read it (#436): what was entered
+ * wins, field by field; the end-of-life mapping fills the blanks while that
+ * feature is on. `effective_source` says where the end came from (else the
+ * start): "entered" or a source key ("endoflife_date"). */
+export interface EffectiveOsDates {
+  effective_release?: string | null
+  effective_end?: string | null
+  effective_source?: string | null
+}
+
+/** The soonest dated end across a device's or VM's lifecycle sources
+ * (#436) - the lists' Next end of life column. Coverage carries no start. */
+export interface LifecycleNext {
+  source: "hardware" | "os" | "coverage" | "software"
+  end: string
+  start: string | null
+}
+
 /** Vendor lifecycle window (LifecycleMixin) - DeviceType + Platform. */
 export interface LifecycleInfo {
   /** GA / first-ship date - the start of the lifetime bar. */
@@ -1331,6 +1659,8 @@ export interface LifecycleInfo {
 
 /** A port marker anchored on a device-type photo. x/y/w/h are normalized
  * 0..1 (x,y = the marker's CENTER) so they scale to any render + to 3D. */
+export type { ModelPort, ModelPortsDoc } from "@/lib/model-ports"
+
 export interface ImagePortMarker {
   kind: string
   name: string
@@ -1372,6 +1702,18 @@ export interface ResolvedPhotoCalibration extends PhotoCalibration {
   photo_mm: number
 }
 
+/** Where a type's face images came from: a model pack's Blender renders,
+ * a browser render ("generated") or a hand upload. */
+export type ImageSourceKind = "pack" | "generated" | "uploaded"
+
+export interface ImagesSource {
+  front: ImageSourceKind | null
+  rear: ImageSourceKind | null
+  iso: ImageSourceKind | null
+  /** The pack the `pack` faces came from, and whether they still match. */
+  pack: { name: string; version: string; current: boolean; note: string } | null
+}
+
 export interface DeviceType extends LifecycleInfo {
   id: string
   numid: number | null
@@ -1386,18 +1728,55 @@ export interface DeviceType extends LifecycleInfo {
   rack_width: "full" | "half"
   /** Photo size on the topology Diagram; "" inherits. */
   topology_photo_size?: "" | TopologyPhotoSize
+  /** Lucide icon name on maps and floor plans; "" uses the role's. */
+  icon?: string
   description: string
   /** Absolute URL of the front rack-face image, or null. */
   front_image: string | null
   /** Absolute URL of the rear rack-face image, or null. */
   rear_image: string | null
+  /** The ¾ view rendered from the 3D model, or null. */
+  iso_image?: string | null
+  /** LEDs projected onto the generated faces (api.model_studio). */
+  image_leds?: ImageLeds | null
+  /** Modules the generated images show: bay name → module type id. */
+  model_reference?: Record<string, string> | null
+  /** The model has images to (re)generate (detail reads only). */
+  images_pending?: boolean
+  /** Where each face came from (detail reads only, api.model_studio). */
+  images_source?: ImagesSource | null
+  /** Download URL of the type's 3D model (binary glTF), or null. */
+  model_3d?: string | null
+  model_3d_fit?: Model3DFit
+  model_3d_up?: Model3DUp
+  model_3d_front?: Model3DFront
+  /** Ports mapped onto the 3D model (lib/model-ports); null = none. */
+  model_ports?: ModelPortsDoc | null
+  /** Its far-distance copy's URL, or null. */
+  model_3d_far?: string | null
+  /** What the model's named anchors hold (detail reads only). */
+  model_3d_scan?: ModelScan | null
+  /** The model Danbyte generates while the type has none (#544, detail
+   * reads only): its URL, the ports it places and its slot count. */
+  model_3d_generated?: {
+    url: string
+    model_ports: ModelPortsDoc | null
+    bays?: number
+  } | null
   /** Saved front-panel layout (drag-and-drop builder); null = auto layout. */
   faceplate: FaceplateDoc | null
   /** Port markers anchored on the front/rear photo; null = none placed. */
   image_ports: ImagePorts | null
   /** Occupies both rack faces (hatched on the opposite face in elevations). */
   is_full_depth: boolean
+  /** Draw a 3D model generated from its ports and bays while it has none. */
+  model_3d_generate?: boolean
   airflow: string
+  /** How the hardware is cooled (#434); "" reads as air. */
+  cooling_method: string
+  /** Heat it gives off (W) where that is not its allocated draw; null
+   * counts its draw. */
+  heat_output_w: number | null
   weight: string | null
   weight_unit: string
   subdevice_role: string
@@ -1412,6 +1791,8 @@ export interface DeviceType extends LifecycleInfo {
   /** The rail's centreline below the body's top edge, in mm; null = the
    * middle of the body. */
   din_rail_mm: number | null
+  /** Rack ears and where they fit (api.rack_mount); null = not recorded. */
+  rack_mount?: RackMountBlock | null
   tags: Tag[]
   custom_fields: Record<string, unknown>
   device_count: number
@@ -1441,13 +1822,17 @@ export interface DeviceTypeWritePayload {
   u_height?: number
   rack_width?: "full" | "half"
   topology_photo_size?: "" | TopologyPhotoSize
+  icon?: string
   description?: string
   tag_ids?: number[]
   custom_fields?: Record<string, unknown>
   faceplate?: FaceplateDoc | null
   image_ports?: ImagePorts | null
   is_full_depth?: boolean
+  model_3d_generate?: boolean
   airflow?: string
+  cooling_method?: string
+  heat_output_w?: number | null
   weight?: string | null
   weight_unit?: string
   width_mm?: number | null
@@ -1455,6 +1840,7 @@ export interface DeviceTypeWritePayload {
   depth_mm?: number | null
   din_profiles?: DinProfile[]
   din_rail_mm?: number | null
+  rack_mount?: RackMountBlock | null
   release_date?: string | null
   end_of_sale?: string | null
   end_of_security_updates?: string | null
@@ -1469,18 +1855,25 @@ export interface DeviceTypeMini {
   name: string
   manufacturer: string | null
   manufacturer_id: string | null
+  /** Lucide icon name; "" uses the role's. */
+  icon?: string
   u_height: number
   rack_width: "full" | "half"
   is_full_depth: boolean
   /** Body width and height in mm; what a cabinet drawing sizes it by. */
   width_mm: number | null
   height_mm: number | null
+  depth_mm?: number | null
   /** Empty = not DIN-mounted. */
   din_profiles: DinProfile[]
   /** The rail's centreline below the body's top edge; null = the middle. */
   din_rail_mm: number | null
+  /** Rack ears and where they fit (api.rack_mount); null = not recorded. */
+  rack_mount?: RackMountBlock | null
   front_image: string | null
   rear_image: string | null
+  /** The ¾ view rendered from the type's 3D model, or null. */
+  iso_image?: string | null
   /** The front photo's calibration, with its true width; null when it has
    * none. A device's own `image_ports` calibration wins over it. */
   front_cal?: ResolvedPhotoCalibration | null
@@ -1558,10 +1951,217 @@ export interface SiteRegionMini {
   region?: { id: string; name: string; slug: string } | null
 }
 
+/** How the 3D room sizes a model: fitted to the hardware, or its own size. */
+export type Model3DFit = "auto" | "native"
+export type Model3DUp = "y" | "z"
+export type Model3DFront = "+z" | "-z" | "+x" | "-x"
+
+/** What a model's empty bays show: their cover (`empty:` node), the
+ * modelled hole (also the cover node), or nothing. */
+export type ModelEmptyMode = "filler" | "hole" | "nothing"
+
+/** One of a device's module bays, for a model that names bays
+ * (api.model_3d.effective). */
+export interface ModelBay {
+  name: string
+  /** What the hardware prints on the bay; printed on the installed
+   * module's `label:bay` field (else the position, else the name). */
+  label?: string
+  /** What `{module}` resolves to in the installed module's port names. */
+  position: string
+  /** A module is installed (whether or not its type has a model). */
+  installed: boolean
+  /** The installed module type's model, or null. */
+  part: { url: string; far_url: string | null } | null
+}
+
+/** What the 3D room draws for a device: its own model, else its type's. */
+export interface Model3DEffective {
+  url: string
+  /** The far-distance copy, or null. */
+  far_url?: string | null
+  source: "device" | "type"
+  fit: Model3DFit
+  up: Model3DUp
+  front: Model3DFront
+  /** Danbyte generated it from the type's components (#544). */
+  generated?: boolean
+  /** The device's module bays when the model names bays, else empty. */
+  bays?: ModelBay[]
+  empty_mode?: ModelEmptyMode
+}
+
+/** What an uploaded model's named anchors hold (api.model_anchors):
+ * `summary` like "7 bays, 53 ports, 54 LEDs"; `warnings` the names that
+ * match nothing in the type, and the type's bays the model lacks. */
+export interface ModelScan {
+  summary: string
+  counts: {
+    bays: number
+    empties: number
+    ports: number
+    leds: number
+    port_covers?: number
+  }
+  warnings: string[]
+}
+
+/** LEDs placed on the generated faces, the `image_ports` shape with kind
+ * "led" (api.model_studio). */
+export interface ImageLed {
+  kind: "led"
+  name: string
+  bay?: string
+  source?: string
+  x: number
+  y: number
+  w: number
+  h: number
+}
+export interface ImageLeds {
+  front: ImageLed[]
+  rear: ImageLed[]
+}
+
+/** An LED binding from a model's `leds:` block. */
+export type ModelLedBindings = Record<string, { source?: string }>
+
+/** `GET /api/device-types/{id}/studio/`: what the image renderer needs. */
+export interface DeviceTypeStudio {
+  model: {
+    url: string
+    fit: Model3DFit
+    up: Model3DUp
+    front: Model3DFront
+    empty_mode: ModelEmptyMode
+    /** The type's generated model (#544). */
+    generated?: boolean
+  } | null
+  size_mm: {
+    width_mm: number | null
+    height_mm: number | null
+    depth_mm: number | null
+  }
+  frame_mm: [number, number | null]
+  bays: (ModelBay & {
+    module_type: { id: string; name: string } | null
+    leds: ModelLedBindings
+  })[]
+  leds: ModelLedBindings
+  ports: Record<string, [string, string]>
+  token: string
+  pending: boolean
+  generated: string[]
+  /** Images and the port map made by hand: kept unless confirmed. */
+  hand_made: string[]
+}
+
+/** `GET /api/devices/{id}/studio/`: the same for one device's own faces. */
+export interface DeviceStudio {
+  frame_mm: [number, number | null] | null
+  size_mm: DeviceTypeStudio["size_mm"]
+  leds: ModelLedBindings
+  bay_leds: Record<string, ModelLedBindings>
+  ports: Record<string, [string, string]>
+  own_image_ports: boolean
+  /** Port covers its ports in use hide (api.port_covers). */
+  covers?: string[]
+  bay_covers?: Partial<Record<string, string[]>>
+}
+
+export interface Model3DOptions {
+  fit?: Model3DFit
+  up?: Model3DUp
+  front?: Model3DFront
+  /** Keep the port mapping on a replaced model ("1"), the new model's
+   * upright size as JSON `[w, h, d]` in `ports_bounds`. */
+  keep_ports?: "1"
+  ports_bounds?: string
+}
+
+/** `GET/PUT /api/{device-types|devices}/{id}/model-ports/`. */
+export interface ModelPortsState {
+  /** The object's own mapping (a device's override), or null. */
+  model_ports: ModelPortsDoc | null
+  /** What a save names; a stale one answers 409. */
+  version: string
+  /** A device: the mapping it draws and whose it is - `anchors` when the
+   * model's own `port:` nodes place them. */
+  effective?: ModelPortsDoc | null
+  source?: "anchors" | "own" | "type" | null
+}
+
+export function saveModelPorts(
+  kind: "device-types" | "devices",
+  id: string,
+  body: { version: string; model_ports: ModelPortsDoc | null }
+): Promise<ModelPortsState> {
+  return api<ModelPortsState>(`/api/${kind}/${id}/model-ports/`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+  })
+}
+
+/** Who carries an uploaded 3D model. */
+export type Model3DOwnerKind =
+  "device-types" | "devices" | "module-types" | "accessory-types"
+
+/** Set or replace a 3D model (a .glb); `lod: "far"` sets the far-distance
+ * copy. The answer is the object with the upload's `model_scan`. */
+export function uploadModel3D<T>(
+  kind: Model3DOwnerKind,
+  id: string,
+  glb: Blob,
+  opts: Model3DOptions = {},
+  lod: "full" | "far" = "full"
+): Promise<T & { model_scan?: ModelScan }> {
+  const fd = new FormData()
+  fd.append("file", glb, "model.glb")
+  for (const [k, v] of Object.entries(opts)) if (v) fd.append(k, v)
+  const path = lod === "far" ? "model-far" : "model"
+  return api<T & { model_scan?: ModelScan }>(`/api/${kind}/${id}/${path}/`, {
+    method: "POST",
+    body: fd,
+  })
+}
+
+/** Remove an object's own 3D model (with its far copy), or only the far
+ * copy. */
+export function deleteModel3D(
+  kind: Model3DOwnerKind,
+  id: string,
+  lod: "full" | "far" = "full"
+): Promise<void> {
+  const path = lod === "far" ? "model-far" : "model"
+  return api<void>(`/api/${kind}/${id}/${path}/`, { method: "DELETE" })
+}
+
 export interface Device {
   id: string
   numid: number | null
   name: string
+  /** Built-in discovery never contacts it (#451). Read-only here - set with
+   * POST /api/discovery/exempt/. */
+  scan_exempt?: boolean
+  /** Download URL of the device's own 3D model, or null (inherits). */
+  model_3d?: string | null
+  model_3d_fit?: Model3DFit
+  model_3d_up?: Model3DUp
+  model_3d_front?: Model3DFront
+  /** The model the 3D room draws for it, or null. */
+  model_3d_effective?: Model3DEffective | null
+  /** Its own port mapping on the model; null inherits the type's. */
+  model_ports?: ModelPortsDoc | null
+  /** Its own model's far-distance copy, or null. */
+  model_3d_far?: string | null
+  /** Its own model's anchors (detail reads only). */
+  model_3d_scan?: ModelScan | null
+  /** PRTG registration: follow policies, always, or never. */
+  prtg_sync?: PrtgSync
+  /** What PRTG polls instead of the primary address ("" = the primary). */
+  prtg_host?: string
+  /** On a save that changed the PRTG setting: what the plan made of it. */
+  prtg_plan?: PrtgSavePlan | null
   /** Per-device photo-port override; null = inherit the type's layout. */
   image_ports?: DeviceType["image_ports"] | null
   /** Topology card lines for this device; null inherits the view, role
@@ -1569,6 +2169,11 @@ export interface Device {
   topology_card?: string[] | null
   /** Photo size on the topology Diagram; "" inherits. */
   topology_photo_size?: "" | TopologyPhotoSize
+  /** What the topology prints its ports by (#541); "" inherits the map. */
+  topology_port_name?: "" | TopologyPortName
+  /** Its own icon on maps and floor plans; "" uses its type's, then its
+   * role's. */
+  icon?: string
   device_type: DeviceTypeMini | null
   site: SiteRegionMini | null
   role: {
@@ -1578,30 +2183,73 @@ export interface Device {
     color: string
     icon: string
   } | null
-  platform: {
+  platform:
+    | ({
+        id: string
+        name: string
+        slug: string
+        release_date?: string | null
+        end_of_support?: string | null
+        lifecycle_state?: LifecycleState
+        /** The version operators want running (#395); "" = no target. */
+        target_version?: string
+        /** End-of-life data (#8); null while the feature is off. */
+        eol?: EolInfo | null
+      } & EffectiveOsDates)
+    | null
+  /** Read-only: the device's own platform, else its type's default. */
+  effective_platform: {
     id: string
     name: string
-    slug: string
-    release_date?: string | null
-    end_of_support?: string | null
-    lifecycle_state?: LifecycleState
+    target_version?: string
   } | null
-  /** Read-only: the device's own platform, else its type's default. */
-  effective_platform: { id: string; name: string } | null
   status: StatusMini | null
   serial_number: string
   asset_tag: string
+  /** The software version running (#395). */
+  software_version?: string
+  /** Set when an integration filled software_version; read-only. */
+  software_version_seen_at?: string | null
+  /** Where software_version came from (#451); read-only, "" when blank. */
+  software_version_source?: SoftwareVersionSource
+  /** Last day of the unit's hardware warranty (#421). */
+  warranty_end?: string | null
+  /** Support & warranty coverage (#421), derived server-side. */
+  coverage?: DeviceCoverageBrief
+  /** The soonest end across hardware, OS and coverage (#436). */
+  lifecycle_next?: LifecycleNext | null
+  /** Open vulnerability records (#451): on table rows while the feature
+   * is on, else null. */
+  vulnerabilities?: HostVulnerabilities | null
+  /** Open-match summary (#451): table rows and the detail read. */
+  vulnerability_summary?: HostVulnerabilitySummary | null
+  /** The locate beacon while it is on (docs/dcim/devices.md → Locate). */
+  locate?: { until: string; at: string | null; by: string } | null
   description: string
   // ─── Promoted built-in fields (visibility is admin-controlled) ──────────
   comments: string
   airflow: string
   /** Read-only: the device's own airflow, else its type's default. */
   effective_airflow?: string
+  /** How the device is cooled (#434); "" inherits its type's. */
+  cooling_method?: string
+  /** Read-only: its own cooling method, else its type's, else "air". */
+  effective_cooling_method?: string
+  /** The body size in mm; null inherits its type's. */
+  width_mm?: number | null
+  height_mm?: number | null
+  depth_mm?: number | null
+  /** Read-only: its own size, else its type's, else null. */
+  effective_width_mm?: number | null
+  effective_height_mm?: number | null
+  effective_depth_mm?: number | null
   /** Port labels on this device's faceplate renders: inherit / on / off. */
   port_labels: DevicePortLabels
   latitude: string | null
   longitude: string | null
   location: { id: string; name: string } | null
+  /** The room it stands in, inside its location. */
+  room?: RoomRef | null
   cluster: { id: string; name: string } | null
   virtual_chassis: {
     id: string
@@ -1615,6 +2263,8 @@ export interface Device {
     own: { id: string; name: string } | null
     resolved: { id: string; name: string } | null
   } | null
+  /** This device's own config-context data, merged last; null = none. */
+  local_context_data?: Record<string, unknown> | null
   primary_ip: { id: string; ip_address: string; dns_name: string } | null
   secondary_ip?: { id: string; ip_address: string; dns_name: string } | null
   oob_ip?: { id: string; ip_address: string; dns_name: string } | null
@@ -1625,7 +2275,19 @@ export interface Device {
   hardware_count: number
   console_count: number
   power_count: number
+  /** Cooling intakes + outflows (#434); detail only. */
+  cooling_count?: number
+  /** Detail payload only; 0 on the list. */
+  front_port_count?: number
+  rear_port_count?: number
   service_count: number
+  /** Installed software rows (#436), list and detail - the Software tab. */
+  install_count?: number
+  /** Device profiles in order, with their assignment state. */
+  device_profiles?: HostDeviceProfile[]
+  /** The VM this device runs as (a virtual router); detail only, null
+   * when there is none or the caller may not view it. */
+  backing_vm?: { id: string; name: string; intended: boolean } | null
   /** Per-tab counts served on the detail payload only. */
   routing_count?: number
   image_count?: number
@@ -1646,6 +2308,12 @@ export interface Device {
   mount_offset_mm: number | null
   /** Vertical extent of the strip in U; null draws ~¾ of the rack. */
   mount_span_u: number | null
+  /** The rack's 0U channel (a rack pathway row) it sits in, or null. */
+  mount_pathway?: string | null
+  /** Which of its type's ear positions it is fitted at; "" the default. */
+  ear_position?: "front" | "mid" | "rear" | "reversed" | ""
+  /** How it sits on the rails (api.rack_mount), read-only. */
+  rack_mount?: RackMountInfo
   /** Read-only, derived from the device type. */
   u_height: number
   /** Read-only, derived from the device type ("full" when untyped). */
@@ -1673,6 +2341,8 @@ export interface Device {
 
 export interface DeviceWritePayload {
   name: string
+  prtg_sync?: PrtgSync
+  prtg_host?: string
   device_type_id?: string | null
   site_id?: string | null
   role_id?: string | null
@@ -1680,6 +2350,10 @@ export interface DeviceWritePayload {
   status_id?: string | null
   serial_number?: string
   asset_tag?: string
+  /** The software version running (#395). */
+  software_version?: string
+  /** Last day of the hardware warranty (#421). */
+  warranty_end?: string | null
   description?: string
   tag_ids?: number[]
   custom_fields?: Record<string, unknown>
@@ -1690,6 +2364,11 @@ export interface DeviceWritePayload {
   mount?: "side_left" | "side_right" | ""
   mount_offset_mm?: number | null
   mount_span_u?: number | null
+  /** A row of the rack's pathways (`/api/rack-pathways/pin/` makes one). */
+  mount_pathway_id?: string | null
+  /** The same by the 0U channel's key; an inherited one is pinned. "" clears. */
+  mount_pathway_key?: string
+  ear_position?: "front" | "mid" | "rear" | "reversed" | ""
   /** A rail sets its cabinet; a rail without an offset takes the first gap
    * from the left the device fits in. */
   cabinet_id?: string | null
@@ -1698,17 +2377,26 @@ export interface DeviceWritePayload {
   // ─── Promoted built-in fields (visibility is admin-controlled) ──────────
   comments?: string
   airflow?: string
+  cooling_method?: string
+  width_mm?: number | null
+  height_mm?: number | null
+  depth_mm?: number | null
   port_labels?: DevicePortLabels
   latitude?: string | null
   longitude?: string | null
   location_id?: string | null
+  room_id?: string | null
   cluster_id?: string | null
   virtual_chassis_id?: string | null
   vc_position?: number | null
   vc_priority?: number | null
   config_template_id?: string | null
+  local_context_data?: Record<string, unknown> | null
   topology_card?: string[] | null
   topology_photo_size?: "" | TopologyPhotoSize
+  /** What the topology prints its ports by (#541); "" inherits the map. */
+  topology_port_name?: "" | TopologyPortName
+  icon?: string
 }
 
 // Admin-controlled visibility for the promoted built-in Device fields.
@@ -1720,6 +2408,7 @@ export interface DeviceFieldVisibility {
   location: boolean
   cluster: boolean
   airflow: boolean
+  cooling_method: boolean
   latitude: boolean
   longitude: boolean
 }
@@ -1755,6 +2444,7 @@ export const DEFAULT_DEVICE_FIELD_VISIBILITY: DeviceFieldVisibility = {
   location: true,
   cluster: false,
   airflow: false,
+  cooling_method: false,
   latitude: false,
   longitude: false,
 }
@@ -1832,7 +2522,7 @@ export interface PlatformGroupOption {
   slug: string
 }
 
-export interface Platform extends LifecycleInfo {
+export interface Platform extends LifecycleInfo, EffectiveOsDates {
   id: string
   numid: number | null
   name: string
@@ -1840,11 +2530,602 @@ export interface Platform extends LifecycleInfo {
   group: { id: string; name: string; slug: string } | null
   manufacturer: { id: string; name: string; slug: string } | null
   config_template: { id: string; name: string } | null
+  /** The version operators want running (#395); "" = no target. */
+  target_version?: string
+  /** Regex that reads the version out of SNMP sysDescr (#451). */
+  version_pattern?: string
+  /** The OS's SPDX licence expression, for the SBOM; "" = unknown. */
+  license?: string
+  /** Package URL template for the SBOM ({version}, {os_version}). */
+  purl_template?: string
+  /** CPE 2.3 template for the SBOM ({version}, {os_version}). */
+  cpe_template?: string
   description: string
   tags: Tag[]
+  /** End-of-life data (#8); null while the feature is off. */
+  eol?: EolInfo | null
   device_count: number
+  /** Virtual machines running this platform. */
+  vm_count: number
   created_at: string
   updated_at: string
+}
+
+/** End-of-life status of a platform, from its endoflife.date mapping (#8). */
+export type EolStatus = "supported" | "ending" | "eol" | "unknown"
+export interface EolInfo {
+  status: EolStatus
+  source?: string
+  product?: string
+  cycle?: string
+  release_date?: string | null
+  support_until?: string | null
+  eol_date?: string | null
+  lts?: boolean
+  latest_version?: string
+  synced_at?: string | null
+  /** The product or cycle has left the catalog; the facts are the last known. */
+  missing?: boolean
+}
+
+// ─── Applications and installed software (#436) ────────────────────────
+
+/** `?picker=1` rows; `path` reads "Parent › Child". */
+export interface ApplicationMini {
+  id: string
+  numid?: number | null
+  name: string
+  slug: string
+  path: string
+  depth: number
+  /** Direct children the reader may view. */
+  child_count: number
+}
+
+/** One cycle an application's installs run, with its catalog facts. */
+export interface ApplicationEolCycle extends EolInfo {
+  cycle: string
+}
+
+/** An application's end-of-life block; null while the feature is off. */
+export interface ApplicationEol {
+  source: string | null
+  product: string | null
+  cycles: ApplicationEolCycle[]
+}
+
+/** A cycle on the End of life card: its installs you may view. */
+export interface ApplicationEolDetailCycle extends ApplicationEolCycle {
+  install_count: number
+}
+
+/** GET /api/applications/<id>/eol/ - the End of life card. */
+export interface ApplicationEolDetail extends ApplicationEol {
+  /** The cycles the installs run, the ones with installs first. */
+  cycles: ApplicationEolDetailCycle[]
+  /** The product's other catalog cycles, no installs on them. */
+  other_cycles: ApplicationEolDetailCycle[]
+  /** Installs no cycle took. */
+  unmapped_installs: number
+  /** Null without a product. */
+  in_catalog: boolean | null
+  source_label: string | null
+  product_label: string | null
+  /** The product's page on the source's site, or a custom product's link. */
+  product_url: string | null
+  /** The product is one of the tenant's own; null without a product. */
+  custom?: boolean | null
+  /** A custom product's id, for its page. */
+  product_id?: string | null
+}
+
+/** An ancestor or child on the application's Hierarchy card. */
+export interface ApplicationTreeNode {
+  id: string
+  name: string
+  install_count: number
+  /** Children only. */
+  child_count?: number
+  children?: ApplicationTreeNode[]
+}
+
+export interface Application extends ApplicationMini {
+  parent: { id: string; name: string } | null
+  /** Detail only: root first. Empty on the list. */
+  ancestors?: ApplicationTreeNode[]
+  /** Detail only: three levels deep. Empty on the list. */
+  children?: ApplicationTreeNode[]
+  manufacturer: { id: string; name: string } | null
+  eol_source: string
+  eol_product: string
+  eol: ApplicationEol | null
+  /** SPDX licence expression the installs inherit; "" = unknown. */
+  license?: string
+  /** Package URL template for the SBOM ({version}, {os_version}). */
+  purl_template?: string
+  /** CPE 2.3 template for the SBOM ({version}, {os_version}). */
+  cpe_template?: string
+  /** Package names discovery links to it (#451): `deb:nginx`,
+   * `rpm:httpd`, `deb:postgresql-*`; a bare name = every Linux type. */
+  package_names?: string[]
+  description: string
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  install_count: number
+  child_count: number
+  /** Flows the reader may view (#163). */
+  flow_count: number
+  /** The application's flow requirements. */
+  requirement_count?: number
+  created_at: string
+  updated_at: string
+}
+
+export type InstalledSoftwareSource =
+  "manual" | "import" | "discovery" | "group"
+
+export interface InstalledSoftware extends EffectiveOsDates {
+  id: string
+  numid: number | null
+  application: { id: string; name: string; slug: string; path: string }
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  version: string
+  /** The end-of-life cycle; derived from the version unless set by hand. */
+  cycle: string
+  cycle_manual: boolean
+  service: { id: string; name: string } | null
+  release_date: string | null
+  end_of_support: string | null
+  /** End-of-life status of the (application, cycle); null while off. */
+  eol: EolInfo | null
+  source: InstalledSoftwareSource
+  last_seen: string | null
+  /** The version discovery's package inventory reads (#451); "" when no
+   * linked package is there. Differs from `version` on a person's row. */
+  observed_version?: string
+  /** The application group that made the install, while it is its. */
+  group: { id: string; name: string; slug: string } | null
+  /** This install's own SPDX licence expression; "" = the application's. */
+  license?: string
+  /** The install's licence, else the application's; "" = unknown. */
+  effective_license?: string
+  /** This install's own package URL / CPE; "" = the application's. */
+  purl?: string
+  cpe?: string
+  /** What the SBOM writes: the install's own, else the application's
+   * template filled in; "" = none. */
+  effective_purl?: string
+  effective_cpe?: string
+  description: string
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+// ─── Application groups (#436) ─────────────────────────────────────────
+
+export interface ApplicationGroupMini {
+  id: string
+  numid?: number | null
+  name: string
+  slug: string
+}
+
+export interface ApplicationGroupMember {
+  id: string
+  application: { id: string; name: string; slug: string; path: string }
+  version: string
+  position: number
+}
+
+export interface ApplicationGroup extends ApplicationGroupMini {
+  description: string
+  members: ApplicationGroupMember[]
+  member_count: number
+  /** Devices and VMs the reader may view. */
+  host_count: number
+  install_count: number
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export interface ApplicationGroupAssignment {
+  id: string
+  group: { id: string; name: string; slug: string }
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  /** The installs the group made here that are still its. */
+  install_count: number
+  created_at: string
+}
+
+/** What an unassign did with the installs the group made. */
+export interface ApplicationGroupRelease {
+  removed: number
+  kept: number
+  moved: number
+}
+
+// ─── Device profiles ───────────────────────────────────────────────────
+
+export type DeviceProfileState = "ok" | "missing" | "edited" | "pending"
+
+/** A profile as a device or VM lists it. */
+export interface HostDeviceProfile {
+  id: string
+  assignment_id: string
+  name: string
+  slug: string
+  color: string
+  state: DeviceProfileState
+}
+
+export interface DeviceProfileMini {
+  id: string
+  numid?: number | null
+  name: string
+  slug: string
+  color: string
+  /** Names from the root, " / " between them. */
+  path: string
+}
+
+export type DeviceProfileSectionKind =
+  "application_group" | "tag" | "custom_field" | "platform"
+
+export interface DeviceProfileEffectiveItem {
+  label: string
+  /** The profile in the chain the item comes from. */
+  from: string
+  inherited: boolean
+  /** Custom fields: the value. */
+  value?: unknown
+}
+
+export interface DeviceProfile extends DeviceProfileMini {
+  description: string
+  parent: { id: string; name: string; slug: string; color: string } | null
+  applies_to_devices: boolean
+  applies_to_vms: boolean
+  platform: { id: string; name: string; slug: string } | null
+  runbook_url: string
+  notes: string
+  application_groups: { id: string; name: string; slug: string }[]
+  add_tags: Tag[]
+  cf_values: Record<string, unknown>
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  /** Devices and VMs the reader may view. */
+  assignment_count: number
+  child_count: number
+  /** Detail only: the sections with the parents applied. */
+  effective: Record<
+    DeviceProfileSectionKind,
+    DeviceProfileEffectiveItem[]
+  > | null
+  created_at: string
+  updated_at: string
+}
+
+export interface DeviceProfileAssignment {
+  id: string
+  profile: { id: string; name: string; slug: string; color: string }
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  position: number
+  state: DeviceProfileState
+  missing_count: number
+  edited_count: number
+  reconciled_at: string | null
+  created_by: string | null
+  created_at: string
+}
+
+/** What an unassign did with the rows the profile wrote. */
+export interface DeviceProfileRelease {
+  removed: number
+  kept: number
+  moved: number
+}
+
+export interface DeviceProfilePreviewItem {
+  key: string
+  label: string
+  from: string
+  value?: unknown
+  reason?: string
+}
+
+export interface DeviceProfilePreview {
+  profile: { id: string; name: string; slug: string }
+  object: { id: string; name: string }
+  already_assigned: boolean
+  /** Why the profile cannot go on this object at all, or "". */
+  refused: string
+  sections: {
+    kind: DeviceProfileSectionKind
+    label: string
+    create: DeviceProfilePreviewItem[]
+    change: DeviceProfilePreviewItem[]
+    present: DeviceProfilePreviewItem[]
+    skip: DeviceProfilePreviewItem[]
+  }[]
+  missing_permissions: { type: string; action: string; label: string }[]
+}
+
+export type DeviceProfileBulkOutcome =
+  "assigned" | "unassigned" | "unchanged" | "denied" | "refused" | "failed"
+
+/** One object of an inline bulk run; `detail` says why it was skipped. */
+export interface DeviceProfileBulkItem {
+  id: string
+  /** Blank when the caller may not view the object. */
+  name: string
+  outcome: DeviceProfileBulkOutcome
+  detail?: string
+}
+
+export type DeviceProfileBulkResult =
+  | {
+      results: DeviceProfileBulkItem[]
+      counts: Partial<Record<DeviceProfileBulkOutcome, number>>
+    }
+  | { job_id: string; count: number }
+
+/** `POST /api/devices/bulk-create/`: the devices one name range made. */
+export interface DeviceBulkCreateResult {
+  count: number
+  results: { id: string; name: string }[]
+}
+
+// ─── Application flows (#163) ──────────────────────────────────────────
+
+export type FlowProtocol = "tcp" | "udp" | "tcp-udp" | "icmp" | "any"
+export type FlowDirection = "one-way" | "both"
+export type FlowEndKind = "ip" | "range" | "prefix" | "any"
+export type FlowSide = "source" | "destination"
+
+/** One end of a flow, ready to show: the address, range or prefix (or
+ * "Any"), with the device or VM an address is assigned to. An end the
+ * caller may not view (another site's, #453) keeps its kind and comes back
+ * `hidden`, with no id, device or VM. */
+export interface FlowEnd {
+  kind: FlowEndKind
+  id: string | null
+  label: string
+  device: { id: string; name: string } | null
+  vm: { id: string; name: string } | null
+  hidden?: boolean
+}
+
+export interface FlowIpRef {
+  id: string
+  ip_address: string
+  dns_name: string
+}
+
+export interface FlowRangeRef {
+  id: string
+  start_address: string
+  end_address: string
+  label: string
+}
+
+export interface ApplicationFlow {
+  id: string
+  numid: number | null
+  application: { id: string; name: string; slug: string; path: string }
+  name: string
+  description: string
+  source: FlowEnd
+  destination: FlowEnd
+  source_ip: FlowIpRef | null
+  source_range: FlowRangeRef | null
+  source_prefix: { id: string; cidr: string } | null
+  source_any: boolean
+  destination_ip: FlowIpRef | null
+  destination_range: FlowRangeRef | null
+  destination_prefix: { id: string; cidr: string } | null
+  destination_any: boolean
+  protocol: FlowProtocol
+  protocol_display: string
+  /** "443", "80, 443", "8000-8100"; blank = every port. */
+  ports: string
+  direction: FlowDirection
+  direction_display: string
+  status: StatusMini | null
+  service: { id: string; name: string } | null
+  /** The requirement that made the row; null on a hand-made flow. */
+  requirement: { id: string; name: string } | null
+  generated: boolean
+  /** Fields edited on a generated row; its requirement leaves them. */
+  overridden_fields: FlowOverride[]
+  /** The installs behind a generated row's host ends (null when hidden). */
+  source_install: FlowInstallRef | null
+  destination_install: FlowInstallRef | null
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export type FlowOverride =
+  "protocol" | "ports" | "direction" | "status" | "service"
+
+export interface FlowInstallRef {
+  id: string
+  application: string
+  version: string
+  host: { kind: "device" | "vm"; id: string; name: string }
+}
+
+// ─── Application flow requirements ─────────────────────────────────────
+
+export type RequirementEndKind =
+  "self" | "app" | "ip" | "range" | "prefix" | "any"
+export type RequirementAddress = "primary" | "service" | "role" | "all"
+export type RequirementFamily = "any" | "ipv4" | "ipv6"
+export type RequirementPairing = "all" | "same_site"
+export type RequirementState =
+  "pending" | "resolved" | "partial" | "unresolved" | "idle"
+
+/** One end of a requirement, ready to show. A fixed end the caller may not
+ * view comes back `hidden` (#453). */
+export interface RequirementEnd {
+  kind: RequirementEndKind
+  id: string | null
+  label: string
+  application: { id: string; name: string } | null
+  address: RequirementAddress | null
+  address_role: { id: string; name: string; color: string } | null
+  hidden: boolean
+}
+
+/** An excluded pair. Restore goes by `id`; `binding_key` is null when it
+ * names an address or host you may not view (#453). */
+export interface FlowRequirementExclusion {
+  id: string
+  label: string
+  binding_key: string | null
+  created_at: string
+}
+
+/** A requirement on one host (`?device=` / `?vm=`): its flows there and
+ * why it is missing some. */
+export interface FlowRequirementHost {
+  flows: number
+  reason: string
+  state: RequirementState
+}
+
+export interface FlowRequirement {
+  id: string
+  application: { id: string; name: string; slug: string }
+  name: string
+  description: string
+  source: RequirementEnd
+  destination: RequirementEnd
+  source_kind: RequirementEndKind
+  destination_kind: RequirementEndKind
+  source_address: RequirementAddress | ""
+  destination_address: RequirementAddress | ""
+  family: RequirementFamily
+  pairing: RequirementPairing
+  protocol: FlowProtocol
+  protocol_display: string
+  ports: string
+  direction: FlowDirection
+  direction_display: string
+  status: StatusMini | null
+  state: RequirementState
+  state_detail: string
+  generated_count: number
+  gap_count: number
+  resolved_at: string | null
+  exclusions: FlowRequirementExclusion[]
+  host: FlowRequirementHost | null
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export interface FlowRequirementGap {
+  side: FlowSide
+  host: { kind: "device" | "vm"; id: string; name: string }
+  reason: string
+}
+
+export interface FlowRequirementGaps {
+  state: RequirementState
+  detail: string
+  gaps: FlowRequirementGap[]
+  /** Hosts without an address the caller may not view - counted only. */
+  hidden: number
+}
+
+export interface FlowRequirementPreview {
+  pairs: number
+  hosts: number
+  state: RequirementState
+  detail: string
+  warn: boolean
+  refused: boolean
+  warn_at: number
+  max: number
+  gaps: FlowRequirementGap[]
+  hidden: number
+}
+
+export interface EolSettings {
+  enabled: boolean
+  warning_days: number
+  /** The fields below come back for deployment admins only. */
+  can_manage?: boolean
+  sources?: string[]
+  source_urls?: Record<string, string>
+  available_sources?: {
+    key: string
+    label: string
+    default_url: string
+    homepage: string
+  }[]
+  last_refresh_at?: string | null
+  last_refresh_status?: "" | "queued" | "running" | "ok" | "failed"
+  last_refresh_error?: string
+  last_refresh_via?: "" | "online" | "import"
+  products?: number
+  mappings?: number
+}
+export interface EolProductRow {
+  source: string
+  name: string
+  label: string
+  category: string
+  /** One of the tenant's own products (`source` "custom"). */
+  custom?: boolean
+}
+export interface EolRelease {
+  name: string
+  label: string
+  release_date: string | null
+  support_until: string | null
+  eol_date: string | null
+  /** End of extended support, where the product sells it. */
+  extended_until?: string | null
+  eol: boolean | null
+  lts: boolean
+  latest: string
+  /** A custom product's cycles carry their status; a write ignores it. */
+  status?: EolStatus
+}
+
+/** A tenant's own end-of-life product (`/api/eol/custom-products/`). */
+export interface EolCustomProduct {
+  id: string
+  source: "custom"
+  /** The key applications and mappings name it by; fixed once made. */
+  name: string
+  label: string
+  link: string
+  notes: string
+  releases: EolRelease[]
+  cycle_count: number
+  application_count: number
+  platform_count: number
+  created_at: string
+  updated_at: string
+}
+export interface EolSuggestion {
+  source: string
+  name: string
+  label: string
+  score: number
+  cycle: string
 }
 
 export interface PlatformWritePayload {
@@ -1853,6 +3134,12 @@ export interface PlatformWritePayload {
   group_id?: string | null
   manufacturer_id?: string | null
   config_template_id?: string | null
+  /** The version operators want running (#395). */
+  target_version?: string
+  version_pattern?: string
+  license?: string
+  purl_template?: string
+  cpe_template?: string
   description?: string
   release_date?: string | null
   end_of_sale?: string | null
@@ -1897,11 +3184,7 @@ export interface RackRoleOption {
 }
 
 export type RackStatus =
-  | "active"
-  | "planned"
-  | "reserved"
-  | "available"
-  | "deprecated"
+  "active" | "planned" | "reserved" | "available" | "deprecated"
 
 export type RackWidth = 10 | 19 | 21 | 23
 
@@ -1927,6 +3210,85 @@ export interface RackTypeAccessory {
   updated_at: string
 }
 
+export type RackPathwayKind = "vertical" | "horizontal" | "entry" | "channel"
+export type RackPathwaySubkind =
+  | "finger"
+  | "d-ring"
+  | "channel"
+  | "lacing"
+  | "brush"
+  | "open"
+  | "gland"
+  | "sealed"
+export type RackPathwaySource = "kit" | "default" | "type" | "manual"
+
+/** The fields a pathway row sets (`/api/rack-pathways/`); on an overlay
+ * (`key` set) a blank or null one inherits. */
+export interface RackPathwayFields {
+  kind: RackPathwayKind | ""
+  subkind: RackPathwaySubkind | ""
+  side: "left" | "right" | ""
+  face: "front" | "rear" | "full" | ""
+  surface: "top" | "bottom" | "side" | ""
+  u_from: number | null
+  u_to: number | null
+  offset_mm: number | null
+  depth_mm: number | null
+  x_mm: number | null
+  y_mm: number | null
+  inner_w_mm: number | null
+  inner_d_mm: number | null
+  fill_limit_pct: number | null
+  name: string
+  description: string
+}
+
+/** A rack's or rack type's row: an overlay of an inherited pathway or one
+ * of its own. */
+export interface RackPathwayRow extends RackPathwayFields {
+  id: string
+  rack_id: string | null
+  rack_type_id: string | null
+  key: string
+  accessory_type_id: string | null
+  device_id: string | null
+  hidden: boolean | null
+  created_at: string
+  updated_at: string
+}
+
+/** One merged pathway (`/api/rack-pathways/resolved/`). */
+export interface ResolvedPathway extends RackPathwayFields {
+  key: string
+  /** This level's row, when there is one. */
+  id: string | null
+  source: RackPathwaySource
+  kind: RackPathwayKind
+  label: string
+  hidden: boolean
+  /** A kit's optional pathway, hidden until shown. */
+  addon: boolean
+  /** A row for a pathway its rack no longer inherits. */
+  orphan: boolean
+  /** The fields this level's or the type's rows changed. */
+  overridden: string[]
+  fill_limit_pct: number
+  accessory_type: { id: string; name: string } | null
+  device: { id: string; name: string } | null
+  /** A 0U channel: the side-mounted devices in it. */
+  devices?: { id: string; name: string }[]
+  /** A rack's: the cables with a recorded way through it. */
+  cables?: number
+}
+
+export interface ResolvedPathways {
+  frame: RackFrame
+  kit: { id: string; name: string } | null
+  units: [number, number]
+  fill_limit_pct: number
+  items: ResolvedPathway[]
+}
+
 export interface RackTypeAccessoryWritePayload {
   rack_type_id: string
   device_type_id: string
@@ -1939,7 +3301,7 @@ export interface RackTypeAccessoryWritePayload {
 
 /** Picker shape (?picker=1) - carries the dims so the rack form can
  * pre-fill client-side; the rack stays the source of truth. */
-export interface RackTypeOption {
+export interface RackTypeOption extends RackLookFields {
   id: string
   name: string
   manufacturer: { id: string; name: string } | null
@@ -1951,6 +3313,12 @@ export interface RackTypeOption {
   outer_depth_mm: number | null
   max_weight: string | null
   max_weight_unit: string
+  /** The power budget (W) a rack of this model starts with; null = none. */
+  max_power_w: number | null
+  /** What the model's cooling takes (#434); "" = not recorded. */
+  cooling_capability: string
+  /** Heat (W) the model's cooling removes; null = not recorded. */
+  cooling_capacity_w: number | null
 }
 
 export interface RackType extends RackTypeOption {
@@ -1963,7 +3331,7 @@ export interface RackType extends RackTypeOption {
   updated_at: string
 }
 
-export interface RackTypeWritePayload {
+export interface RackTypeWritePayload extends LookPayload {
   name: string
   manufacturer_id?: string | null
   width?: RackWidth
@@ -1974,6 +3342,9 @@ export interface RackTypeWritePayload {
   outer_depth_mm?: number | null
   max_weight?: string | null
   max_weight_unit?: string
+  max_power_w?: number | null
+  cooling_capability?: string
+  cooling_capacity_w?: number | null
   description?: string
   tag_ids?: number[]
 }
@@ -1981,7 +3352,7 @@ export interface RackTypeWritePayload {
 /** Where a rack's power supply figure comes from: its primary feeds, or -
  * with none - the rated draw of its PDUs' inlets (both strips of an A/B
  * pair). Null: no supply figure (`available_w` 0). */
-export type RackPowerSupply = "feed" | "pdu_rating" | null
+export type RackPowerSupply = "feed" | "pdu_rating" | "budget" | null
 
 /** A rack's power roll-up (api.capacity.rack_power). */
 export interface RackPower {
@@ -1991,13 +3362,32 @@ export interface RackPower {
   maximum_w: number
   /** Always sent; optional so older fixtures still type. */
   supply?: RackPowerSupply
+  /** With `supply: "budget"`: what the feeds or PDUs would give (0 when
+   * neither is known). `available_w` is then the budget. */
+  supplied_w?: number
 }
 
-export interface Rack {
+/** A rack's heat load against its cooling (api.capacity.rack_cooling,
+ * #434). Heat is each device's type heat output where set, else its power
+ * draw - allocated, beside the nameplate sum - PDUs aside, as for power. */
+export interface RackCooling {
+  /** The rack's cooling capacity (W); 0 without one. */
+  available_w: number
+  heat_allocated_w: number
+  heat_maximum_w: number
+  /** `budget`: the rack's own capacity; null: none recorded. */
+  supply: "budget" | null
+  /** Devices whose cooling method the rack's capability does not take. */
+  mismatched: number
+}
+
+export interface Rack extends Partial<RackLookOverrides> {
   id: string
   numid: number | null
   name: string
   facility_id: string
+  /** The Look it is drawn with: its own, else its type's (api.rack_look). */
+  look?: ResolvedRackLook
   site: SiteRegionMini
   role: {
     id: string
@@ -2009,15 +3399,26 @@ export interface Rack {
   rack_type: RackTypeOption | null
   status: StatusMini | null
   location: { id: string; name: string } | null
+  room?: RoomRef | null
   width: RackWidth
   max_weight: string | null
   max_weight_unit: string
+  /** Power budget in watts; null = measure against the feeds. */
+  max_power_w?: number | null
+  /** What the rack's cooling takes (#434); "" = not recorded, no check. */
+  cooling_capability?: string
+  /** Heat (W) the rack's cooling removes; null = not recorded. */
+  cooling_capacity_w?: number | null
   /** Sum of racked devices' type weights, normalised to kg. */
   total_weight_kg: number
   max_weight_kg: number | null
   /** Supply from primary feeds (else the PDUs' rating) vs the racked
    * devices' power-port draws. */
   power: RackPower
+  /** Heat load vs the rack's cooling capacity (#434). */
+  cooling?: RackCooling
+  /** Capacity less the allocated heat (W); null without a capacity. */
+  cooling_free_w?: number | null
   /** `?include=ports` only, else null (#247): the counted interfaces of
    * devices that are not patch panels. */
   ports?: PortCountRow | null
@@ -2042,10 +3443,14 @@ export interface Rack {
   updated_at: string
 }
 
-export interface RackWritePayload {
+export interface RackWritePayload extends LookPayload {
   location_id?: string | null
+  room_id?: string | null
   max_weight?: string | null
   max_weight_unit?: string
+  max_power_w?: number | null
+  cooling_capability?: string
+  cooling_capacity_w?: number | null
   site_id: string
   role_id?: string | null
   rack_type_id?: string | null
@@ -2085,6 +3490,27 @@ export interface RackSyncResponse {
     }
   }
   result?: { dims: string[]; accessories: string[]; updated: string[] }
+}
+
+/** POST /api/racks/{id}/move/ - `?dry_run=1` reports and writes nothing. */
+export interface RackMoveResult {
+  rack: { id: string; name: string }
+  from_site: { id: string; name: string }
+  to_site: { id: string; name: string }
+  to_location: { id: string; name: string } | null
+  devices: {
+    id: string
+    name: string
+    position: number | null
+    face: string
+    mount: string
+    /** False for a child device that goes along in a parent's bay. */
+    racked: boolean
+  }[]
+  cleared: { floor_plan_tiles: number }
+  blockers: { code: string; message: string }[]
+  can_move: boolean
+  moved: boolean
 }
 
 /** Picker shape (?picker=1) - RackMiniSerializer, includes unit geometry. */
@@ -2147,7 +3573,7 @@ export interface CabinetTypeOption extends CabinetSizes {
 
 /** A DIN rail profile. It sets the band the rail takes on the plate: 35, 15
  * or 32 mm (`lib/din-geometry.ts`). */
-export type DinProfile = "ts35" | "ts15" | "g32"
+export type DinProfile = "ts35" | "ts15" | "g32" | "s7-1500" | "s7-300"
 
 /** A DIN rail on a cabinet's mounting plate (`rails`), or one a cabinet type
  * gives each new cabinet (`rail_templates`). Placed by its left end and its
@@ -2220,6 +3646,7 @@ export interface Cabinet extends CabinetSizes {
   facility_id: string
   site: SiteRegionMini
   location: { id: string; name: string } | null
+  room?: RoomRef | null
   role: CabinetRoleOption | null
   cabinet_type: CabinetTypeOption | null
   status: StatusMini | null
@@ -2293,6 +3720,7 @@ export interface CabinetWritePayload {
   facility_id?: string
   site_id: string
   location_id?: string | null
+  room_id?: string | null
   role_id?: string | null
   cabinet_type_id?: string | null
   status_id?: string | null
@@ -2364,11 +3792,7 @@ export interface Antenna {
 
 /** What a faceplate prints inside a port marker; "" prints nothing. */
 export type PortLabelSource =
-  | ""
-  | "interface"
-  | "cable"
-  | "peer_device"
-  | "peer_port"
+  "" | "interface" | "cable" | "peer_device" | "peer_port"
 /** A device's say over the deployment's port-label setting. */
 export type DevicePortLabels = "" | "on" | "off"
 
@@ -2420,6 +3844,18 @@ export interface FacePort {
   /** One line naming what SNMP saw differently, or null when they agree. The
    * fields above stay the source of truth - this is drawn beside them. */
   drift: string | null
+  /** A port mapped onto the 3D model (`FacePorts.model`): its 0..1 spot and
+   * outward normal in the model's upright box. */
+  p?: [number, number, number]
+  n?: [number, number, number]
+  /** The opening's exact size where the model's `port:` anchor names it
+   * (export spec size extras): width and height as shares of the upright
+   * box's longest edge, `u` its width axis, `r` its corner radius. */
+  s?: [number, number]
+  u?: [number, number, number]
+  r?: number
+  /** A mapped interface's untagged VLAN. */
+  vlan?: { vlan_id: number; name: string } | null
 }
 
 /** The module occupying a bay, as carried by a bay's resolution - enough to
@@ -2427,12 +3863,16 @@ export interface FacePort {
 export interface InstalledModuleMini {
   id: string
   module_type: { id: string; name: string }
+  /** Its lifecycle and health; drives its status LEDs. */
+  status: StatusMini | null
   serial_number: string
 }
 
 export interface FacePorts {
   front: FacePort[]
   rear: FacePort[]
+  /** The ports mapped onto its 3D model. Optional for older payloads. */
+  model?: FacePort[]
 }
 
 /** Counted ports under the shared rule - the Port utilization card's
@@ -2484,7 +3924,7 @@ export interface RackPortModule {
   id: string
   module_bay: { id: string; name: string; position: string }
   module_type_faceplate: FaceplateDoc | null
-  module_interfaces: { name: string; type: string }[]
+  module_interfaces: { name: string; type: string; template?: string }[]
 }
 
 /** One device in a rack's port state. */
@@ -2604,9 +4044,14 @@ export interface DcimChoices {
   lag_protocols: DcimChoice[]
   lacp_modes: DcimChoice[]
   lacp_rates: DcimChoice[]
+  lag_modes: DcimChoice[]
+  lag_hash_policies: DcimChoice[]
   poe_modes: DcimChoice[]
   poe_types: DcimChoice[]
   interface_types: DcimChoice[]
+  /** The interface types that take a transceiver record. */
+  pluggable_interface_types: string[]
+  transceiver_connectors: DcimChoice[]
   cable_types: DcimChoice[]
   front_port_types: DcimChoice[]
   console_port_types: DcimChoice[]
@@ -2618,6 +4063,20 @@ export interface DcimChoices {
   antenna_polarizations: DcimChoice[]
   rf_connector_types: DcimChoice[]
   feed_legs: DcimChoice[]
+  /** Chassis airflow directions - a device type's default and a device's
+   * own. */
+  airflow: DcimChoice[]
+  /** How hardware is cooled (#434): air, liquid, hybrid, immersion. */
+  cooling_method: DcimChoice[]
+  /** What a rack's cooling takes (#434): air, hybrid, liquid, immersion. */
+  cooling_capability: DcimChoice[]
+  /** Cooling source kinds (#434): chiller, CRAC, in-row… */
+  cooling_source_types: DcimChoice[]
+  /** What a cooling source moves heat with (#434). */
+  cooling_fluids: DcimChoice[]
+  /** Cooling feed kinds (#434): primary, redundant. */
+  cooling_feed_types: DcimChoice[]
+  cooling_connectors: DcimChoice[]
   /** Connector value → fibre count, to pre-fill FrontPort.positions. */
   connector_fibers: Record<string, number>
   common_speeds: string[]
@@ -2717,6 +4176,8 @@ export interface Interface {
   status: StatusMini | null
   mgmt_only: boolean
   mark_connected: boolean
+  /** A data port the switch stacks over (docs/dcim/virtual-chassis.md). */
+  stack_port?: boolean
   combo_group: string
   custom_fields: Record<string, unknown>
   duplex: string
@@ -2747,7 +4208,12 @@ export interface Interface {
   cable_count: number
   /** The far end of the cable - device and port names, and the far port's
    * printed label - or null. */
-  link_peer: { device: string; port: string; port_label: string } | null
+  link_peer: {
+    device: string
+    port: string
+    port_label: string
+    hidden?: boolean
+  } | null
   /** Leave this port's marker blank on faceplate renders. */
   hide_label: boolean
   /** This port's own label colour (#rrggbb), "" = the deployment's. */
@@ -2761,6 +4227,8 @@ export interface Interface {
     role_display: string
     tunnel: { id: string; name: string }
   }[]
+  /** The transceiver recorded in the port, when the reader may view it. */
+  transceiver?: InterfaceTransceiver | null
   /** Virtual / logical interface (sub-interface, LAG, loopback, tunnel). */
   virtual: boolean
   /** The interface this one nests under (sub-interface parent), if any. */
@@ -2780,9 +4248,26 @@ export interface Interface {
   lacp_mode: LacpMode
   lacp_rate: LacpRate
   lag_min_links: number | null
+  /** Linux bond settings (aggregate only): bond-mode, hash policy, miimon.
+   * `802.3ad` mode means LACP. */
+  lag_mode: string
+  lag_mode_display: string
+  lag_hash_policy: string
+  lag_hash_policy_display: string
+  lag_miimon: number | null
+  /** MACsec (802.1AE, keyed by MKA). The cipher, keychain and replay
+   * window are blank unless enabled. The keychain carries no key. */
+  macsec_enabled: boolean
+  macsec_cipher: MacsecCipher
+  macsec_cipher_display: string
+  macsec_keychain: { id: string; name: string; algorithm: string } | null
+  macsec_replay_window: number | null
   created_at: string
   updated_at: string
 }
+
+export type MacsecCipher =
+  "" | "gcm-aes-128" | "gcm-aes-256" | "gcm-aes-xpn-128" | "gcm-aes-xpn-256"
 
 export interface InterfaceWritePayload {
   status_id?: string | null
@@ -2794,6 +4279,7 @@ export interface InterfaceWritePayload {
   evpn_mh_uplink?: boolean
   mgmt_only?: boolean
   mark_connected?: boolean
+  stack_port?: boolean
   hide_label?: boolean
   label_color?: string
   combo_group?: string
@@ -2823,6 +4309,13 @@ export interface InterfaceWritePayload {
   lacp_mode?: LacpMode
   lacp_rate?: LacpRate
   lag_min_links?: number | null
+  lag_mode?: string
+  lag_hash_policy?: string
+  lag_miimon?: number | null
+  macsec_enabled?: boolean
+  macsec_cipher?: MacsecCipher
+  macsec_keychain_id?: string | null
+  macsec_replay_window?: number | null
 }
 
 // ─── Patch-panel ports ──────────────────────────────────────────────────────
@@ -2830,6 +4323,9 @@ export interface InterfaceWritePayload {
 export interface RearPort {
   id: string
   device: { id: string; name: string }
+  /** The installed module (a patch-panel insert) that made it; null for the
+   * device's own. */
+  module_id?: string | null
   name: string
   label?: string
   positions: number
@@ -2860,6 +4356,9 @@ export interface RearPortWritePayload {
 export interface FrontPort {
   id: string
   device: { id: string; name: string }
+  /** The installed module (a patch-panel insert) that made it; null for the
+   * device's own. */
+  module_id?: string | null
   name: string
   label?: string
   rear_port: {
@@ -2974,6 +4473,108 @@ export interface PowerOutletWritePayload {
   tag_ids?: number[]
 }
 
+// ─── Cooling intakes and outflows (#434) ────────────────────────────────────
+// Hoses are references, not cables: an intake names the feed - or the other
+// device's outflow (a CDU) - it takes coolant from.
+
+export interface CoolingDeviceRef {
+  id: string
+  name: string
+  device: { id: string; name: string }
+  hidden?: undefined
+}
+
+interface CoolingComponentBase {
+  id: string
+  device: { id: string; name: string }
+  name: string
+  label: string
+  connector: string
+  connector_display: string
+  diameter_mm: number | null
+  /** Decimal string, null when not recorded. */
+  max_flow_lpm: string | null
+  description: string
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export interface CoolingIntake extends CoolingComponentBase {
+  cooling_feed: {
+    id: string
+    name: string
+    /** null when the caller may not view the source (#453). */
+    source: { id: string; name: string } | null
+  } | null
+  outflow: CoolingDeviceRef | null
+  /** Connected to a feed or outflow the caller may not view (another
+   * site's, #453): `cooling_feed` and `outflow` read null. */
+  upstream_hidden?: boolean
+}
+
+/** An intake an outflow serves that the caller may not view (#453). */
+export interface CoolingHiddenRef {
+  id: null
+  name: null
+  device: null
+  hidden: true
+}
+
+export interface CoolingOutflow extends CoolingComponentBase {
+  intake: { id: string; name: string } | null
+  /** The intakes on other devices this outflow feeds. */
+  served: (CoolingDeviceRef | CoolingHiddenRef)[]
+}
+
+export interface CoolingComponentWritePayload {
+  device_id: string
+  name: string
+  label?: string
+  connector?: string
+  diameter_mm?: number | null
+  max_flow_lpm?: string | null
+  description?: string
+  cooling_feed_id?: string | null
+  outflow_id?: string | null
+  intake_id?: string | null
+}
+
+/** One hop of a cooling path, upstream first; a hop the caller may not
+ * view comes back `{kind, hidden: true}`. */
+export type CoolingHop =
+  | {
+      kind: "source" | "feed"
+      id: string
+      name: string
+      hidden?: undefined
+    }
+  | {
+      kind: "device"
+      id: string
+      name: string
+      intake: { id: string; name: string } | null
+      outflow: { id: string; name: string } | null
+      hidden?: undefined
+    }
+  | { kind: "source" | "feed" | "device"; hidden: true }
+
+export type CoolingPathStatus = "fed" | "open" | "loop" | "truncated"
+
+export interface CoolingPath {
+  intake: { id: string; name: string }
+  status: CoolingPathStatus
+  hops: CoolingHop[]
+}
+
+/** `GET /api/devices/<id>/cooling-path/`. */
+export interface DeviceCoolingPath {
+  device: { id: string; name: string }
+  max_depth: number
+  paths: CoolingPath[]
+}
+
 // ─── Device-type component templates ────────────────────────────────────────
 // Materialised onto every new device of the type.
 // ─── Modules (pluggable line cards) ─────────────────────────────────────────
@@ -2991,11 +4592,29 @@ export interface ModuleType {
   manufacturer: { id: string; name: string } | null
   part_number: string
   faceplate: FaceplateDoc | null
+  /** How the module is cooled (#434); "" = not recorded. */
+  cooling_method?: string
+  /** Its 3D model's download URL, posed at a chassis' `bay:` anchor. */
+  model_3d?: string | null
+  model_3d_fit?: Model3DFit
+  model_3d_up?: Model3DUp
+  model_3d_front?: Model3DFront
+  model_3d_far?: string | null
+  model_3d_scan?: ModelScan | null
+  /** The model Danbyte generates while it has none (#544), at its own
+   * size (detail reads only). */
+  model_3d_generated?: { url: string } | null
   description: string
   custom_fields: Record<string, unknown>
   tags: Tag[]
   interface_template_count: number
   module_count: number
+  /** Detail only (0 in lists). */
+  document_count?: number
+  /** Local to this site under enhanced site separation; null = global
+   * (#559). */
+  owning_site?: { id: string; name: string } | null
+  permissions?: ObjectPerms
   created_at: string
   updated_at: string
 }
@@ -3004,6 +4623,7 @@ export interface ModuleTypeWritePayload {
   name: string
   manufacturer_id?: string | null
   part_number?: string
+  cooling_method?: string
   description?: string
   tag_ids?: number[]
   custom_fields?: Record<string, unknown>
@@ -3020,6 +4640,46 @@ export interface ModuleInterfaceTemplate {
   updated_at: string
 }
 
+/** A module type's power inlet (a PSU's) - stamped onto the host device as
+ * a power port when the module is installed. */
+export interface ModulePowerPortTemplate {
+  id: string
+  name: string
+  type: string
+  maximum_draw: number | null
+  allocated_draw: number | null
+  description: string
+  created_at: string
+  updated_at: string
+}
+
+/** A module type's rear port - a patch-panel insert's trunk side (#544),
+ * stamped onto the host device as a rear port when the module is installed. */
+export interface ModuleRearPortTemplate {
+  id: string
+  name: string
+  type: string
+  positions: number
+  is_splitter: boolean
+  description: string
+  created_at: string
+  updated_at: string
+}
+
+/** A module type's front port, mapped onto one of the same module type's
+ * rear port templates (#544). */
+export interface ModuleFrontPortTemplate {
+  id: string
+  name: string
+  type: string
+  rear_port_template: { id: string; name: string }
+  rear_port_position: number
+  positions: number
+  description: string
+  created_at: string
+  updated_at: string
+}
+
 /** Hardware kind of an inventory item - what the part IS. */
 export type InventoryItemKind =
   | "other"
@@ -3031,6 +4691,7 @@ export type InventoryItemKind =
   | "gpu"
   | "controller"
   | "transceiver"
+  | "module"
 
 /** Storage media/protocol for kind=disk ("" for non-disks). */
 export type InventoryMedia = "" | "nvme" | "ssd" | "hdd" | "tape"
@@ -3050,6 +4711,7 @@ export const INVENTORY_KIND_OPTIONS: {
   { value: "gpu", label: "GPU" },
   { value: "controller", label: "Controller" },
   { value: "transceiver", label: "Transceiver" },
+  { value: "module", label: "Module" },
 ]
 
 export const INVENTORY_MEDIA_OPTIONS: {
@@ -3187,9 +4849,19 @@ export function unitToBytes(value: string, unit: StorageUnit): number | null {
   return Math.round(n * factor)
 }
 
+/** Where an inventory item is (docs/dcim/stock.md): seated in a port, loose
+ * on a device, or in stock at a site and location. */
+export type InventoryHome = "port" | "device" | "stock"
+
 export interface InventoryItemRow {
   id: string
-  device: { id: string; name: string }
+  /** Null for a part in stock. */
+  device: { id: string; name: string } | null
+  /** The stock place's location (a part on a device has none). */
+  location?: { id: string; name: string } | null
+  home?: InventoryHome
+  /** What a module kept in inventory is. */
+  module_type?: { id: string; name: string; part_number: string } | null
   parent: { id: string; name: string } | null
   name: string
   manufacturer: { id: string; name: string } | null
@@ -3206,7 +4878,237 @@ export interface InventoryItemRow {
   /** CPU cores (kind=cpu). */
   cores: number | null
   status: StatusMini | null
+  /** A transceiver's port (docs/dcim/inventory.md → Transceivers);
+   * `cabled` when a cable ends on it or it is marked connected (null where
+   * the list did not work it out). */
+  interface: { id: string; name: string; cabled?: boolean | null } | null
+  standard: string
+  wavelength_nm: number | null
+  reach_m: number | null
+  connector: TransceiverConnector | ""
+  /** The 3D part drawn in its port, set by hand. */
+  accessory_type: { id: string; vendor: string; name: string } | null
+  /** A transceiver's part on the Pluggables page: set by hand, else the one
+   * whose part numbers list its part ID. */
+  pluggable?: { id: string; vendor: string; name: string } | null
+  /** The device's site, else the stock site. */
+  site?: { id: string; name: string } | null
   tags: Tag[]
+}
+
+/** One row of the Inventory page (docs/dcim/stock.md) - `/api/inventory/`:
+ * an inventory item or an installed module, with where it is. */
+export interface InventoryEntryRow {
+  id: string
+  source: "item" | "module"
+  home: "port" | "bay" | "device" | "stock"
+  name: string
+  kind: InventoryItemKind
+  part_id: string
+  serial_number: string
+  asset_tag: string
+  description: string
+  status: StatusMini | null
+  manufacturer: { id: string; name: string } | null
+  site: { id: string; name: string } | null
+  location: { id: string; name: string } | null
+  device: { id: string; name: string } | null
+  interface: { id: string; name: string } | null
+  module_bay: { id: string; name: string } | null
+  module_type: { id: string; name: string } | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+/** `/api/inventory/counts/`: how many of a part there are in one place. */
+export interface InventoryCountRow {
+  id: string
+  part: string
+  kind: InventoryItemKind
+  manufacturer: { id: string; name: string } | null
+  site: { id: string; name: string } | null
+  location: { id: string; name: string } | null
+  count: number
+}
+
+/** A pluggable part (docs/dcim/pluggables.md): a transceiver, plug or
+ * cord a model pack brings - `/api/accessory-types/`. */
+export type AccessoryKind =
+  "plug" | "transceiver" | "cord" | "blanking" | "cable-manager" | "shelf"
+
+export const ACCESSORY_KIND_LABEL: Record<AccessoryKind, string> = {
+  transceiver: "Transceiver",
+  plug: "Plug",
+  cord: "Cord",
+  blanking: "Blanking panel",
+  "cable-manager": "Cable manager",
+  shelf: "Shelf",
+}
+
+/** A kind's label; an unknown one as it is. */
+export function accessoryKindLabel(kind: string): string {
+  return (
+    (ACCESSORY_KIND_LABEL as Record<string, string | undefined>)[kind] ?? kind
+  )
+}
+
+/** How a cord's run is drawn (the pack's `cable:` block). Sizes in mm. */
+export interface AccessoryCable {
+  profile: "zipcord" | "round" | "ribbon"
+  jacket_mm: number
+  /** Centre to centre: a zip cord's or ribbon's. */
+  pitch_mm: number | null
+  min_bend_mm: number | null
+  /** A ribbon's jackets side by side (2-8); absent on the others. */
+  count?: number
+  /** Per part number: where one length needs a wider bend than
+   * `min_bend_mm`. Absent when none. */
+  min_bend_by_part?: Record<string, number>
+}
+
+/** A field a hand edit marks; a pack re-import keeps it. */
+export type AccessoryHandField =
+  | "fits"
+  | "parts"
+  | "standard"
+  | "wavelength_nm"
+  | "reach_m"
+  | "cable"
+  | "model"
+
+export interface AccessoryType {
+  id: string
+  vendor: string
+  name: string
+  kind: AccessoryKind
+  connector: string
+  /** The port types it plugs into. */
+  fits: string[]
+  /** The vendor part numbers it stands for. */
+  parts: string[]
+  standard: string
+  wavelength_nm: number | null
+  reach_m: number | null
+  cable: AccessoryCable | null
+  /** A rack part's height; null for a 0U (vertical) cable manager. */
+  u_height?: number | null
+  /** A cable manager's inner channel, from its model. */
+  pathway?: {
+    kind: string
+    inner_w_mm: number | null
+    inner_d_mm: number | null
+  } | null
+  model_url: string | null
+  pack_import: {
+    pack: { name: string; version: string }
+    file?: string
+    triangles?: number
+  } | null
+  hand_edited: AccessoryHandField[]
+  /** Ports and spare records that show it. */
+  in_use: number | null
+  /** Detail only: per part number, the records whose part ID it matches. */
+  part_records?: Record<string, number>
+  /** Detail only, a transceiver: the cord that plugs into it. */
+  cord?: {
+    id: string
+    name: string
+    connector: string
+    model_url: string | null
+    cable: AccessoryCable | null
+  } | null
+  /** After a model upload: what the check found. */
+  model_notes?: string[]
+  created_at: string
+  updated_at: string
+}
+
+/** One place a part shows (`/api/accessory-types/<id>/usage/`). */
+export interface AccessoryUsageRow {
+  device: { id: string; name: string } | null
+  site: { id: string; name: string } | null
+  /** Null for a spare record (no port). */
+  port: { kind: string; id: string; name: string; type: string } | null
+  role: "transceiver" | "cord" | "plug"
+  /** set: a record set to it by hand; part: a record whose part ID it
+   * lists; fallback: the part a port takes without one. */
+  source: "set" | "part" | "fallback"
+  cabled: boolean
+  cable_type: string
+  item: {
+    id: string
+    name: string
+    part_id: string
+    serial_number: string
+    standard: string
+  } | null
+}
+
+/** A part in a port, for the interface page's thumbnail. */
+export interface PortPart {
+  /** Null for a reader who may not view module types. */
+  id: string | null
+  vendor: string
+  name: string
+  kind: string
+  connector: string
+  url: string
+  cable?: AccessoryCable | null
+}
+
+/** `/api/interfaces/<id>/parts/`. */
+export interface PortParts {
+  port_type: string
+  cabled: boolean
+  color: string | null
+  cable_type: string
+  transceiver_part: PortPart | null
+  cord_part: PortPart | null
+}
+
+export type TransceiverConnector =
+  "lc" | "sc" | "mpo-12" | "mpo-16" | "rj45" | "dac" | "aoc" | "other"
+
+export const TRANSCEIVER_CONNECTOR_OPTIONS: {
+  value: TransceiverConnector
+  label: string
+}[] = [
+  { value: "lc", label: "LC" },
+  { value: "sc", label: "SC" },
+  { value: "mpo-12", label: "MPO-12" },
+  { value: "mpo-16", label: "MPO-16" },
+  { value: "rj45", label: "RJ45" },
+  { value: "dac", label: "DAC" },
+  { value: "aoc", label: "AOC" },
+  { value: "other", label: "Other" },
+]
+
+/** Standards the transceiver form suggests; any text is allowed. */
+export const TRANSCEIVER_STANDARDS = [
+  "1000BASE-SX",
+  "1000BASE-LX",
+  "1000BASE-T",
+  "10GBASE-SR",
+  "10GBASE-LR",
+  "10GBASE-ER",
+  "10GBASE-CU",
+  "25GBASE-SR",
+  "25GBASE-LR",
+  "40GBASE-SR4",
+  "40GBASE-LR4",
+  "100GBASE-SR4",
+  "100GBASE-LR4",
+  "100GBASE-CWDM4",
+  "400GBASE-DR4",
+]
+
+/** The transceiver an interface holds, as the interface row names it. */
+export interface InterfaceTransceiver {
+  id: string
+  name: string
+  part_id: string
+  serial_number: string
+  standard: string
 }
 
 export interface DeviceBayRow {
@@ -3222,10 +5124,17 @@ export interface ModuleBayRow {
   id: string
   device: { id: string; name: string }
   name: string
+  label?: string
   position: string
   description: string
   /** Installed module, or null when the bay is empty. */
   module: InstalledModuleMini | null
+  /** Part numbers of the module types that fit, from the type's bay
+   * template - offered first on install. */
+  suggested_modules?: string[]
+  /** The chassis' manufacturer: its module types come first when the bay
+   * suggests none. */
+  chassis_manufacturer?: { id: string; name: string } | null
   tags: Tag[]
 }
 
@@ -3233,8 +5142,11 @@ export interface ModuleWritePayload {
   device_id: string
   module_bay_id: string
   module_type_id: string
+  status_id?: string | null
   serial_number?: string
   description?: string
+  /** Take over same-named components the device already has. */
+  adopt_components?: boolean
 }
 
 export interface ComponentTemplateBase {
@@ -3250,6 +5162,8 @@ export interface InterfaceTemplate extends ComponentTemplateBase {
   enabled: boolean
   mgmt_only: boolean
   combo_group: string
+  /** Copied to each device's interface as its Stack port mark. */
+  stack_port?: boolean
 }
 
 export type ConsolePortTemplate = ComponentTemplateBase
@@ -3265,6 +5179,20 @@ export interface PowerOutletTemplate extends ComponentTemplateBase {
   feed_leg: "" | "A" | "B" | "C"
 }
 
+export interface CoolingIntakeTemplate extends Omit<
+  ComponentTemplateBase,
+  "type"
+> {
+  connector: string
+  connector_display: string
+  diameter_mm: number | null
+  max_flow_lpm: string | null
+}
+
+export interface CoolingOutflowTemplate extends CoolingIntakeTemplate {
+  intake_template: { id: string; name: string } | null
+}
+
 export interface RearPortTemplate extends ComponentTemplateBase {
   positions: number
   is_splitter?: boolean
@@ -3276,7 +5204,9 @@ export interface FrontPortTemplate extends ComponentTemplateBase {
 }
 
 export interface ComponentTemplateWritePayload {
-  device_type_id: string
+  /** The owner: a device type, or a module type (its rear/front ports). */
+  device_type_id?: string
+  module_type_id?: string
   name: string
   type?: string
   description?: string
@@ -3297,6 +5227,8 @@ export interface Cable {
   status: StatusMini | null
   length: string | null
   length_unit: string
+  /** "" a person entered the length; "computed" a floor-plan route did. */
+  length_source?: "" | "computed"
   color: string
   description: string
   /** Optical fibre: number of strands, or null for non-fibre. */
@@ -3305,12 +5237,115 @@ export interface Cable {
   strands: Record<string, { label?: string; status?: string }>
   /** True when `type` is an optical-fibre medium (smf/mmf). */
   is_fiber: boolean
+  /** The Proxmox SDN VNet id this cable is ("" = none). */
+  pve_vnet?: string
   a_terminations: Termination[]
   b_terminations: Termination[]
+  /** Its ways through racks, in short (`/api/cable-ways/`). */
+  ways?: CableWaySummary[]
   tags: Tag[]
   custom_fields: Record<string, unknown>
   created_at: string
   updated_at: string
+}
+
+export interface CableWaySummary {
+  id: string
+  rack: { id: string; name: string }
+  end: CableWayEnd
+  state: CableWayState
+  source: "auto" | "manual"
+  length_mm: number | null
+  hops: number
+}
+
+export type CableWayEnd = "A" | "B" | "AB"
+export type CableWayState = "proposed" | "recorded" | "dismissed"
+export type CableWayExit = "port" | "top" | "bottom" | "side" | ""
+
+/** One hop of a way: a pathway of the rack, and for a vertical one or a
+ * 0U channel the units it enters and leaves at. */
+export interface CableWayHop {
+  /** The pathway's row (null in a proposal for one not pinned yet). */
+  pathway: string | null
+  key: string
+  kind: RackPathwayKind
+  label: string
+  enter_u: number | null
+  leave_u: number | null
+  /** A stored hop whose pathway is gone, or hidden now. */
+  missing?: boolean
+  hidden?: boolean
+}
+
+/** A worked-out way (the engine's proposal or one of its alternatives). */
+export interface CableWayProposal {
+  hops: CableWayHop[]
+  exit: CableWayExit
+  points: [number, number, number][]
+  length_mm: number
+  reasons: string[]
+  alternatives?: CableWayProposal[]
+}
+
+/** A stored way (`/api/cable-ways/`). */
+export interface CableWay {
+  id: string
+  cable_id: string
+  rack: { id: string; name: string }
+  end: CableWayEnd
+  state: CableWayState
+  source: "auto" | "manual"
+  exit: CableWayExit
+  hops: CableWayHop[]
+  points: [number, number, number][]
+  length_mm: number | null
+  reasons: string[]
+  /** Out of date: a hop no longer resolves, or the cable's ends moved. */
+  stale: boolean | null
+  updated_at: string
+}
+
+/** A cable's length from its ways and its room route. */
+export interface CableLengthEstimate {
+  length_mm: number | null
+  ways: {
+    rack: { id: string; name: string }
+    end: CableWayEnd
+    length_mm: number
+  }[]
+  /** The floor plan whose stored route it adds. */
+  route: string | null
+  run_mm?: number
+  drop_a_mm?: number
+  drop_b_mm?: number
+  way_a_mm?: number
+  way_b_mm?: number
+  extra_mm?: number
+  slack_mm?: number
+}
+
+/** `GET /api/cable-ways/summary/?cable=` - every rack the cable is in. */
+export interface CableWaysDoc {
+  cable_id: string
+  mode: "propose" | "record"
+  racks: {
+    rack: { id: string; name: string }
+    end: CableWayEnd
+    ports: string[]
+    /** Where its stored floor-plan route meets the rack. */
+    route: {
+      exit: "top" | "bottom"
+      elevation_mm: number
+      /** The tray it meets there, by name. */
+      tray: string | null
+    } | null
+    proposal: CableWayProposal | null
+    way: CableWay | null
+  }[]
+  /** Stored ways of racks the cable has no end in now. */
+  orphans: CableWay[]
+  length: CableLengthEstimate | null
 }
 
 /** Tenant fibre-strand colour palette (GET/POST /api/fiber-settings/). */
@@ -3333,6 +5368,7 @@ export interface CableWritePayload {
   a: TerminationInput[]
   b: TerminationInput[]
   label?: string
+  pve_vnet?: string
   type?: string
   status_id?: string | null
   length?: string | null
@@ -3348,24 +5384,36 @@ export interface CableWritePayload {
 // ─── Topology / trace graph (React Flow shape) ──────────────────────────────
 
 export type TopoPortKind =
-  | "interface"
-  | "front"
-  | "rear"
-  | "console"
-  | "power"
-  | "aux"
+  "interface" | "front" | "rear" | "console" | "power" | "aux"
 
 export interface TopoPort {
   name: string
   kind: TopoPortKind
   /** Rear port sharing this row - a panel's front ⇄ rear pass-through. */
   pair?: string
+  /** The port's label and description (#541), each only when set. */
+  label?: string
+  description?: string
+  /** The `pair` rear port's. */
+  pair_label?: string
+  pair_description?: string
 }
+
+/** The field the topology prints a port by (#541). */
+export type TopologyPortName = "name" | "label" | "description"
 
 export interface TopoNode {
   id: string
-  /** "group" = a group_by=site|location aggregate (data is TopoGroupData). */
-  type: "device" | "interface" | "front_port" | "rear_port" | "group"
+  /** "group" = a group_by=site|location aggregate (data is TopoGroupData);
+   * "provider_network" = the node a set of circuits meets at (data is
+   * TopoProviderNetworkData, #466). */
+  type:
+    | "device"
+    | "interface"
+    | "front_port"
+    | "rear_port"
+    | "group"
+    | "provider_network"
   data: {
     name: string
     device_id?: string
@@ -3395,22 +5443,101 @@ export interface TopoNode {
     panel?: boolean
     /** Cabled ports, ordered - each is an edge anchor on the stencil card. */
     ports?: TopoPort[]
+    /** The device's own choice of what its ports print by (#541); absent
+     * follows the map. */
+    port_name?: TopologyPortName
     /** `include=card` only: the card lines this device resolved to. */
     card?: TopoCard
     /** `include=photo` only. */
     photo?: TopoPhoto
+    /** Provider network nodes (#466) - see TopoProviderNetworkData. */
+    kind?: string
+    provider_network_id?: string
+    provider?: { id: string; name: string; color?: string }
+    color?: string
+    service_id?: string
+    circuit_count?: number
+    circuits?: TopoCircuitRef[]
+    /** `group_clusters` only (#517): the cluster this device hosts. */
+    cluster?: { id: string; name: string }
+    /** A cluster drawn as one card (components/topology/clusters.ts). */
+    cluster_card?: TopoClusterCard
   }
+}
+
+/** A cluster on the topology (`group_clusters`, #517): its hosts on the
+ * map and its cables to each other node, counted per far node. */
+export interface TopoCluster {
+  id: string
+  name: string
+  /** Its frame or card node id (`cl:<id>`). */
+  frame: string
+  /** Host node ids, by name. */
+  members: string[]
+  member_count: number
+  /** Cables between its hosts. */
+  inner: number
+  links: { node: string; cable_count: number; edges: string[] }[]
+}
+
+/** What a cluster drawn as one card carries. */
+export interface TopoClusterCard {
+  id: string
+  name: string
+  member_count: number
+  /** Its hosts' names, by name. */
+  members: string[]
+  inner: number
+}
+
+/** A circuit as the topology's provider network nodes and lines name it. */
+export interface TopoCircuitRef {
+  id: string
+  cid: string
+  provider: { id: string; name: string }
+  type: { id: string; name: string; color: string } | null
+  status: (StatusMini & { is_default?: boolean }) | null
+  commit_rate_kbps: number | null
+  /** On a node's list: the site its site-side end lands on. */
+  site?: { id: string; name: string }
+}
+
+/** One end of a circuit between two of your sites, as its line on the
+ * topology carries it: the termination, its site, and the device port it
+ * is cabled to (through the panels in `via`). */
+export interface TopoCircuitEnd {
+  side: "A" | "Z"
+  termination: {
+    id: string
+    side: string
+    port_speed_kbps: number | null
+    upstream_speed_kbps: number | null
+  }
+  site: { id: string; name: string }
+  device: { id: string; name: string }
+  port: { id: string; name: string; kind: string }
+  via: string[]
+}
+
+/** A provider network node's data (#466): the hub its circuits meet at. */
+export interface TopoProviderNetworkData {
+  kind: "provider_network"
+  provider_network_id: string
+  name: string
+  service_id: string
+  /** The colour the card wears (#540): its own, else its provider's;
+   * blank draws the neutral card. */
+  color?: string
+  provider: { id: string; name: string; color?: string }
+  circuit_count: number
+  circuits: TopoCircuitRef[]
+  dimmed?: boolean
 }
 
 /** Where a device's card lines came from, most specific first. `view` =
  * the query's `card_fields` (a saved view's own list). */
 export type TopoCardSource =
-  | "device"
-  | "view"
-  | "role"
-  | "tenant"
-  | "deployment"
-  | "default"
+  "device" | "view" | "role" | "tenant" | "deployment" | "default"
 
 /** An IP on a card line: `address` bare, `cidr` with its prefix length. */
 export interface TopoCardIp {
@@ -3433,6 +5560,22 @@ export interface TopoCardValues {
   platform?: { id: string; name: string } | null
   manufacturer?: { id: string; name: string } | null
   rack?: { id: string; name: string; position: number | null } | null
+  /** The DIN-rail cabinet and the rail's label. */
+  cabinet?: { id: string; name: string; rail: string | null } | null
+  room?: { id: string; name: string } | null
+  /** The site's region. */
+  region?: { id: string; name: string } | null
+  /** Null while the cluster device field is hidden. */
+  cluster?: { id: string; name: string } | null
+  virtual_chassis?: {
+    id: string
+    name: string
+    position: number | null
+  } | null
+  description?: string
+  software_version?: string
+  /** The ISO date and its text in the reader's date format. */
+  warranty_end?: { date: string; text: string } | null
   tags?: Pick<Tag, "name" | "slug" | "color">[]
   /** Visible device custom fields, raw values. */
   [cf: `cf_${string}`]: unknown
@@ -3443,6 +5586,9 @@ export interface TopoCard {
   fields: string[]
   source: TopoCardSource
   values: TopoCardValues
+  /** The label of each custom-field line listed (`cf_<key>` → label);
+   * absent when the card lists none. */
+  labels?: Record<string, string>
 }
 
 /** A photo marker resolved to one of this node's cabled ports. `x y w h`
@@ -3548,6 +5694,29 @@ export interface TopoEdge {
     cable_label?: string
     /** A tunnel map's link (tunnels/tunnel-graph.ts): the tunnel it is. */
     tunnel?: { id: string; name: string }
+    /** A line to a provider network (`type: "circuit"`, #466): the circuit,
+     * its network, its site-side termination and site, and - when cabled -
+     * the device port it lands on. */
+    circuit?: TopoCircuitRef
+    /** A circuit between two of your sites (`id: "cc:<circuit id>"`): its
+     * two ends, the source's first. Absent on a line to a provider
+     * network. */
+    ends?: TopoCircuitEnd[]
+    provider_network?: {
+      id: string
+      name: string
+      service_id?: string
+      provider?: { id: string; name: string }
+    }
+    termination?: {
+      id: string
+      side: string
+      port_speed_kbps: number | null
+      upstream_speed_kbps: number | null
+    }
+    site?: { id: string; name: string }
+    device?: { id: string; name: string }
+    port?: { id: string; name: string; kind: string }
     length?: string | null
     length_unit?: string
     /** Link speed from an endpoint interface (free-form, e.g. "10G"). */
@@ -3575,11 +5744,20 @@ export interface TopoEdge {
     remote_port?: string
     /** BGP edges: the sessions between the two devices (both directions). */
     sessions?: string[]
-    kind?: "ibgp" | "ebgp" | null
+    /** BGP edges: the session kind; dependency edges: dependency or peer. */
+    kind?: "ibgp" | "ebgp" | DependencyKind | null
     vrf?: string | null
     address_families?: string[]
     a_asn?: number | null
     b_asn?: number | null
+    /** Dependency edges (`type: "dependency"`, #450): source is the
+     * upstream card, target the downstream one. */
+    dependency_id?: string
+    medium?: DependencyMediumRef | null
+    redundancy_group?: string
+    description?: string
+    upstream?: string
+    downstream?: string
   }
 }
 
@@ -3632,7 +5810,8 @@ export interface DevicePathRun {
 
 /** The view styles that own an arrangement in a saved view. Mirrors
  * `TopologyViewSerializer.POSITION_STYLES`. */
-export type TopologyPositionStyle = "stencil" | "hierarchy" | "flat" | "diagram"
+export type TopologyPositionStyle =
+  "stencil" | "hierarchy" | "flat" | "diagram" | "routing"
 
 export type TopologyLineType = "straight" | "elbow" | "bendy" | "cyclical"
 
@@ -3656,6 +5835,10 @@ export interface TopologyViewZone {
   /** A row of several layers: a sub-row each (`stack`) or mixed in one
    * (`row`, the default). */
   layout?: "stack" | "row"
+  /** A row: the line its cards' cables take (absent: Default). */
+  line?: TopologyLineType
+  /** The Routing tab: the AS this box frames (an AS box). */
+  asn?: number
 }
 
 /** The Diagram tab's display settings (`state.filters.diagram`). */
@@ -3678,6 +5861,8 @@ export type TopologyPhotoAnchor = "ports" | "edge"
 export interface TopologyViewFilters {
   [key: string]: unknown
   diagram?: TopologyDiagramDisplay
+  /** The Routing tab's display. */
+  routing?: RoutingDisplay
 }
 
 /** A per-link override, keyed by the sorted device pair `"<uuid>|<uuid>"`. */
@@ -3723,7 +5908,12 @@ export interface TopologyViewState {
   /** Per-device overrides, keyed by device id. */
   nodes?: Record<
     string,
-    { face?: "card" | "photo"; anchor?: TopologyPhotoAnchor }
+    {
+      face?: "card" | "photo"
+      anchor?: TopologyPhotoAnchor
+      /** The line its cables take (absent: Default). */
+      line?: TopologyLineType
+    }
   >
   /** Diagram annotations (at most 500). */
   notes?: TopologyViewNote[]
@@ -3746,6 +5936,17 @@ export interface TopologyViewSummary {
   updated_at: string
 }
 
+/** A saved view as the Topology page lists it
+ * (GET /api/topology-views/?summary=1): who made it and changed it last,
+ * from the change log ("" when the log has none), and whether it is the
+ * tenant's default. */
+export interface TopologyViewListRow extends TopologyViewSummary {
+  created_at: string
+  created_by: string
+  updated_by: string
+  is_default: boolean
+}
+
 export interface TopologyGraphMeta {
   /** `include=card`: the tenant/deployment global list (before role, view
    * and device lists). `uses_monitor` = some node lists `monitor` (fetch
@@ -3758,6 +5959,8 @@ export interface TopologyGraph {
   edges: TopoEdge[]
   /** Present only when the query asked for an `include`. */
   meta?: TopologyGraphMeta
+  /** `group_clusters` only (#517). */
+  clusters?: TopoCluster[]
 }
 
 export type TopologyInclude = "card" | "link_ips" | "photo"
@@ -3777,6 +5980,9 @@ export interface TopologyQuery {
   tag?: string
   /** Walk patch panels end to end (the server default is on). */
   collapse_panels?: boolean
+  /** Hosts of a cluster carry `cluster`, and the graph `clusters` (#517).
+   * Off by default; ignored with `group_by`. */
+  group_clusters?: boolean
   group_by?: "site" | "location"
   /** Opt-in enrichment; ignored with `group_by`. */
   include?: TopologyInclude[]
@@ -3802,6 +6008,7 @@ function topologyParams(q: TopologyQuery): URLSearchParams {
   if (q.depth !== undefined) p.set("depth", String(q.depth))
   if (q.collapse_panels !== undefined)
     p.set("collapse_panels", q.collapse_panels ? "1" : "0")
+  if (q.group_clusters) p.set("group_clusters", "1")
   if (q.include?.length) p.set("include", q.include.join(","))
   if (q.card_fields) p.set("card_fields", q.card_fields.join(","))
   return p
@@ -3828,6 +6035,348 @@ export function fetchTopology(
 ): Promise<TopologyGraph> {
   if (q.devices !== undefined) return postTopology(q, init)
   return api<TopologyGraph>(`/api/topology/?${topologyParams(q)}`, {
+    signal: init.signal,
+  })
+}
+
+// ── The Routing tab (`/api/topology/routing/`) ──────────────────────────
+
+/** A line layer of the Routing tab; each is an edge `type` too (the
+ * Circuits layer's lines are `circuit`, the Cables layer's `cable`). */
+export type RoutingLayer =
+  "ebgp" | "ibgp" | "ospf" | "isis" | "static" | "circuits" | "cables"
+
+/** A Routing card's lines (`filters.routing.fields`). */
+export type RoutingCardField =
+  "role" | "router_id" | "asn" | "loopback" | "site" | "primary_ip" | "status"
+
+/** The routing table the Routing tab draws: the global one, every one, or
+ * a VRF by id. */
+export type RoutingVrf = "global" | "all" | (string & {})
+
+/** The Routing tab's display a saved view keeps (`filters.routing`). */
+export interface RoutingDisplay {
+  mode?: "simple" | "detailed"
+  /** Each layer on or off; absent = its default. */
+  layers?: Partial<Record<RoutingLayer, boolean>>
+  /** The card lines; absent = the default list. */
+  fields?: RoutingCardField[]
+  /** The table drawn; absent = every table. */
+  vrf?: RoutingVrf
+  /** The Checks chip on; absent = off. */
+  checks?: boolean
+}
+
+/** A Checks item: something that looks wrong on one line. */
+export type RoutingCheckKind =
+  | "bgp_one_sided"
+  | "bgp_as_mismatch"
+  | "ospf_area"
+  | "ospf_timers"
+  | "ospf_mtu"
+  | "isis_level"
+
+export interface RoutingCheck {
+  id: string
+  kind: RoutingCheckKind
+  /** The line it is on. */
+  edge: string
+  layer: "ebgp" | "ibgp" | "ospf" | "isis" | "static"
+  /** The line's two ends ("r1 ⇄ r2"). */
+  title: string
+  text: string
+}
+
+/** A routing process on a router. */
+export interface RoutingProcess {
+  kind: "bgp" | "ospf" | "isis" | "eigrp" | "ldp" | "static"
+  id: string | null
+  vrf: string | null
+  router_id: string | null
+  asn?: number
+  asn_id?: string
+  cluster_id?: string | null
+  /** Static routes: how many. */
+  count?: number
+}
+
+export interface RoutingRouterData {
+  kind: "device" | "vm"
+  device_id: string | null
+  vm_id: string | null
+  name: string
+  role: { id: string; name: string; slug: string; color: string } | null
+  status_mini: (StatusMini & { is_default?: boolean }) | null
+  site: string | null
+  site_id: string | null
+  primary_ip: string | null
+  /** Runs a routing process (false: only the far end of a line). */
+  router: boolean
+  router_id: string | null
+  /** Its local ASes, one per BGP instance (table). */
+  asns: { asn: number; vrf: string | null }[]
+  /** The AS box it sits in. */
+  as_group: number | null
+  loopback: string | null
+  instances: RoutingProcess[]
+}
+
+export interface RoutingRef {
+  id: string
+  name: string
+}
+
+/** One BGP session as a line's panel lists it. */
+export interface RoutingSessionRow {
+  id: string
+  numid: number | null
+  name: string | null
+  /** The node whose session it is. */
+  node: string
+  vrf: string | null
+  local_asn: number | null
+  remote_asn: number | null
+  local_address: string | null
+  remote_address: string | null
+  interface: string | null
+  status_mini: (StatusMini & { is_default?: boolean }) | null
+  peer_group: RoutingRef | null
+  import_policy: RoutingRef | null
+  export_policy: RoutingRef | null
+  address_families: {
+    afi_safi: string
+    activate: boolean
+    import_policy: RoutingRef | null
+    export_policy: RoutingRef | null
+    maximum_prefix: number | null
+    maximum_prefix_threshold: number | null
+    maximum_prefix_restart: number | null
+    maximum_prefix_warning_only: boolean | null
+    route_reflector_client: boolean | null
+  }[]
+  maximum_prefix: number | null
+  maximum_prefix_threshold: number | null
+  maximum_prefix_restart: number | null
+  maximum_prefix_warning_only: boolean | null
+  bfd: boolean
+  bfd_profile: RoutingRef | null
+  keepalive: number | null
+  hold_time: number | null
+  route_reflector_client: boolean
+  cluster_id: string | null
+  rpki_caches: RoutingRef[]
+}
+
+export interface RoutingBgpData {
+  kind: "ebgp" | "ibgp" | null
+  vrf: string | null
+  address_families: string[]
+  /** The source end's AS, then the target's. */
+  a_asn: number | null
+  b_asn: number | null
+  pairs: { a: string; b: string }[]
+  sessions: RoutingSessionRow[]
+  /** iBGP: a route reflector at the source, its client at the target. */
+  rr: { reflector: string; client: string; cluster_id: string | null } | null
+  /** Only one end defines the session. */
+  one_sided: boolean
+  vrf_id?: string | null
+  /** The Checks kinds on this line. */
+  problems?: RoutingCheckKind[]
+}
+
+/** One end of an OSPF or IS-IS adjacency. */
+export interface RoutingIgpEnd {
+  node: string
+  /** The OSPF / IS-IS interface row. */
+  id: string
+  instance_id: string
+  process: string | null
+  interface: string | null
+  interface_id: string | null
+  vm_interface_id: string | null
+  network_type: string | null
+  passive: boolean
+  bfd: boolean
+  bfd_profile: RoutingRef | null
+  /** The authentication kind (md5, sha…), null for none. */
+  authentication: string | null
+  /** The keychain's name - never its key. */
+  keychain: RoutingRef | null
+  // OSPF
+  area?: string
+  area_ref?: RoutingRef | null
+  cost?: number | null
+  priority?: number | null
+  hello?: number | null
+  dead?: number | null
+  mtu?: number | null
+  mtu_ignore?: boolean
+  // IS-IS
+  level?: "1" | "2" | "1-2"
+  metric?: number | null
+  metric_l2?: number | null
+  hello_interval?: number | null
+  hello_multiplier?: number | null
+}
+
+/** One adjacency on an IGP line: two interfaces joined by a cable (through
+ * patch panels) or sharing a subnet. */
+export interface RoutingIgpLink {
+  via: "cable" | "subnet"
+  cable_id: string | null
+  subnet: string | null
+  /** The end on the line's source, then its target's. */
+  a: RoutingIgpEnd
+  b: RoutingIgpEnd
+}
+
+export interface RoutingOspfData {
+  vrf: string | null
+  vrf_id: string | null
+  version: 2 | 3
+  /** The area both ends are in; null when they differ. */
+  area: string | null
+  /** Each end's area (the first link's), source first. */
+  areas: [string, string]
+  /** Each end's cost (the first link's), source first. */
+  cost: [number | null, number | null]
+  links: RoutingIgpLink[]
+  problems?: RoutingCheckKind[]
+}
+
+export interface RoutingIsisData {
+  vrf: string | null
+  vrf_id: string | null
+  /** The level the two ends meet at; null when they share none. */
+  level: "1" | "2" | "1-2" | null
+  levels: [string, string]
+  metric: [number | null, number | null]
+  links: RoutingIgpLink[]
+  problems?: RoutingCheckKind[]
+}
+
+/** Static routes from the source to the router their next hop is on. */
+export interface RoutingStaticData {
+  vrf: string | null
+  vrf_id: string | null
+  count: number
+  /** The first routes; `count` has them all. */
+  routes: {
+    id: string
+    numid: number | null
+    prefix: string
+    next_hop: string
+    distance: number | null
+  }[]
+  problems?: RoutingCheckKind[]
+}
+
+export interface RoutingCableData {
+  cables: {
+    id: string
+    numid: number | null
+    label: string | null
+    a: string | null
+    b: string | null
+  }[]
+}
+
+export type RoutingNode =
+  | { id: string; type: "router"; data: RoutingRouterData }
+  | { id: string; type: "provider_network"; data: TopoProviderNetworkData }
+
+/** A BGP line: eBGP or iBGP. */
+export interface RoutingBgpEdge<
+  TKind extends "ebgp" | "ibgp" = "ebgp" | "ibgp",
+> {
+  id: string
+  source: string
+  target: string
+  type: TKind
+  data: RoutingBgpData
+}
+
+export type RoutingEdge =
+  | RoutingBgpEdge<"ebgp">
+  | RoutingBgpEdge<"ibgp">
+  | {
+      id: string
+      source: string
+      target: string
+      type: "circuit"
+      data: NonNullable<TopoEdge["data"]>
+    }
+  | {
+      id: string
+      source: string
+      target: string
+      type: "cable"
+      data: RoutingCableData
+    }
+  | {
+      id: string
+      source: string
+      target: string
+      type: "ospf"
+      data: RoutingOspfData
+    }
+  | {
+      id: string
+      source: string
+      target: string
+      type: "isis"
+      data: RoutingIsisData
+    }
+  | {
+      id: string
+      source: string
+      target: string
+      type: "static"
+      data: RoutingStaticData
+    }
+
+/** An AS box: the cards whose global table runs this AS. */
+export interface RoutingAsGroup {
+  id: string
+  asn: number
+  asn_id: string | null
+  /** The ASN's description, first line. */
+  name: string | null
+  nodes: string[]
+}
+
+export interface RoutingTopology {
+  nodes: RoutingNode[]
+  edges: RoutingEdge[]
+  as_groups: RoutingAsGroup[]
+  meta: {
+    /** The layers the caller may see. */
+    layers: Record<RoutingLayer, boolean>
+    requested: RoutingLayer[]
+    /** The table drawn. */
+    vrf?: RoutingVrf
+    /** The VRFs the map's processes and routes run in. */
+    vrfs?: (RoutingRef & { color: string | null })[]
+  }
+  /** What looks wrong on the lines drawn. */
+  checks?: RoutingCheck[]
+}
+
+export type RoutingQuery = Omit<
+  TopologyQuery,
+  "include" | "card_fields" | "group_by" | "collapse_panels"
+> & { chassis?: string[]; layers?: RoutingLayer[]; vrf?: RoutingVrf }
+
+/** The Routing tab's map, the query as a JSON body (a device set would
+ * overflow a URL). */
+export function fetchRoutingTopology(
+  q: RoutingQuery,
+  init: { signal?: AbortSignal } = {}
+): Promise<RoutingTopology> {
+  return api<RoutingTopology>("/api/topology/routing/", {
+    method: "POST",
+    body: JSON.stringify(q),
     signal: init.signal,
   })
 }
@@ -4022,6 +6571,8 @@ export interface MacEntry {
     device: { id: string; name: string } | null
   }[]
   objects: MacObject[]
+  /** Where the network learned it - the MAC page's Location (#344). */
+  location: MacListLocation | null
 }
 
 /** MAC detail - richer than the list row (interface enabled, IP status). */
@@ -4077,6 +6628,7 @@ export interface MacDetail {
  * Same shape as the detail-page object, plus timestamps. */
 export interface MACAddress extends MacObjectDetail {
   vendor: MacVendor | null
+  location: MacListLocation | null
   created_at: string
   updated_at: string
 }
@@ -4159,6 +6711,7 @@ export interface BulkUpdateFields {
   site_id?: string | null
   vlan_id?: string | null
   description?: string
+  auto_gateway?: boolean
   add_tag_ids?: number[]
   remove_tag_ids?: number[]
 }
@@ -4166,6 +6719,8 @@ export interface BulkUpdateFields {
 // ─── VLAN (full read+write shape, separate from VLANOption picker shape) ─
 
 export interface VLAN {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   vlan_id: number
@@ -4279,12 +6834,7 @@ export interface ZoneOption {
 // ─── FHRP groups ───────────────────────────────────────────────────────────
 
 export type FHRPProtocol =
-  | "vrrp2"
-  | "vrrp3"
-  | "hsrp"
-  | "glbp"
-  | "carp"
-  | "anycast"
+  "vrrp2" | "vrrp3" | "hsrp" | "glbp" | "carp" | "anycast"
 
 export interface FHRPGroupAssignment {
   id: string
@@ -4312,7 +6862,9 @@ export interface FHRPGroup {
   group_id: number
   auth_type: "" | "plaintext" | "md5"
   auth_type_display: string
-  auth_key: string
+  /** Whether an authentication key is stored (#383). The key itself is
+   * never serialised - fetch it from `POST /api/fhrp-groups/{id}/reveal-psk/`. */
+  auth_key_set: boolean
   virtual_ip: { id: string; ip_address: string } | null
   /** Anycast gateway: send IPv6 router advertisements, and how often. */
   nd_ra: boolean
@@ -4331,7 +6883,8 @@ export interface FHRPGroupWritePayload {
   protocol: FHRPProtocol
   group_id: number
   auth_type?: "" | "plaintext" | "md5"
-  auth_key?: string
+  /** Write-only: blank keeps the stored key, null clears it. */
+  auth_key?: string | null
   virtual_ip_id?: string | null
   description?: string
   tag_ids?: number[]
@@ -4407,6 +6960,8 @@ export interface BusinessHoursReads {
 }
 
 export interface Contact extends BusinessHoursReads {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   name: string
@@ -4504,6 +7059,8 @@ export interface RouteTargetMini {
 }
 
 export interface VRF {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   name: string
@@ -4605,6 +7162,8 @@ export interface SiteCapacityRack {
   /** Units in use, as a whole percentage; null for a 0U rack. */
   u_pct: number | null
   power: RackPower
+  /** Heat load vs cooling capacity (#434). */
+  cooling?: RackCooling
   ports: PortCountRow
   panel_ports: PortCountRow
   device_count: number
@@ -4623,7 +7182,19 @@ export interface SiteCapacityTotals {
     allocated_w: number
     maximum_w: number
     pdu_rating: number
+    /** Racks whose supply figure is their power budget. */
+    budget?: number
     no_supply: number
+  }
+  /** Heat load and cooling capacity added up (#434); `budget` / `no_supply`
+   * count the racks with and without a cooling capacity. */
+  cooling?: {
+    available_w: number
+    heat_allocated_w: number
+    heat_maximum_w: number
+    budget: number
+    no_supply: number
+    mismatched: number
   }
   ports: PortCountRow
   panel_ports: PortCountRow
@@ -4634,7 +7205,8 @@ export interface SiteCapacityTotals {
 export interface SiteCapacityPlan {
   id: string
   name: string
-  location: { id: string; name: string }
+  /** Null for a site-wide floor plan. */
+  location: { id: string; name: string } | null
   grid_width: number
   grid_height: number
   totals: SiteCapacityTotals
@@ -4713,10 +7285,7 @@ export interface RegionWritePayload {
 }
 
 export type LocationStatus =
-  | "active"
-  | "planned"
-  | "decommissioning"
-  | "retired"
+  "active" | "planned" | "decommissioning" | "retired"
 
 export interface LocationOption {
   id: string
@@ -4724,13 +7293,60 @@ export interface LocationOption {
   slug: string
 }
 
+/** A location type - the editable catalog of what kind of place a
+ * location is (Building, Floor, Manhole…). Nothing is seeded. */
+export interface LocationType {
+  id: string
+  numid: number | null
+  name: string
+  slug: string
+  /** #rrggbb or "" for none. */
+  color: string
+  /** Lucide icon name, or "". */
+  icon: string
+  description: string
+  location_count: number
+  created_at: string
+  updated_at: string
+}
+
+/** How a location names its type (and `?picker=1` on /api/location-types/). */
+export interface LocationTypeRef {
+  id: string
+  name: string
+  color: string
+  icon: string
+}
+
+export interface LocationTypeWritePayload {
+  name: string
+  slug?: string
+  color?: string
+  icon?: string
+  description?: string
+}
+
+/** `/api/locations/?picker=1`: `color`/`icon` are what the location is
+ * drawn with - its own, else its type's. */
+export interface LocationPick extends LocationOption {
+  code: string
+  color: string
+  icon: string
+  location_type: LocationTypeRef | null
+  site_id: string
+  parent_id: string | null
+}
+
 export interface Location {
   id: string
   numid: number | null
   name: string
   slug: string
+  /** Short code (A1, B2), or "". */
+  code: string
   site: SiteOption | null
   parent: LocationOption | null
+  location_type: LocationTypeRef | null
   status: StatusMini | null
   /** Badge color (#rrggbb) or "" for the default. */
   color: string
@@ -4741,6 +7357,7 @@ export interface Location {
   device_count: number
   rack_count: number
   cabinet_count: number
+  room_count: number
   document_count: number
   created_at: string
   updated_at: string
@@ -4749,12 +7366,64 @@ export interface Location {
 export interface LocationWritePayload {
   name: string
   slug?: string
+  code?: string
   site_id: string
   parent_id?: string | null
+  location_type_id?: string | null
   status_id?: string | null
   color?: string
   icon?: string
   description?: string
+}
+
+// ─── Rooms (Region → Site → Location → Room) ────────────────────────────────
+
+/** How a device, rack or cabinet names its room. */
+export interface RoomRef {
+  id: string
+  name: string
+  code: string
+  /** Badge color (#rrggbb) or "" for the default. */
+  color: string
+}
+
+/** A `?picker=1` row. */
+export interface RoomOption extends RoomRef {
+  slug: string
+  location_id: string
+}
+
+export interface Room {
+  id: string
+  numid: number | null
+  name: string
+  slug: string
+  /** The number or code on the door, e.g. "210". */
+  code: string
+  location: { id: string; name: string; color: string; icon: string }
+  site: { id: string; name: string }
+  status: StatusMini | null
+  color: string
+  description: string
+  device_count: number
+  rack_count: number
+  cabinet_count: number
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export interface RoomWritePayload {
+  name: string
+  slug?: string
+  code?: string
+  location_id: string
+  status_id?: string | null
+  color?: string
+  description?: string
+  tag_ids?: number[]
+  custom_fields?: Record<string, unknown>
 }
 
 // ─── Virtualization: cluster types / groups / clusters ──────────────────────
@@ -4794,13 +7463,11 @@ export interface ClusterGroupWritePayload {
 }
 
 export type ClusterStatus =
-  | "active"
-  | "planned"
-  | "staging"
-  | "offline"
-  | "decommissioning"
+  "active" | "planned" | "staging" | "offline" | "decommissioning"
 
 export interface Cluster {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   name: string
@@ -4833,11 +7500,7 @@ export interface ClusterWritePayload {
 // ─── Virtual machine (full read+write) ───────────────────────────────────
 
 export type VMStatus =
-  | "active"
-  | "offline"
-  | "planned"
-  | "staged"
-  | "decommissioning"
+  "active" | "offline" | "planned" | "staged" | "decommissioning"
 
 /** A vApp, resource pool or folder - how the hypervisor groups its VMs.
  * The hypervisor owns membership; a group an operator sets by hand is
@@ -4849,6 +7512,8 @@ export interface VirtualMachineGroup {
   kind: "vapp" | "pool" | "folder" | "other"
   kind_display: string
   cluster: { id: string; name: string; status: StatusMini | null }
+  /** The cluster's site - a group has none of its own. */
+  site: { id: string; name: string } | null
   description: string
   vm_count: number
   tags: Tag[]
@@ -4857,10 +7522,32 @@ export interface VirtualMachineGroup {
   updated_at: string
 }
 
+export interface VirtualMachineGroupWritePayload {
+  name: string
+  cluster_id: string
+  kind?: VirtualMachineGroup["kind"]
+  description?: string
+  tag_ids?: number[]
+  custom_fields?: Record<string, unknown>
+}
+
 export interface VirtualMachine {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   name: string
+  /** Built-in discovery never contacts it (#451). Read-only here - set with
+   * POST /api/discovery/exempt/. */
+  scan_exempt?: boolean
+  /** This VM's own config-context data, merged last; null = none. */
+  local_context_data?: Record<string, unknown> | null
+  /** PRTG registration: follow policies, always, or never. */
+  prtg_sync?: PrtgSync
+  /** What PRTG polls instead of the primary address ("" = the primary). */
+  prtg_host?: string
+  /** On a save that changed the PRTG setting: what the plan made of it. */
+  prtg_plan?: PrtgSavePlan | null
   cluster: { id: string; name: string; status: StatusMini | null }
   group: { id: string; name: string; kind: string } | null
   device: { id: string; name: string } | null
@@ -4872,8 +7559,32 @@ export interface VirtualMachine {
     color: string
     icon: string
   } | null
-  platform: { id: string; name: string; slug: string } | null
+  platform:
+    | ({
+        id: string
+        name: string
+        slug: string
+        release_date?: string | null
+        end_of_support?: string | null
+        lifecycle_state?: LifecycleState
+        /** The version operators want running (#395); "" = no target. */
+        target_version?: string
+        /** End-of-life data (#8); null while the feature is off. */
+        eol?: EolInfo | null
+      } & EffectiveOsDates)
+    | null
+  /** The platform's effective end of life (#436). */
+  lifecycle_next?: LifecycleNext | null
+  /** Open vulnerability records (#451), as on a device row. */
+  vulnerabilities?: HostVulnerabilities | null
+  vulnerability_summary?: HostVulnerabilitySummary | null
   status: StatusMini | null
+  /** The software version running (#395). */
+  software_version?: string
+  /** Set when an integration filled software_version; read-only. */
+  software_version_seen_at?: string | null
+  /** Where software_version came from (#451); read-only, "" when blank. */
+  software_version_source?: SoftwareVersionSource
   /** Hypervisor-reported runtime state - "running" | "stopped" | "suspended".
    * Null for a VM no sync tracks. Distinct from `status`, which is the
    * operator's lifecycle field: a VM can be Active and powered off. */
@@ -4889,11 +7600,33 @@ export interface VirtualMachine {
   memory_mb: number | null
   disk_gb: number | null
   disks: VirtualDisk[]
+  /** Danbyte holds the intent: sync raises drift, never overwrites it,
+   * never deletes the VM or prunes its NICs and disks. */
+  intended?: boolean
+  /** The Device this VM is (a virtual router), not its host. */
+  represents_device?: { id: string; name: string } | null
+  /** The hypervisor id to build it with; unique per cluster. */
+  vmid?: number | null
+  cpu_type?: string
+  sockets?: number | null
+  /** Template or cloud image; the runner interprets it. */
+  image?: string
+  /** Default storage for disks that name none. */
+  storage?: string
+  hypervisor_options?: Record<string, unknown>
+  /** When the hypervisor stopped reporting this VM's guest; null if present. */
+  missing_since?: string | null
   interface_count?: number
   disk_count?: number
   service_count?: number
   certificate_count?: number
   routing_count?: number
+  /** Installed software rows (#436), list and detail - the Software tab. */
+  install_count?: number
+  /** Every address the VM uses - on it, on its interfaces, or its primary. */
+  ip_count?: number
+  /** Device profiles in order, with their assignment state. */
+  device_profiles?: HostDeviceProfile[]
   primary_ip: { id: string; ip_address: string; dns_name: string } | null
   description: string
   tags: Tag[]
@@ -4904,6 +7637,7 @@ export interface VirtualMachine {
 
 export interface VirtualDisk {
   id: string
+  vm?: { id: string; name: string; status: StatusMini | null }
   key: string
   name: string
   size_gb: number | null
@@ -4914,10 +7648,25 @@ export interface VirtualDisk {
   description: string
 }
 
+export interface VirtualDiskWritePayload {
+  vm_id: string
+  key: string
+  name?: string
+  size_gb?: number | null
+  storage?: string
+  controller?: string
+  disk_format?: string
+  description?: string
+}
+
 export interface VirtNetwork {
   id: string
   name: string
   ext_key: string
+  /** Proxmox SDN: the VNet's zone ("" for a bridge or port group). */
+  sdn_zone?: string
+  sdn_alias?: string
+  sdn_tag?: number | null
   vlan: {
     id: string
     vlan_id: number
@@ -4969,7 +7718,11 @@ export interface VirtualSwitch {
 
 export interface VirtualMachineWritePayload {
   name: string
+  prtg_sync?: PrtgSync
+  prtg_host?: string
   cluster_id: string
+  /** A VM group on the same cluster, or null for none. */
+  group_id?: string | null
   device_id?: string | null
   site_id?: string | null
   role_id?: string | null
@@ -4979,6 +7732,17 @@ export interface VirtualMachineWritePayload {
   vcpus?: number | null
   memory_mb?: number | null
   disk_gb?: number | null
+  intended?: boolean
+  represents_device_id?: string | null
+  vmid?: number | null
+  cpu_type?: string
+  sockets?: number | null
+  image?: string
+  storage?: string
+  hypervisor_options?: Record<string, unknown>
+  /** The software version running (#395). */
+  software_version?: string
+  local_context_data?: Record<string, unknown> | null
   description?: string
   tag_ids?: number[]
   custom_fields?: Record<string, unknown>
@@ -4995,6 +7759,12 @@ export interface VMInterface {
   kind: "" | "bridge" | "loopback" | "tunnel"
   /** The interface this one rides on (wg0 over eth0); same-VM, no loops. */
   parent: { id: string; name: string } | null
+  /** Hypervisor slot (Proxmox netN); unique per VM. */
+  index?: number | null
+  model?: VMInterfaceModel
+  /** SDN VNet or Linux bridge name. */
+  bridge?: string
+  firewall?: boolean | null
   enabled: boolean
   /** Sync must not record this NIC's guest-reported IPs (Docker bridge). */
   sync_ignore_ips: boolean
@@ -5010,16 +7780,30 @@ export interface VMInterface {
   vrf: { id: string; name: string } | null
   description: string
   ip_addresses: { id: string; ip_address: string }[]
+  /** The circuit end landing on this NIC (#432), when the caller may view
+   * it. */
+  circuit_termination?: {
+    id: string
+    side: CircuitTermSide
+    circuit: { id: string; cid: string }
+  } | null
   tags: Tag[]
   custom_fields: Record<string, unknown>
   created_at: string
   updated_at: string
 }
 
+export type VMInterfaceModel =
+  "" | "virtio" | "e1000" | "e1000e" | "vmxnet3" | "rtl8139"
+
 export interface VMInterfaceWritePayload {
   vm_id: string
   name: string
   kind?: string
+  index?: number | null
+  model?: VMInterfaceModel
+  bridge?: string
+  firewall?: boolean | null
   parent_id?: string | null
   enabled?: boolean
   sync_ignore_ips?: boolean
@@ -5085,6 +7869,9 @@ export interface ZabbixConnection {
   /** Mirror maintenance and outage windows as Zabbix maintenance periods. */
   sync_maintenance: boolean
   last_maintenance_sync_at: string | null
+  /** The Zabbix server's IANA zone, for repeating periods' start times.
+   * Blank: each event's own zone. */
+  server_timezone: string
   /** Acknowledging an alert acknowledges the Zabbix problems behind it. */
   write_acknowledgements: boolean
   /** Record what Zabbix's inventory says, so a disagreement shows in the
@@ -5295,6 +8082,8 @@ export interface NATRule {
   /** Optional restriction on who the rule applies to. */
   source_ip: { id: string; ip_address: string; dns_name: string } | null
   source_prefix: { id: string; cidr: string } | null
+  /** The egress port the rule applies on ("masquerade on mgmt0"). */
+  out_interface: { id: string; name: string } | null
   status: StatusMini | null
   description: string
   tags: Tag[]
@@ -5391,6 +8180,8 @@ export interface RoutingPolicyRule {
   match_community_lists: { id: string; name: string; kind: string }[]
   match_as_path_lists: { id: string; name: string }[]
   match_next_hop: PrefixListMini | null
+  /** `match rpki <state>`; blank = not matched. */
+  match_rpki: RPKIState
   match_extra: Record<string, unknown>
   set_local_pref: number | null
   set_med: number | null
@@ -5410,6 +8201,44 @@ export interface RoutingPolicy extends RoutingCatalogBase {
   rule_count: number
 }
 
+export type RPKIState = "" | "valid" | "invalid" | "notfound"
+
+export interface RPKICacheMini {
+  id: string
+  name: string
+  address: string
+  port: number
+  transport: "tcp" | "ssh"
+  preference: number
+}
+
+export interface RPKICache extends RoutingCatalogBase {
+  address: string
+  port: number
+  transport: "tcp" | "ssh"
+  preference: number
+  ssh_username: string
+  ssh_host_key: string
+  /** The SSH private key lives in the secret store; only whether one
+   * exists is read. */
+  ssh_private_key_set: boolean
+  bgp_instance_count: number
+}
+
+export interface ROA {
+  id: string
+  numid: number | null
+  prefix: string
+  max_length: number
+  origin_asn: ASNMini
+  aggregate: { id: string; prefix: string } | null
+  description: string
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
 export interface RoutingKeychain extends RoutingCatalogBase {
   algorithm: "md5" | "sha1" | "sha256" | "hmac-sha-256"
   /** The key lives in the secret store; only whether one exists is read. */
@@ -5426,12 +8255,7 @@ export type AfiSafi =
 
 export type RemoteAsnMode = "asn" | "external" | "internal"
 export type SendCommunity =
-  | ""
-  | "none"
-  | "standard"
-  | "extended"
-  | "both"
-  | "large"
+  "" | "none" | "standard" | "extended" | "both" | "large"
 
 export interface ASNMini {
   id: string
@@ -5468,14 +8292,26 @@ export interface EthernetSegment {
   esi: string
   es_id: number | null
   sys_mac: string
+  /** The default `es-df-pref`; a member may set its own. */
   df_preference: number | null
   interfaces: { id: string; name: string; device: DeviceMini }[]
+  members: EthernetSegmentMember[]
   device_count: number
   description: string
   tags: Tag[]
   custom_fields: Record<string, unknown>
   created_at: string
   updated_at: string
+}
+
+/** One port of a segment (`/api/routing/ethernet-segment-members/`). */
+export interface EthernetSegmentMember {
+  id: number
+  interface: { id: string; name: string }
+  device: { id: string; name: string }
+  /** This port's own value; null = the segment's. */
+  df_preference: number | null
+  df_preference_effective: number | null
 }
 
 /** `mpls ldp` on one device. */
@@ -5517,6 +8353,9 @@ export interface BGPPeerKnobs {
   /** `default-originate route-map <policy>`. */
   default_originate_policy: { id: string; name: string } | null
   maximum_prefix: number | null
+  maximum_prefix_threshold: number | null
+  maximum_prefix_restart: number | null
+  maximum_prefix_warning_only: boolean | null
   allowas_in: number | null
   as_override: boolean | null
   remove_private_as: boolean | null
@@ -5588,6 +8427,7 @@ export interface BGPInstance {
   vpn_nexthop_export: string
   bfd: boolean
   bfd_profile: BFDProfileMini | null
+  rpki_caches: RPKICacheMini[]
   address_families: BGPAddressFamily[]
   session_count: number
   status: StatusMini | null
@@ -5612,7 +8452,63 @@ export interface BGPPeerGroup extends RoutingCatalogBase, BGPPeerKnobs {
   remote_asn_mode: RemoteAsnMode
   local_asn: ASNMini | null
   update_source: string
+  /** One row per address family; `address_families` lists the active ones. */
+  afs: BGPNeighborAF[]
   session_count: number
+}
+
+/** A neighbour family with every knob resolved. */
+export interface BGPNeighborAFEffective {
+  afi_safi: AfiSafi
+  activate: boolean
+  import_policy: { id: string; name: string } | null
+  export_policy: { id: string; name: string } | null
+  prefix_list_in: { id: string; name: string } | null
+  prefix_list_out: { id: string; name: string } | null
+  default_originate: boolean | null
+  default_originate_policy: { id: string; name: string } | null
+  next_hop_self: boolean | null
+  route_reflector_client: boolean | null
+  soft_reconfiguration: boolean | null
+  as_override: boolean | null
+  remove_private_as: boolean | null
+  send_community: SendCommunity | null
+  allowas_in: number | null
+  maximum_prefix: number | null
+  maximum_prefix_threshold: number | null
+  maximum_prefix_restart: number | null
+  maximum_prefix_warning_only: boolean | null
+  extra: Record<string, unknown>
+}
+
+/** One address family of a session or a peer group
+ * (`/api/routing/bgp-neighbor-afs/`). A null knob inherits. */
+export interface BGPNeighborAF {
+  id: string
+  parent: { kind: "session" | "peer_group"; id: string; name: string }
+  afi_safi: AfiSafi
+  afi_safi_display: string
+  activate: boolean
+  import_policy: { id: string; name: string } | null
+  export_policy: { id: string; name: string } | null
+  prefix_list_in: { id: string; name: string } | null
+  prefix_list_out: { id: string; name: string } | null
+  default_originate: boolean | null
+  default_originate_policy: { id: string; name: string } | null
+  next_hop_self: boolean | null
+  route_reflector_client: boolean | null
+  soft_reconfiguration: boolean | null
+  as_override: boolean | null
+  remove_private_as: boolean | null
+  send_community: "" | SendCommunity
+  allowas_in: number | null
+  maximum_prefix: number | null
+  maximum_prefix_threshold: number | null
+  maximum_prefix_restart: number | null
+  maximum_prefix_warning_only: boolean | null
+  extra: Record<string, unknown>
+  /** What the box ends up with in this family (detail reads only). */
+  effective: BGPNeighborAFEffective | null
 }
 
 export interface BGPPeerGroupMini {
@@ -5637,6 +8533,9 @@ export interface BGPSessionEffective {
   keychain: { id: string; name: string; algorithm: string } | null
   default_originate: boolean | null
   maximum_prefix: number | null
+  maximum_prefix_threshold: number | null
+  maximum_prefix_restart: number | null
+  maximum_prefix_warning_only: boolean | null
   allowas_in: number | null
   as_override: boolean | null
   remove_private_as: boolean | null
@@ -5680,6 +8579,10 @@ export interface BGPSession extends BGPPeerKnobs {
     virtual_machine?: VMMini
   } | null
   effective: BGPSessionEffective
+  /** The session's own address-family rows. */
+  afs: BGPNeighborAF[]
+  /** Every family it speaks, resolved (detail reads only). */
+  effective_afs: BGPNeighborAFEffective[]
   status: StatusMini | null
   description: string
   tags: Tag[]
@@ -5710,11 +8613,7 @@ export interface OSPFInterface {
   area: OSPFAreaMini
   cost: number | null
   network_type:
-    | ""
-    | "broadcast"
-    | "point-to-point"
-    | "nbma"
-    | "point-to-multipoint"
+    "" | "broadcast" | "point-to-point" | "nbma" | "point-to-multipoint"
   /** Null = the instance's passive_by_default. */
   passive: boolean | null
   priority: number | null
@@ -5790,6 +8689,8 @@ export interface ISISInstance extends IGPInstanceBase {
   lsp_gen_interval: number | null
   spf_interval: number | null
   lsp_mtu: number | null
+  /** set-overload-bit on-startup, seconds; null = off. */
+  overload_on_startup: number | null
   /** spf-delay-ietf: all five or none. */
   spf_init_delay: number | null
   spf_short_delay: number | null
@@ -5819,6 +8720,8 @@ export interface VTEPMembership {
   vlan: VLANMini | null
   /** The VLAN the render resolves for this leaf (own, else the site's). */
   resolved_vlan: VLANMini | null
+  /** The leaf's vxlan netdev, when it is an interface row. */
+  interface: { id: string; name: string; device: DeviceMini } | null
   rd: string
   ingress_replication: boolean
   mcast_group: string
@@ -5894,10 +8797,41 @@ export interface StaticRoute {
   next_hop_interface: { id: string; name: string; device: DeviceMini } | null
   next_hop_vm_interface: { id: string; name: string; vm: VMMini } | null
   next_hop_vrf: { id: string; name: string; rd: string; color: string } | null
+  /** Kernel table number for policy routing; null = main or the VRF's. */
+  table: number | null
   distance: number | null
   metric: number | null
   tag: number | null
   bfd: boolean
+  status: StatusMini | null
+  description: string
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+/** An `ip rule` on a device or VM (`/api/routing/ip-rules/`). */
+export interface PolicyRule {
+  id: string
+  numid: number | null
+  device: DeviceMini | null
+  virtual_machine: VMMini | null
+  site: { id: string; name: string } | null
+  family: "ipv4" | "ipv6"
+  priority: number
+  action: "lookup" | "blackhole" | "unreachable" | "prohibit"
+  action_display: string
+  table: number | null
+  vrf: { id: string; name: string; rd: string; color: string } | null
+  from_prefix: string
+  to_prefix: string
+  iif: { id: string; name: string; device: DeviceMini } | null
+  oif: { id: string; name: string; device: DeviceMini } | null
+  vm_iif: { id: string; name: string; vm: VMMini } | null
+  vm_oif: { id: string; name: string; vm: VMMini } | null
+  fwmark: number | null
+  invert: boolean
   status: StatusMini | null
   description: string
   tags: Tag[]
@@ -6002,6 +8936,8 @@ export interface ServiceTemplate {
   protocol_display: string
   ports: number[]
   protocol_ports?: ProtocolPorts
+  /** The software behind the service (#436). */
+  application?: { id: string; name: string } | null
   description: string
   service_count?: number
   created_at: string
@@ -6013,12 +8949,15 @@ export interface ServiceTemplateWritePayload {
   protocol: ServiceProtocol
   ports: number[]
   protocol_ports?: ProtocolPorts
+  application_id?: string | null
   description: string
 }
 
 // ─── Tenant (full read+write + switch) ───────────────────────────────────
 
 export interface Tenant {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   name: string
   slug: string
@@ -6239,12 +9178,7 @@ export type CheckKind =
   | "exec"
   | "tls_cert"
 export type CheckStatus =
-  | "up"
-  | "down"
-  | "degraded"
-  | "unknown"
-  | "stale"
-  | "skipped"
+  "up" | "down" | "degraded" | "unknown" | "stale" | "skipped"
 export type ScheduleMode = "follow_global" | "custom_on" | "custom_off"
 
 export interface CheckTemplate {
@@ -6508,6 +9442,23 @@ export interface BulkStatusEntry extends ExternalRollup {
   monitored_ips?: number
   /** An address excluded from monitoring (IP rows only). */
   excluded?: boolean
+  /** The checks behind a device's or VM's roll-up, worst first - only when
+   * the request asked for `detail` (a detail page's monitoring bar). */
+  items?: MonitoringCheckItem[]
+}
+
+/** One check behind a roll-up, for the monitoring bar's hover. */
+export interface MonitoringCheckItem {
+  id: string
+  name: string
+  kind: string
+  ip_id: string
+  address: string
+  status: CheckStatus
+  /** When it entered this state. */
+  since: string | null
+  /** The last run's error, when it was not up. */
+  error?: string
 }
 
 /** An engine kind a driver registered - configured on its own page rather
@@ -6565,6 +9516,9 @@ export interface MonitoringSettings {
   mac_uplink_lldp: boolean
   /** "Forget MACs unseen for" N days (1-365). */
   mac_retention_days: number
+  /** "Poll devices every": scheduled SNMP polls from the core, in minutes;
+   * 0 = off. One of 0, 15, 30, 60. */
+  snmp_poll_interval_minutes: number
   global_enabled: boolean
   default_interval_seconds: number
   stale_after_scans: number
@@ -6593,6 +9547,10 @@ export interface MonitoringSettings {
   fast_lane_max_checks: number
   group_notifications: boolean
   group_threshold: number
+  /** Root-cause alerting (#450): explain alerts behind a down upstream. */
+  root_cause_enabled: boolean
+  root_cause_hold_seconds: number
+  root_cause_hold_mode: "smart" | "always"
   discovery_enabled: boolean
   discovery_min_prefix_length: number
   discovery_interval_minutes: number
@@ -6712,6 +9670,17 @@ export interface MonitoringEngine {
   agent_version: string
   agent_hostname: string
   agent_ip: string
+  /** What the agent said it can do in its last hello (read-only). `runtime`
+   * (agent 0.10+) says whether it runs as root; absent = unknown. */
+  agent_capabilities?: {
+    discovery?: {
+      kinds: string[]
+      nmap: { version: string } | null
+      nmap_reason: string
+      protocol: number
+    }
+    runtime?: { root: boolean }
+  }
   binding_count: number
   check_count: number
   created_at: string
@@ -6804,6 +9773,8 @@ export interface SystemInfo {
   /** Migrations this code ships that the database has not run - new code on
    * an old schema (the DB is behind; run migrate). */
   pending_migrations: string[]
+  /** Danbyte's own SBOM ships with this install: GET /api/system/sbom/. */
+  sbom_available: boolean
 }
 
 /** GET /api/system/updates - current version + the release repo's versions. */
@@ -6844,6 +9815,10 @@ export interface SystemUpdates {
     is_current: boolean
   }[]
   error?: string
+  /** No release list cached yet; a background refresh is on its way. */
+  checking?: boolean
+  /** When the cached list was fetched (ISO). */
+  checked_at?: string | null
 }
 
 /** Releases available in the configured Outpost repo (for the version dropdown). */
@@ -7350,12 +10325,7 @@ export interface TimelineBatch {
 // certificate is authored solely by uploading a public PEM (never a key).
 
 export type PublicKeyAlgorithm =
-  | "rsa"
-  | "ec"
-  | "ed25519"
-  | "ed448"
-  | "dsa"
-  | "unknown"
+  "rsa" | "ec" | "ed25519" | "ed448" | "dsa" | "unknown"
 
 /** How the row came to exist: seen on the wire, uploaded by an operator, or
  * both (an uploaded cert later observed being served - one row, by fingerprint). */
@@ -7435,12 +10405,7 @@ export interface CertificateAssignment {
 }
 
 export type CertKeySpec =
-  | "rsa-2048"
-  | "rsa-3072"
-  | "rsa-4096"
-  | "ec-p256"
-  | "ec-p384"
-  | "ed25519"
+  "rsa-2048" | "rsa-3072" | "rsa-4096" | "ec-p256" | "ec-p384" | "ed25519"
 export type CertRequestStatus = "generated" | "issued" | "cancelled"
 
 /** A certificate signing request Danbyte generated (key held in the secret store). */
@@ -7487,6 +10452,10 @@ export interface Issuer {
   eab_kid: string
   eab_hmac_set: boolean
   verify_tls: boolean
+  /** PEM of the private CA's root(s), trusted on top of the server's store. */
+  ca_certificate: string
+  /** What is stored in `ca_certificate`, one entry per certificate. */
+  ca_certificate_info: IssuerCaCertificate[]
   dns_provider: DnsProvider
   dns_settings: Record<string, string | number>
   tsig_secret_set: boolean
@@ -7495,13 +10464,18 @@ export interface Issuer {
   updated_at: string
 }
 
+export interface IssuerCaCertificate {
+  subject: string
+  subject_cn: string
+  issuer: string
+  not_after: string
+  days_left: number
+  fingerprint_sha256: string
+  self_signed: boolean
+}
+
 export type AcmeOrderStatus =
-  | "pending"
-  | "ready"
-  | "processing"
-  | "valid"
-  | "invalid"
-  | "errored"
+  "pending" | "ready" | "processing" | "valid" | "invalid" | "errored"
 
 /** One challenge record the order must satisfy (DNS-01 TXT or HTTP-01 token). */
 export interface AcmeChallenge {
@@ -7642,13 +10616,68 @@ export interface MonitoringAlert {
   flapping: boolean
   escalated: boolean
   notify_count: number
+  /** #450: sent as usual, held for its upstreams, explained by a down
+   * upstream, or withheld (cleared while held). */
+  notify_state: AlertNotifyState
+  notify_after: string | null
+  root_cause: AlertRootCause | null
+}
+
+export type AlertNotifyState = "sent" | "held" | "explained" | "withheld"
+
+export interface AlertRootCause {
+  id: string
+  status: RootCauseStatus
+  device: { id: string; name: string }
 }
 
 export interface AlertsResponse {
   counts: Partial<
-    Record<AlertSeverity | AlertLifecycle | "acknowledged", number>
+    Record<
+      AlertSeverity | AlertLifecycle | "acknowledged" | "explained" | "held",
+      number
+    >
   >
   results: MonitoringAlert[]
+}
+
+export type RootCauseStatus = "open" | "recovering" | "resolved"
+
+/** One down device explaining the alerts behind it (#450). */
+export interface RootCauseIncident {
+  id: string
+  device: { id: string; name: string }
+  status: RootCauseStatus
+  opened_at: string
+  recovering_since: string | null
+  resolved_at: string | null
+  announced_at: string | null
+  recovery_announced_at: string | null
+  explained_count: number
+  already_alerted_count: number
+  reduced_count: number
+  merged_into: { id: string; device: { id: string; name: string } } | null
+  acknowledged: boolean
+  acknowledged_at: string | null
+  acknowledged_by_name: string | null
+  ack_note: string
+  detail: {
+    silenced?: boolean
+    recovered?: number
+    total?: number
+    still_down?: number
+  } & Record<string, unknown>
+}
+
+export interface RootCausesResponse {
+  counts: Partial<Record<"open" | "resolved", number>>
+  results: RootCauseIncident[]
+}
+
+export interface RootCauseDetail {
+  incident: RootCauseIncident
+  alerts: MonitoringAlert[]
+  root_alerts: MonitoringAlert[]
 }
 
 export interface Silence {
@@ -7772,6 +10801,8 @@ export interface DashboardData {
   device_by_manufacturer: DashDist[]
   check_by_status: DashDist[]
   alerts_by_severity: DashDist[]
+  /** Firing alerts a down upstream explains (#450), not in the above. */
+  alerts_explained?: number
   reachable_pct: number | null
   /** Checks currently flagged as flapping, noisiest first (top 8). */
   flapping: FlappingRow[]
@@ -7788,7 +10819,59 @@ export type ComplianceCheck =
   | "regex"
   | "required_tag"
   | "required_cf"
+  | "eol_status"
+  | "coverage"
+  | "software_target"
+  | "vulnerabilities"
+  | "expression"
 export type ComplianceSeverity = "critical" | "warning" | "info"
+
+/** A compliance rule's scope or conditions: the advanced filter's AST, with
+ * catalog rows named by id. */
+export type ComplianceExpr = Expr
+
+/** A row a rule's scope or conditions name, as the reader may see it. */
+export interface ComplianceRef {
+  model?: string
+  name: string | null
+  color?: string
+  /** The row is gone: the rule shows as Broken. */
+  missing?: boolean
+  /** The reader may not view the row. */
+  hidden?: boolean
+}
+
+/** One field of GET /api/compliance/fields/. */
+export interface ComplianceField {
+  key: string
+  label: string
+  kind:
+    "string" | "number" | "date" | "bool" | "choice" | "ref" | "tags" | "type"
+  /** The chosen object types that have it. */
+  types: string[]
+  ops: BuilderOp[]
+  ref: {
+    model: string
+    api: string
+    badge: "status" | "color" | ""
+    noun: string
+  } | null
+  choices: { value: string; label: string }[]
+}
+
+/** Response of POST /api/compliance-rules/preview/. */
+export interface CompliancePreview {
+  by_type: Record<
+    string,
+    {
+      in_scope: number
+      failing: number
+      sample: { id: string; repr: string; site_name: string }[]
+    }
+  >
+  error: string | null
+}
+
 export interface ComplianceRule {
   id: string
   name: string
@@ -7797,17 +10880,38 @@ export interface ComplianceRule {
   remediation: string
   enabled: boolean
   severity: ComplianceSeverity
+  /** The first of `object_types`. */
   object_type: string
+  object_types: string[]
   object_type_label: string
+  /** Which objects the rule judges; null = every object of its types. */
+  scope: ComplianceExpr | null
+  /** What a Conditions check requires of each object in scope. */
+  condition: ComplianceExpr | null
+  /** The rows the scope and conditions name, by id. */
+  refs: Record<string, ComplianceRef>
   check_type: ComplianceCheck
   check_type_display: string
   field: string
   pattern: string
   tag: string
   cf_key: string
+  /** eol_status checks: eol | ending | unknown. */
+  eol_fail_on?: "" | "eol" | "ending" | "unknown"
+  /** coverage checks (#421): expired | expiring. */
+  coverage_fail_on?: "" | "expired" | "expiring"
+  /** software_target checks (#395): a blank software version fails too. */
+  fail_on_unknown?: boolean
+  /** eol_status checks (#436): installed software counts too. */
+  include_software?: boolean
+  /** vulnerabilities checks (#451): kev | fix_first | high | cvss. */
+  vuln_fail_on?: VulnFailOn
+  /** vulnerabilities checks failing on cvss: the score, 0.1 - 10. */
+  cvss_min?: DecimalValue | null
   created_at: string
   updated_at: string
 }
+export type VulnFailOn = "" | "kev" | "fix_first" | "high" | "cvss"
 export interface ComplianceViolation {
   rule_id: string
   rule_name: string
@@ -7817,17 +10921,114 @@ export interface ComplianceViolation {
   object_route: string | null
   object_id: string
   object_repr: string
+  /** Why it fails, where the check says (software_target). */
+  detail?: string
+  /** Where the fix is looked up, an SPA path (vulnerabilities checks). */
+  link?: string
+  /** The object's site (a site's own id), or null. */
+  site_id?: string | null
+  site_name?: string
+  /** The object's tag slugs. */
+  tags?: string[]
+  /** Triage: open until someone acknowledges or snoozes it. */
+  state?: ComplianceTriageState
+  acknowledged_at?: string | null
+  acknowledged_by?: string
+  /** Set only while the snooze runs. */
+  snoozed_until?: string | null
+  note?: string
+}
+export type ComplianceTriageState = "open" | "acknowledged" | "snoozed"
+/** One rule's result: whole counts, whatever the caller may view. */
+export interface ComplianceRuleResult {
+  id: string
+  name: string
+  object_type: string
+  object_types?: string[]
+  object_type_label?: string
+  /** Failing objects per object type. */
+  by_type?: Record<string, number>
+  /** Why the rule could not be judged (Broken), or null. */
+  error?: string | null
+  severity: ComplianceSeverity
+  violations: number
+  open?: number
+  acknowledged?: number
+  snoozed?: number
+}
+export interface ComplianceFacet {
+  value: string
+  label: string
+  count: number
+  /** Tags: the tag's id and colours. */
+  id?: number
+  color?: string
+  text_color?: string
 }
 export interface ComplianceEvaluation {
-  rules: {
-    id: string
-    name: string
-    object_type: string
-    severity: ComplianceSeverity
-    violations: number
-  }[]
+  evaluated_at?: string
+  rules: ComplianceRuleResult[]
   violations: ComplianceViolation[]
   total_violations: number
+  objects_in_violation?: number
+  /** Counts over the violations the caller may see, before the URL filters. */
+  facets?: Record<
+    "severity" | "state" | "rule" | "object_type" | "site" | "tag",
+    ComplianceFacet[]
+  >
+}
+
+/** Response of GET /api/compliance/summary/ - the Overview tab. */
+export interface ComplianceSummary {
+  evaluated_at: string
+  totals: {
+    rules: number
+    disabled_rules: number
+    passing: number
+    failing: number
+    violations: number
+    open: number
+    acknowledged: number
+    snoozed: number
+    objects_in_violation: number
+  }
+  by_severity: Record<
+    ComplianceSeverity,
+    { rules: number; failing_rules: number; violations: number; open: number }
+  >
+  /** Enabled rules (and config drift), worst first. */
+  rules: (ComplianceRuleResult &
+    Required<
+      Pick<
+        ComplianceRuleResult,
+        "open" | "acknowledged" | "snoozed" | "object_type_label"
+      >
+    > &
+    Pick<
+      ComplianceRule,
+      | "check_type"
+      | "field"
+      | "pattern"
+      | "tag"
+      | "cf_key"
+      | "eol_fail_on"
+      | "coverage_fail_on"
+      | "fail_on_unknown"
+    > &
+    Partial<Pick<ComplianceRule, "scope" | "condition" | "refs">>)[]
+  /** The visible objects failing the most rules. */
+  top_offenders: ComplianceOffender[]
+}
+export interface ComplianceOffender {
+  object_type: string
+  object_type_label: string
+  object_id: string
+  object_repr: string
+  site_name: string
+  violations: number
+  open: number
+  worst_severity: ComplianceSeverity
+  rules: string[]
 }
 
 /** Response of GET /api/compliance-rules/<id>/violations/ - the objects one
@@ -7838,14 +11039,20 @@ export interface ComplianceRuleViolations {
     name: string
     severity: ComplianceSeverity
     object_type: string
+    object_types?: string[]
     object_type_label: string
     enabled: boolean
   }
   violations: ComplianceViolation[]
   /** Failing rows serialized with the type's real serializer - feeds the
-   * genuine per-type table on the rule detail page. */
+   * genuine per-type table on the rule detail page. Single-type rules. */
   objects: Record<string, unknown>[]
+  /** The same, per object type - every rule. */
+  objects_by_type?: Record<string, Record<string, unknown>[]>
   total: number
+  /** The rule's whole counts, triage included; null when it is disabled. */
+  result?: ComplianceRuleResult | null
+  evaluated_at?: string
 }
 
 /** One failed rule on the per-device compliance status page. */
@@ -7861,6 +11068,17 @@ export interface DeviceComplianceViolation {
   pattern: string
   tag: string
   cf_key: string
+  eol_fail_on?: string
+  coverage_fail_on?: string
+  fail_on_unknown?: boolean
+  scope?: ComplianceExpr | null
+  condition?: ComplianceExpr | null
+  refs?: Record<string, ComplianceRef>
+  detail?: string
+  vuln_fail_on?: string
+  cvss_min?: DecimalValue | null
+  /** Where the fix is looked up, an SPA path (vulnerabilities checks). */
+  link?: string
 }
 
 /** Response of GET /api/compliance/devices/<id>/ - one device's compliance
@@ -7941,6 +11159,10 @@ export interface FieldChange {
   new: unknown
   old_label?: string
   new_label?: string
+  /** The related row is one the caller may not view: the value is null and
+   * no label is given. */
+  old_hidden?: boolean
+  new_hidden?: boolean
 }
 export interface ChangeLogEntry {
   id: string
@@ -7959,6 +11181,9 @@ export interface ChangeLogEntry {
   request_id: string
   /** How the change arrived: "ui", "api", "system", or "" on old rows. */
   via: string
+  /** Why a derived write happened ("Requirement 'WMS to Broker': install
+   * added on wms-07"); blank for ordinary edits. */
+  cause?: string
   /** Full row snapshots - only present on the detail endpoint. Pre is null
    * for a create, post is null for a delete. */
   pre_change?: Record<string, unknown> | null
@@ -7967,6 +11192,9 @@ export interface ChangeLogEntry {
    * (changes + snapshots) - detail endpoint only. Lets the UI show the
    * related object's name wherever its UUID appears. */
   related_labels?: Record<string, string>
+  /** Snapshot keys whose related row the caller may not view; their values
+   * are null - detail endpoint only. */
+  hidden_related?: { pre_change: string[]; post_change: string[] }
 }
 
 export type SmtpSecurity = "none" | "starttls" | "ssl"
@@ -8224,6 +11452,18 @@ export interface MacLocationRef {
   port_name: string
 }
 
+/** A MAC list row's Location (#344): where, in which site and location, and
+ * when it was seen there. */
+export interface MacListLocation extends MacLocationRef {
+  site: { id: string; name: string } | null
+  location: { id: string; name: string } | null
+  vlan: number | null
+  since: string
+  last_seen: string
+  /** Last seen more than a day ago. */
+  stale: boolean
+}
+
 export interface MacSightingRef {
   device: { id: string; name: string }
   interface: { id: string; name: string } | null
@@ -8477,6 +11717,8 @@ export interface DeploymentSettings {
   vault_addr: string
   vault_mount: string
   vault_verify_tls: boolean
+  /** An http:// vault_addr is refused unless this is on (#569). */
+  vault_allow_http: boolean
   vault_token_set: boolean
   azure_vault_url: string
   azure_directory_id: string
@@ -8487,6 +11729,10 @@ export interface DeploymentSettings {
   map_tile_attribution: string
   map_satellite_url: string
   map_satellite_attribution: string
+  map_basemap: "raster" | "vector"
+  map_vector_url: string
+  map_vector_attribution: string
+  map_label_language: MapLabelLanguage
   enhanced_site_separation: boolean
   allow_site_settings: boolean
   allow_site_editor_delegation: boolean
@@ -8517,6 +11763,9 @@ export interface DeploymentSettings {
   release_repo_token_set: boolean
   disable_update_check: boolean
   hide_update_badge: boolean
+  /** "Show what's new after updates" - off, the highlights never open by
+   * themselves for anyone. */
+  whats_new_enabled: boolean
   auto_update_enabled: boolean
   update_channel: "stable" | "any"
   update_window_days: string
@@ -8592,9 +11841,48 @@ export interface TenantSettings {
   time_style: TimeStyle
   /** Raw stored value - blank inherits the server's TIME_ZONE. */
   display_timezone: string
+  /** Rack capacity levels in percent: above warn a rack is filling up,
+   * above critical it is full. warn < critical. */
+  capacity_warn_pct: number
+  capacity_critical_pct: number
+  /** Support coverage ending within this many days reads as Expiring (#421). */
+  coverage_warning_days: number
+  /** Floor-plan cable lengths: slack added to a route (%), a service loop
+   * per end (mm), the round-up step (mm, 0 = to the mm) and the port height
+   * of a device on its own tile (mm). */
+  cable_slack_pct: number
+  cable_service_loop_mm: number
+  cable_length_step_mm: number
+  cable_standalone_height_mm: number
+  /** A cable's way through a rack: proposed until accepted, or recorded
+   * straight away (api.cable_ways). */
+  cable_ways_mode: "propose" | "record"
+  /** Extensions a document may have on top of the built-in list (#545),
+   * lowercase without the dot. Executables and scripts are refused. */
+  document_extra_extensions: string[]
+  /** The built-in list, read only. */
+  document_builtin_extensions: string[]
+  /** Stored device config retention: days, and versions per device. Null
+   * keeps everything; the newest version always stays. */
+  config_retention_days: number | null
+  config_retention_versions: number | null
+  /** The PDF report cover's look (api/report_cover.py): its full-page
+   * background and the wave background's horizon, wave and crest colours
+   * (a plain background is the horizon colour). The image itself goes
+   * through /api/tenant-settings/report-cover/. */
+  report_cover_style: ReportCoverStyle
+  report_cover_horizon: string
+  report_cover_wave: string
+  report_cover_crest: string
+  report_cover_image_set: boolean
+  report_cover_image_type: string
   updated_at: string
   deployment_defaults: TenantSettingsDefaults
 }
+
+export type ReportCoverStyle = "waves" | "plain" | "upload" | "none"
+/** A report's background: `default` is the tenant's. */
+export type ReportCoverBackground = "default" | ReportCoverStyle
 
 // ─── LDAP / Active Directory (admin) ────────────────────────────────────────
 export type LdapGroupType = "ad" | "group_of_names" | "posix"
@@ -8720,13 +12008,7 @@ export interface SsoGroupMapping {
 }
 
 export type ChannelKind =
-  | "webhook"
-  | "email"
-  | "slack"
-  | "teams"
-  | "discord"
-  | "pagerduty"
-  | "telegram"
+  "webhook" | "email" | "slack" | "teams" | "discord" | "pagerduty" | "telegram"
 
 export type MinSeverity = "info" | "warning" | "critical"
 
@@ -8746,8 +12028,11 @@ export interface NotificationChannel {
   match_prefix: string | null
   match_ip: string | null
   match_device: string | null
-  /** Telegram bot token is write-only; reads only say whether one is stored. */
+  /** Credentials are write-only; reads only say whether one is stored. The
+   *  webhook `url` and PagerDuty `routing_key` are sent inside `config`. */
   bot_token_set: boolean
+  url_set: boolean
+  routing_key_set: boolean
   auto_created: boolean
   created_at: string
   updated_at: string
@@ -8807,11 +12092,7 @@ export interface PlanningBoard {
 }
 
 export type PlanningSemanticGroup =
-  | "backlog"
-  | "unstarted"
-  | "started"
-  | "completed"
-  | "cancelled"
+  "backlog" | "unstarted" | "started" | "completed" | "cancelled"
 
 export interface PlanningStatus {
   id: string
@@ -8853,6 +12134,8 @@ export interface MaintenanceEventImpact {
   created_at: string
 }
 
+export type MaintenanceRecurrence = "" | "daily" | "weekly"
+
 export interface MaintenanceEvent {
   id: string
   kind: MaintenanceEventKind
@@ -8866,6 +12149,18 @@ export interface MaintenanceEvent {
   starts_at: string
   ends_at: string | null
   etr: string | null
+  /** Maintenance only: "" (one-off), "daily" or "weekly". A repeating
+   *  event's starts_at / ends_at are the span it is valid in. */
+  recurrence: MaintenanceRecurrence
+  /** 0 = Monday ... 6 = Sunday; weekly only. */
+  recurrence_weekdays: number[]
+  /** "HH:MM", wall-clock time in `timezone`. */
+  recurrence_start_time: string | null
+  /** Minutes. */
+  recurrence_duration: number | null
+  timezone: string
+  /** "Every day 21:55-07:00 until 27 Nov"; "" for a one-off. */
+  recurrence_summary: string
   raw_email: string
   impacts: MaintenanceEventImpact[]
   is_open: boolean
@@ -8922,6 +12217,9 @@ export interface PlanningCalendarEvent {
   etr: string | null
   is_open: boolean
   impact_count: number
+  /** Unique per entry: a repeating event has one entry per occurrence. */
+  key: string
+  recurrence_summary: string
 }
 
 export interface PlanningCalendarChange {
@@ -9019,6 +12317,9 @@ export interface PlanningTask {
   board_name: string
   status: string
   status_name: string
+  status_color: string
+  /** The status row's meaning - "completed"/"cancelled" are closed. */
+  status_group: PlanningSemanticGroup
   title: string
   description: string
   priority: PlanningPriority
@@ -9043,18 +12344,38 @@ export interface PlanningTask {
   updated_at: string
 }
 
+/** A linked task past its due moment that is the caller's work - the overdue
+ * warning on an object's page. The server decides "mine" and drops dismissed
+ * ones. */
+export interface PlanningOverdueTask {
+  id: string
+  board: string
+  board_name: string
+  title: string
+  status_name: string
+  status_color: string
+  priority: PlanningPriority
+  due_date: string
+  due_time: string | null
+}
+
 // ─── Circuits ──────────────────────────────────────────────────────────
 export interface ProviderOption {
   id: string
   name: string
   slug: string
+  /** `#rrggbb`, or blank (#540). */
+  color?: string
 }
 
 export interface Provider extends BusinessHoursReads {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   name: string
   slug: string
+  color: string
   account: string
   portal_url: string
   noc_email: string
@@ -9075,6 +12396,7 @@ export interface Provider extends BusinessHoursReads {
 export interface ProviderWritePayload {
   name: string
   slug?: string
+  color?: string
   account?: string
   portal_url?: string
   noc_email?: string
@@ -9130,12 +12452,18 @@ export interface ProviderNetworkOption {
 }
 
 export interface ProviderNetwork {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   name: string
   provider: ProviderOption
   service_id: string
   description: string
+  /** Its own colour; blank takes the provider's (#540). */
+  color: string
+  /** What the maps paint it: its own colour, else its provider's. */
+  effective_color: string
   comments: string
   circuit_count: number
   tags: Tag[]
@@ -9149,6 +12477,7 @@ export interface ProviderNetworkWritePayload {
   provider_id: string
   service_id?: string
   description?: string
+  color?: string
   comments?: string
   tag_ids?: number[]
   custom_fields?: Record<string, unknown>
@@ -9172,6 +12501,13 @@ export interface CircuitTermination {
   cable?: CableMini | null
   site: SiteOption | null
   provider_network: ProviderNetworkOption | null
+  /** The VM interface this end lands on instead of a cabled device port
+   * (#432); never both. */
+  vm_interface?: {
+    id: string
+    name: string
+    vm: { id: string; name: string }
+  } | null
   port_speed_kbps: number | null
   upstream_speed_kbps: number | null
   xconnect_id: string
@@ -9186,6 +12522,7 @@ export interface CircuitTerminationWritePayload {
   term_side: CircuitTermSide
   site_id?: string | null
   provider_network_id?: string | null
+  vm_interface_id?: string | null
   port_speed_kbps?: number | null
   upstream_speed_kbps?: number | null
   xconnect_id?: string
@@ -9194,6 +12531,8 @@ export interface CircuitTerminationWritePayload {
 }
 
 export interface Circuit {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   cid: string
@@ -9210,6 +12549,201 @@ export interface Circuit {
   custom_fields: Record<string, unknown>
   created_at: string
   updated_at: string
+}
+
+// ─── Support & warranty coverage (#421) ────────────────────────────────
+
+/** A device's coverage: covered · expiring · expired · none (not covered). */
+export type CoverageStatus = "covered" | "expiring" | "expired" | "none"
+/** A contract's own state against the tenant's warning window. */
+export type ContractState = "active" | "expiring" | "expired"
+
+/** `coverage` on every device row. `end` null = open-ended or none. */
+export interface DeviceCoverageBrief {
+  status: CoverageStatus
+  end: string | null
+  contracts: number
+}
+
+export interface SupportContract {
+  id: string
+  numid: number | null
+  manufacturer: { id: string; name: string }
+  contract_number: string
+  service_level: string
+  start_date: string | null
+  /** Last covered day; null = open-ended. */
+  end_date: string | null
+  state: ContractState
+  reseller: string
+  /** Money: absent for a caller without `view_cost`. */
+  cost?: number | null
+  currency?: string
+  portal_url: string
+  renewal_notes: string
+  description: string
+  notify_channels: { id: string; name: string }[]
+  device_count: number
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  permissions?: { change: boolean; delete: boolean }
+  created_at: string
+  updated_at: string
+}
+
+export interface SupportContractWritePayload {
+  manufacturer_id: string
+  contract_number: string
+  service_level?: string
+  start_date?: string | null
+  end_date?: string | null
+  reseller?: string
+  cost?: number | null
+  currency?: string
+  portal_url?: string
+  renewal_notes?: string
+  description?: string
+  notify_channel_ids?: string[]
+  tag_ids?: number[]
+  custom_fields?: Record<string, unknown>
+}
+
+/** POST /api/support-coverage/bulk-add/ result. */
+export interface CoverageBulkAddResult {
+  created: number
+  existing: number
+  matched: number
+  unmatched: string[]
+  ambiguous: string[]
+}
+
+export interface DeviceCoverageContract {
+  id: string
+  contract_number: string
+  manufacturer: { id: string; name: string }
+  service_level: string
+  start_date: string | null
+  end_date: string | null
+  state: ContractState
+}
+
+/** GET /api/devices/<id>/coverage/ */
+export interface DeviceCoverage {
+  status: CoverageStatus
+  /** Start of the contract that sets the end, when you may view it; null
+   * for a warranty, a hidden contract or one without a start (#436). */
+  start: string | null
+  end: string | null
+  warranty_end: string | null
+  warning_days: number
+  contracts: DeviceCoverageContract[]
+  /** Contracts covering the device that the caller may not view. */
+  hidden_contracts: number
+  flags: { code: "contract_after_eol" | "eol_under_contract"; label: string }[]
+}
+
+// ─── Lifecycle overview (#436) ─────────────────────────────────────────
+
+/** Where a lifecycle row's end comes from. `software` is installed
+ * software: one row per install. */
+export type LifecycleSource = "hardware" | "os" | "coverage" | "software"
+/** The fixed bucket of a row's end, the same scale for every source. */
+export type LifecycleWindow = "past" | "d90" | "d180" | "y1" | "later" | "none"
+
+/** GET /api/lifecycle/ - one row per object per source. */
+export interface LifecycleRow {
+  object: { id: string; name: string; kind: "device" | "virtualmachine" }
+  source: LifecycleSource
+  /** Device type, platform, contract (`id` null and named "Contract" when
+   * you may not view it) or the warranty; null when nothing covers it. */
+  item: {
+    type:
+      "devicetype" | "platform" | "supportcontract" | "warranty" | "application"
+    id: string | null
+    name: string
+    /** OS and software rows: "entered" or the end-of-life source. */
+    date_source?: string | null
+    /** Software rows: the application, its version and the install. */
+    application?: string
+    version?: string
+    install?: string
+  } | null
+  /** Hardware and OS: an EolStatus; coverage: a CoverageStatus. */
+  status: EolStatus | CoverageStatus
+  start: string | null
+  end: string | null
+  /** Negative once the end has passed; null without a date. */
+  days_left: number | null
+  window: LifecycleWindow
+  site: { id: string; name: string } | null
+  role: { id: string; name: string; color: string } | null
+  tenant: { id: string; name: string }
+  manufacturer: { id: string; name: string } | null
+  tags: Tag[]
+}
+
+export interface LifecycleOverview {
+  results: LifecycleRow[]
+  /** Every row the request reached, the undated ones included. */
+  counts: Record<LifecycleWindow, number>
+  windows: { eol_warning_days: number; coverage_warning_days: number }
+  eol_enabled: boolean
+}
+
+/** Where a device's or VM's software version came from (#451). */
+export type SoftwareVersionSource =
+  | ""
+  | "manual"
+  | "snmp"
+  | "virtualization"
+  | "oxidized"
+  | "import"
+  | "discovery"
+
+/** One row of GET /api/lifecycle/versions/ (#451): a platform and version
+ * with its device and VM counts. */
+export interface SoftwareVersionRow {
+  platform: { id: string; name: string; target_version: string } | null
+  /** "" for objects with no version recorded. */
+  version: string
+  devices: number
+  virtual_machines: number
+  /** Null without a version or a platform target. */
+  on_target: boolean | null
+  /** Count per source; "none" for no source. */
+  sources: Partial<Record<Exclude<SoftwareVersionSource, ""> | "none", number>>
+}
+
+export interface SoftwareVersionFacet {
+  id: string | null
+  name: string
+  count: number
+  color?: string
+}
+
+/** GET /api/lifecycle/versions/?site=&platform=&role= */
+export interface SoftwareVersionSummary {
+  results: SoftwareVersionRow[]
+  facets: {
+    site: SoftwareVersionFacet[]
+    platform: SoftwareVersionFacet[]
+    role: SoftwareVersionFacet[]
+  }
+}
+
+/** GET /api/devices/coverage-summary/?site=&manufacturer= */
+export interface SupportCoverageSummary {
+  warning_days: number
+  total: number
+  counts: Record<CoverageStatus, number>
+  ending: {
+    id: string
+    contract_number: string
+    manufacturer: { id: string; name: string }
+    end_date: string
+    state: ContractState
+    device_count: number
+  }[]
 }
 
 export interface CircuitWritePayload {
@@ -9233,10 +12767,13 @@ export interface PowerPanelOption {
 }
 
 export interface PowerPanel {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   name: string
   site: SiteOption | null
+  location: { id: string; name: string } | null
   comments: string
   feed_count: number
   tags: Tag[]
@@ -9248,6 +12785,7 @@ export interface PowerPanel {
 export interface PowerPanelWritePayload {
   name: string
   site_id: string
+  location_id?: string | null
   comments?: string
   tag_ids?: number[]
   custom_fields?: Record<string, unknown>
@@ -9259,6 +12797,8 @@ export type PowerSupply = "ac" | "dc"
 export type PowerPhase = "single" | "three"
 
 export interface PowerFeed {
+  /** Documents attached; detail reads only (#545). */
+  document_count?: number
   id: string
   numid: number | null
   name: string
@@ -9299,6 +12839,132 @@ export interface PowerFeedWritePayload {
   custom_fields?: Record<string, unknown>
 }
 
+// ─── Cooling (#434) ────────────────────────────────────────────────────
+export interface CoolingSourceOption {
+  id: string
+  name: string
+}
+
+/** A source's load: the heat of the racks its feeds reach (each once)
+ * against its rating (`api/capacity.py cooling_source_capacity`). */
+export interface CoolingSourceCapacity {
+  /** The source's rated capacity (W); 0 without one. */
+  available_w: number
+  heat_allocated_w: number
+  heat_maximum_w: number
+  /** Racks the source's feeds reach. */
+  racks: number
+}
+
+export interface CoolingSource {
+  id: string
+  numid: number | null
+  name: string
+  site: SiteOption | null
+  location: { id: string; name: string } | null
+  type: string
+  type_display: string
+  status: StatusMini | null
+  /** "" when not recorded. */
+  fluid: string
+  fluid_display: string
+  rated_capacity_w: number | null
+  redundancy_group: string
+  device: { id: string; name: string } | null
+  comments: string
+  feed_count: number
+  capacity: CoolingSourceCapacity
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export interface CoolingSourceWritePayload {
+  name: string
+  site_id: string
+  location_id?: string | null
+  type?: string
+  status_id?: string | null
+  fluid?: string
+  rated_capacity_w?: number | null
+  redundancy_group?: string
+  device_id?: string | null
+  comments?: string
+  tag_ids?: number[]
+  custom_fields?: Record<string, unknown>
+}
+
+/** A feed's load: its rack's heat against what the feed delivers - rated
+ * capacity × max utilisation (`api/capacity.py cooling_feed_capacity`). */
+export interface CoolingFeedCapacity {
+  available_w: number
+  rated_w: number
+  heat_allocated_w: number
+  heat_maximum_w: number
+  /** A redundant feed is measured against the whole rack too. */
+  redundant: boolean
+  /** "intakes": the heat of the devices cooling intakes connect to the
+   * feed, CDUs included; "rack": its rack's heat. */
+  basis?: "intakes" | "rack"
+  /** How many devices the intakes connect, on the "intakes" basis. */
+  devices?: number | null
+}
+
+/** A feed's flow (#434): the summed max flow of the intakes on it against
+ * its own flow rate, in L/min; null where not recorded. */
+export interface CoolingFeedFlow {
+  connected_lpm: number | null
+  rated_lpm: number | null
+  intakes: number
+}
+
+export type CoolingFeedType = "primary" | "redundant"
+
+export interface CoolingFeed {
+  id: string
+  numid: number | null
+  name: string
+  source: CoolingSourceOption
+  /** The source's site. */
+  site: SiteOption | null
+  rack: { id: string; name: string } | null
+  status: StatusMini | null
+  type: CoolingFeedType
+  type_display: string
+  rated_capacity_w: number | null
+  /** Decimal strings, null when not recorded. */
+  flow_rate_lpm: string | null
+  supply_temp_c: string | null
+  return_temp_c: string | null
+  connector: string
+  max_utilization: number
+  comments: string
+  capacity: CoolingFeedCapacity
+  flow?: CoolingFeedFlow
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export interface CoolingFeedWritePayload {
+  name: string
+  source_id: string
+  rack_id?: string | null
+  status_id?: string | null
+  type?: CoolingFeedType
+  rated_capacity_w?: number | null
+  flow_rate_lpm?: string | null
+  supply_temp_c?: string | null
+  return_temp_c?: string | null
+  connector?: string
+  max_utilization?: number
+  comments?: string
+  tag_ids?: number[]
+  custom_fields?: Record<string, unknown>
+}
+
 // ─── Wireless ──────────────────────────────────────────────────────────
 export interface WirelessLANGroupOption {
   id: string
@@ -9324,10 +12990,7 @@ export interface WirelessLANGroupWritePayload {
 }
 
 export type WirelessLANStatus =
-  | "active"
-  | "reserved"
-  | "disabled"
-  | "deprecated"
+  "active" | "reserved" | "disabled" | "deprecated"
 export type WirelessAuthType =
   | ""
   | "open"
@@ -9418,11 +13081,7 @@ export type IPSecEncryption =
   | "aes-256-gcm"
   | "3des-cbc"
 export type IPSecAuth =
-  | "hmac-sha1"
-  | "hmac-sha256"
-  | "hmac-sha384"
-  | "hmac-sha512"
-  | "hmac-md5"
+  "hmac-sha1" | "hmac-sha256" | "hmac-sha384" | "hmac-sha512" | "hmac-md5"
 
 export interface IPSecProfileOption {
   id: string
@@ -9467,11 +13126,7 @@ export interface IPSecProfileWritePayload {
 
 export type TunnelStatus = "planned" | "active" | "disabled"
 export type TunnelEncapsulation =
-  | "ipsec-tunnel"
-  | "ipsec-transport"
-  | "gre"
-  | "ip-ip"
-  | "wireguard"
+  "ipsec-tunnel" | "ipsec-transport" | "gre" | "ip-ip" | "wireguard"
 
 export type TunnelTerminationRole = "peer" | "hub" | "spoke"
 
@@ -9490,8 +13145,32 @@ export interface TunnelTermination {
     vm: { id: string; name: string }
   } | null
   outside_ip: { id: string; ip_address: string } | null
+  /** WireGuard (a `wireguard` tunnel only). `private_key_ref` is a reference
+   * - `<keychain:NAME>` or a path on the box - never the key. */
+  listen_port: number | null
+  public_key: string
+  private_key_ref: string
+  /** The addresses behind this end; the other ends route them to it. */
+  allowed_ips: string[]
+  endpoint_port: number | null
+  persistent_keepalive: number | null
+  /** The far end(s) this end talks to (detail reads only). */
+  peers?: TunnelPeer[]
   created_at: string
   updated_at: string
+}
+
+export interface TunnelPeer {
+  id: string
+  device: string | null
+  interface: string | null
+  role: TunnelTerminationRole
+  outside_ip: string | null
+  endpoint_port: number | null
+  endpoint: string | null
+  public_key: string | null
+  allowed_ips: string[]
+  persistent_keepalive: number | null
 }
 
 export interface TunnelTerminationWritePayload {
@@ -9500,6 +13179,12 @@ export interface TunnelTerminationWritePayload {
   interface_id?: string | null
   vm_interface_id?: string | null
   outside_ip_id?: string | null
+  listen_port?: number | null
+  public_key?: string
+  private_key_ref?: string
+  allowed_ips?: string[]
+  endpoint_port?: number | null
+  persistent_keepalive?: number | null
 }
 
 export interface Tunnel {
@@ -9596,6 +13281,8 @@ export interface ConfigContext {
   sites: { id: string; name: string }[]
   device_roles: NamedRef[]
   platforms: NamedRef[]
+  /** Match devices/VMs carrying any of these (the tenant's own) tags. */
+  tags: Tag[]
   created_at: string
   updated_at: string
 }
@@ -9610,12 +13297,22 @@ export interface ConfigContextWritePayload {
   site_ids?: string[]
   device_role_ids?: string[]
   platform_ids?: string[]
+  tag_ids?: number[]
 }
+
+/** Where a rendered value came from: a matching context, or the object's own
+ * local context data (always last). */
+export type ConfigContextSource =
+  | { kind: "context"; id: string; name: string; weight: number }
+  | { kind: "local"; name: string }
 
 /** Rendered config context for a device/VM (GET .../config-context/). */
 export interface RenderedConfigContext {
   rendered: Record<string, unknown>
+  /** Names of the matching contexts, in merge order. */
   applied: string[]
+  /** Every source in merge order, local data last. */
+  sources?: ConfigContextSource[]
 }
 
 // ─── Export templates ──────────────────────────────────────────────────
@@ -9635,8 +13332,70 @@ export interface ExportTemplate {
   target_path: string
   /** Read-only: `target_path`, or `<name>.<file_extension>` when blank. */
   bundle_path: string
+  /** Read-only: `target_path` ends in `/` - one file per `{% file %}` block. */
+  is_directory: boolean
+  /** CLI check on a render (#465): `""` = from the platform, `off`, `ios`. */
+  lint_family: ExportTemplateLintFamily
+  /** Rendered lines the CLI check skips: fnmatch patterns or plain prefixes. */
+  ignore_lint_patterns: string[]
   created_at: string
   updated_at: string
+}
+
+export type ExportTemplateLintFamily = "" | "off" | "ios"
+
+/** One CLI-check warning on a rendered line. */
+export interface CliLintWarning {
+  line: number
+  keyword: string
+  message: string
+  suggestion: string | null
+}
+
+/** `POST /api/export-templates/{id}/lint/` - `family` is `""` when the
+ * template's platform has no known command list (no check ran). */
+export interface CliLintResult {
+  family: string
+  family_label: string
+  warnings: CliLintWarning[]
+  /** Commands learned from this tenant's stored configs. */
+  learned: number
+}
+
+/** One saved version of a template or script body, read back from the change
+ * log (#465). `id` is the change-log entry, or `"current"` for the live text. */
+export interface TextVersion {
+  id: string
+  at: string | null
+  by: string
+  action: "create" | "update" | "current"
+  cause: string
+  /** False when the change log holds no text for this entry. */
+  text_kept: boolean
+  sha256: string | null
+  size: number | null
+  lines: number | null
+}
+
+export interface TextVersionList extends Paginated<TextVersion> {
+  current: TextVersion
+  /** The live text matches the newest logged version. */
+  current_logged: boolean
+  /** The first version is still in the change log (nothing pruned). */
+  history_complete: boolean
+}
+
+export interface TextVersionDetail extends TextVersion {
+  text: string | null
+  /** Unified diff from `against` to this version, with `?against=`. */
+  diff?: string | null
+  against?: TextVersion
+}
+
+/** `POST …/validate/`: the save-time Jinja syntax check on a draft. */
+export interface TemplateCheck {
+  ok: boolean
+  error: { message: string; line: number | null } | null
 }
 
 export interface ExportTemplateWritePayload {
@@ -9648,6 +13407,8 @@ export interface ExportTemplateWritePayload {
   file_extension?: string
   as_attachment?: boolean
   target_path?: string
+  lint_family?: ExportTemplateLintFamily
+  ignore_lint_patterns?: string[]
 }
 
 // ─── Config bundles ────────────────────────────────────────────────────
@@ -9658,6 +13419,7 @@ export interface ConfigBundleTemplate {
   object_type: string
   target_path: string
   bundle_path: string
+  is_directory: boolean
 }
 
 /** The set of files a device role needs, rendered together. */
@@ -9703,8 +13465,18 @@ export interface DeviceRenderFile {
   diff: string
 }
 
-/** GET /api/devices/<id>/render/?template=<id> */
-export type DeviceRenderResult = DeviceRenderFile
+/** GET /api/devices/<id>/render/?template=<id> - one file, or for a
+ * directory template (target path ending in `/`) one per file block. */
+export type DeviceRenderResult = DeviceRenderFile | DeviceDirectoryRenderResult
+
+/** A directory template's render: the files its `{% file %}` blocks wrote. */
+export interface DeviceDirectoryRenderResult {
+  template: string
+  template_id: string
+  /** The directory, ending in `/`. */
+  path: string
+  files: Record<string, DeviceRenderFile>
+}
 
 /** GET /api/devices/<id>/render/?bundle=<id|name|role> */
 export interface DeviceBundleRenderResult {
@@ -9794,6 +13566,49 @@ export async function ioExportFile(
   }
 }
 
+/** Filters for the CycloneDX SBOM (`/api/sbom/`): ids per filter. */
+export interface SbomFilter {
+  site?: string[]
+  tag?: string[]
+  role?: string[]
+  device?: string[]
+  virtual_machine?: string[]
+  /** Add the CycloneDX `vulnerabilities` section (#451). */
+  vex?: boolean
+}
+
+/** The CycloneDX SBOM URL for a GET download (a site's, a few hosts'). */
+export function sbomUrl(filter: SbomFilter = {}): string {
+  const p = new URLSearchParams()
+  for (const [k, ids] of Object.entries(filter)) {
+    if (typeof ids === "boolean") {
+      if (ids) p.set(k, "1")
+    } else if (ids?.length) p.set(k, ids.join(","))
+  }
+  const q = p.toString()
+  return q ? `/api/sbom/?${q}` : "/api/sbom/"
+}
+
+/** The CycloneDX SBOM as a file to save. POSTed: a list's filtered rows can
+ * run to more ids than a URL holds. */
+export async function sbomFile(
+  filter: SbomFilter
+): Promise<{ blob: Blob; filename: string }> {
+  const path = "/api/sbom/"
+  const res = await fetch(path, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json", "X-CSRFToken": getCsrf() },
+    body: JSON.stringify(filter),
+  })
+  if (res.status === 401) onUnauthorized?.()
+  if (!res.ok) throw await apiErrorOf(res, path)
+  const named = /filename="([^"]+)"/.exec(
+    res.headers.get("Content-Disposition") ?? ""
+  )
+  return { blob: await res.blob(), filename: named?.[1] ?? "sbom.cdx.json" }
+}
+
 export const ioFields = (slug: string) =>
   api<IOFields>(`/api/io/${slug}/fields/`)
 
@@ -9850,6 +13665,8 @@ export interface SecretStoreField {
   default?: string | boolean
   /** Password fields: the deployment-settings boolean saying one is stored. */
   set_flag?: string
+  /** Text fields: shown in place of the hint while the value is http://. */
+  warn_http?: string
 }
 
 export interface SecretStoreProvider {
@@ -9860,7 +13677,7 @@ export interface SecretStoreProvider {
 }
 
 // ─── Automation targets + deploy (Phase 2) ─────────────────────────────
-export type AutomationKind = "awx" | "webhook"
+export type AutomationKind = "awx" | "webhook" | "script"
 
 export interface AutomationTarget {
   id: string
@@ -9869,6 +13686,9 @@ export interface AutomationTarget {
   kind_display: string
   enabled: boolean
   base_url: string
+  /** The script a `script` target runs. */
+  script: string | null
+  script_name: string | null
   job_template_id: string
   token_set: boolean
   ssl_verify: boolean
@@ -9884,6 +13704,7 @@ export interface AutomationTargetWritePayload {
   kind: AutomationKind
   enabled?: boolean
   base_url: string
+  script?: string | null
   job_template_id?: string
   token?: string
   ssl_verify?: boolean
@@ -9896,8 +13717,11 @@ export interface DeployRun {
   id: string
   target_name: string
   event: string
+  /** The dispatched ids; the key keeps its name for compatibility. */
   device_ids: string[]
-  status: "queued" | "launched" | "failed"
+  /** What the ids are: "device", or "virtualmachine" for a provision. */
+  object_type?: string
+  status: DeployRunStatus
   detail: string
   created_at: string
   finished_at: string | null
@@ -9905,6 +13729,147 @@ export interface DeployRun {
   retry_of: string | null
   can_retry: boolean
   duration_ms: number | null
+  /** The script run a `script` target started; its end sets the status. */
+  script_run: string | null
+  script_run_status: ScriptRunStatus | null
+  /** The runner was asked to only report what it would do. */
+  dry_run?: boolean
+  /** Set when this dispatch is one step (1-based) of a pipeline run. */
+  pipeline_run?: string | null
+  pipeline_step?: number | null
+}
+
+export type DeployRunStatus = "queued" | "launched" | "succeeded" | "failed"
+
+export interface DeployPipelineStep {
+  id?: string
+  order?: number
+  target: string
+  target_name?: string
+  target_kind?: AutomationKind
+  target_kind_display?: string
+  target_enabled?: boolean
+  stop_on_failure: boolean
+  wait_for_result: boolean
+  timeout_minutes: number
+}
+
+export type DeployPipelineRunStatus =
+  "queued" | "running" | "succeeded" | "failed" | "cancelled"
+
+/** How one step of a pipeline run stands; pending/skipped/cancelled steps
+ * never started. */
+export type DeployPipelineStepStatus =
+  | "pending"
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "skipped"
+  | "cancelled"
+
+export interface DeployPipeline {
+  id: string
+  name: string
+  description: string
+  object_types: string[]
+  auto_on_change: boolean
+  enabled: boolean
+  roles: string[]
+  role_details: { id: string; name: string; color: string }[]
+  steps: DeployPipelineStep[]
+  steps_count: number
+  last_run: {
+    id: string
+    numid: number | null
+    status: DeployPipelineRunStatus
+    created_at: string
+    finished_at: string | null
+  } | null
+  created_at: string
+  updated_at: string
+}
+
+export interface DeployPipelineWritePayload {
+  name: string
+  description?: string
+  object_types?: string[]
+  auto_on_change?: boolean
+  enabled?: boolean
+  roles?: string[]
+  steps: Omit<DeployPipelineStep, "id" | "order">[]
+}
+
+/** The as-code form: targets and roles by name. */
+export interface DeployPipelineCode {
+  name: string
+  description?: string
+  object_types?: string[]
+  auto_on_change?: boolean
+  enabled?: boolean
+  roles?: string[]
+  steps: {
+    target: string
+    stop_on_failure?: boolean
+    wait_for_result?: boolean
+    timeout_minutes?: number
+  }[]
+}
+
+export interface DeployPipelineRunStep {
+  step: number
+  target: string | null
+  target_name: string | null
+  kind: AutomationKind | null
+  stop_on_failure: boolean
+  wait_for_result: boolean
+  timeout_minutes: number | null
+  status: DeployPipelineStepStatus
+  deploy_run: string | null
+  detail: string
+  started_at: string | null
+  finished_at: string | null
+  duration_ms: number | null
+  script_run: string | null
+  script_run_status: ScriptRunStatus | null
+  result_deadline: string | null
+  /** Detail only: the script run log, or the lines the runner posted. */
+  log?: string
+  /** "script", "runner", "hidden" (no right to the script's runs) or null. */
+  log_source?: "script" | "runner" | "hidden" | null
+  outputs?: { name: string; size: number; url: string }[]
+}
+
+export interface DeployPipelineRun {
+  id: string
+  numid: number | null
+  pipeline: string | null
+  pipeline_name: string
+  object_type: string
+  object_ids: string[]
+  objects: { id: string; name: string }[]
+  trigger: "deploy" | "on_change" | "rerun"
+  trigger_display: string
+  rerun_of: string | null
+  rerun_of_numid: number | null
+  triggered_by_name: string | null
+  dry_run: boolean
+  status: DeployPipelineRunStatus
+  detail: string
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  duration_ms: number | null
+  steps: DeployPipelineRunStep[]
+  failing_step: {
+    step: number | null
+    target_name: string | null
+    error: string
+  } | null
+}
+
+export interface DeployPipelineRunDetail extends DeployPipelineRun {
+  next_payload: Record<string, unknown> | null
 }
 
 export type DriftStatus = "in_sync" | "drift" | "unknown" | "error"
@@ -9921,6 +13886,8 @@ export interface DeviceConfigState {
   template_name: string | null
   reported_at: string | null
   updated_at: string
+  /** The reader lacks view_config: the config text and diff are blank. */
+  config_hidden?: boolean
 }
 
 // Light row from the tenant-wide drift list (/api/config-states/) - no blobs.
@@ -9955,6 +13922,43 @@ export interface SnmpDriftRow {
   polled_at: string | null
 }
 
+/** A bulk action on the SNMP drift page (#419). */
+export type SnmpBulkAction = "poll" | "macs" | "sync"
+
+/** `POST /api/monitoring/snmp-drift/bulk-{poll,mac-refresh,sync}/`. */
+export interface SnmpBulkStart {
+  /** Null when nothing was left to queue here. */
+  run_id: string | null
+  action: SnmpBulkAction
+  requested: number
+  queued: number
+  /** Named devices the caller may not change. */
+  skipped: number
+  /** Outposts asked for a pass instead of a core poll. */
+  outposts: { name: string; devices: number; stale: boolean }[]
+}
+
+export type SnmpBulkOutcome =
+  "ok" | "unreachable" | "failed" | "denied" | "busy" | "outpost"
+
+/** `GET /api/monitoring/snmp-drift/bulk-runs/<run_id>/`. */
+export interface SnmpBulkRun {
+  run_id: string
+  found: boolean
+  done: boolean
+  action?: SnmpBulkAction
+  total?: number
+  processed?: number
+  counts?: Record<SnmpBulkOutcome, number>
+  sync?: {
+    interfaces_created: number
+    interfaces_updated: number
+    ips_assigned: number
+    ips_skipped: number
+    vlans_assigned: number
+  }
+}
+
 // One drift-transition event (/api/config-snapshots/?device=).
 export interface DeviceConfigSnapshot {
   id: string
@@ -9963,6 +13967,8 @@ export interface DeviceConfigSnapshot {
   diff: string
   source: string
   created_at: string
+  /** The reader lacks view_config: the diff is blank. */
+  config_hidden?: boolean
 }
 
 // Collaborative presence - who else is viewing/editing an object.
@@ -9978,12 +13984,7 @@ export interface PresentUser {
 // ---- Background jobs (RQ queue admin) -------------------------------------
 
 export type JobState =
-  | "queued"
-  | "started"
-  | "deferred"
-  | "scheduled"
-  | "finished"
-  | "failed"
+  "queued" | "started" | "deferred" | "scheduled" | "finished" | "failed"
 
 // ─── NetBox import (GET/POST /api/netbox-import/) ───────────────────────────
 export interface NetBoxTestResult {
@@ -10184,6 +14185,13 @@ export interface VirtualChassis {
   name: string
   domain: string
   master: { id: string; name: string } | null
+  /** How the members are cabled: `ring` closes back to the first, a
+   * `chain` does not (the derived stack ring in 3D). */
+  stack_topology?: "ring" | "chain"
+  /** Auto-connect: the derived rings recorded as cables Danbyte keeps in
+   * step with the members (data stack ports, StackPower ports). */
+  auto_connect_stack?: boolean
+  auto_connect_power?: boolean
   members: VirtualChassisMember[]
   member_count: number
   primary_ip: { id: string; ip_address: string } | null
@@ -10199,6 +14207,9 @@ export interface VirtualChassis {
 export interface VirtualChassisWritePayload {
   name: string
   domain?: string
+  stack_topology?: "ring" | "chain"
+  auto_connect_stack?: boolean
+  auto_connect_power?: boolean
   master_id?: string | null
   description?: string
   comments?: string
@@ -10343,7 +14354,8 @@ export interface SiteMarker {
   longitude: string
   label: string
   description: string
-  device: { id: string; name: string } | null
+  /** A device the reader may not view: `{id: null, name: "Hidden", hidden}`. */
+  device: { id: string | null; name: string; hidden?: true } | null
   /** Exactly one of a floor tile type or a device role - `kind` says which. */
   type: {
     id: string
@@ -10369,14 +14381,11 @@ export type FloorPlanLinkKind =
   | "device"
   | "powerpanel"
   | "powerfeed"
+  | "coolingsource"
   | "floorplan"
 
 export type FloorTileStatus =
-  | ""
-  | "active"
-  | "planned"
-  | "reserved"
-  | "decommissioning"
+  "" | "active" | "planned" | "reserved" | "decommissioning"
 
 export interface FloorPlanTile {
   id: string
@@ -10397,19 +14406,42 @@ export interface FloorPlanTile {
     name: string
     slug: string
     color: string
+    icon?: string
     is_patch_panel: boolean
     has_fov: boolean
   } | null
-  orientation: 0 | 90 | 180 | 270
+  /** Degrees: 0/90/180/270 on a grid plan, any whole degree 0-359 on a
+   * free plan. */
+  orientation: number
   label: string
   color: string
   status: FloorTileStatus
   link_kind: "" | FloorPlanLinkKind
   linked: {
     kind: FloorPlanLinkKind
-    id: string
+    /** Null, with `hidden`, when the reader may not view the object. */
+    id: string | null
     name: string
-    route: string
+    route?: string
+    /** An object the reader may not view: name "Hidden", no id, route,
+     * room or role. The tile keeps its place and can't be opened. */
+    hidden?: true
+    /** A device, rack or cabinet: the room it names. */
+    room?: FloorPlanRoomRef | null
+    /** A device, rack or cabinet: its role as it is now - a tile with no
+     * type of its own draws in its colour and icon. */
+    role?: { id: string; name: string; color: string; icon: string } | null
+    /** A device's own icon, else its type's ("" for neither, and for a
+     * rack or cabinet) - it wins over the tile's type and the role. */
+    icon?: string
+    /** A device's measured size - what "Fit to size" resizes to. */
+    size_mm?: FloorObjectSize | null
+    /** A device's, rack's or cabinet's type (the plan's filter). */
+    type?: { id: string; name: string } | null
+    /** A device's, rack's or cabinet's status. */
+    status?: { id: string; name: string; color: string } | null
+    /** A device's, rack's or cabinet's tags. */
+    tags?: { id: number; name: string; slug: string; color: string }[]
   } | null
   fov_deg: number | null
   fov_distance: number | null
@@ -10418,8 +14450,238 @@ export interface FloorPlanTile {
   fov_anchor: FovAnchor
   /** PTZ: coverage is a full 360° ring (radius = reach), not a cone. */
   fov_ptz: boolean
+  /** A device or rack tile drawn as its coloured box or as its photo. */
+  display?: FloorTileDisplay
+  /** Stacking order on a free plan. */
+  z?: number
+  /** The photo a device or rack tile can show; null without one. */
+  photo?: FloorTilePhoto | null
+  /** A riser: cables leave this floor through it for another. */
+  riser?: boolean
+  /** The riser on another floor this one pairs with. Hidden (no id) on a
+   * floor the reader may not view. */
+  riser_pair?: {
+    id: string | null
+    label: string
+    floor_plan: { id: string; name: string } | null
+    hidden?: true
+  } | null
+  /** The vertical run to the paired floor; blank works it out. */
+  riser_height_mm?: number | null
   created_at: string
   updated_at: string
+}
+
+/** A riser tile on another floor of the site -
+ * GET /api/floor-plans/<id>/risers/ */
+export interface FloorPlanRiserOption {
+  id: string
+  label: string
+  floor_plan: { id: string; name: string; stack: string }
+  /** The riser it pairs with now, or null. */
+  pair: string | null
+}
+
+/** One end of a cable in the schedule. */
+export interface CableScheduleEnd {
+  device: string | null
+  port: string | null
+  room: string | null
+  on_floor: boolean
+  hidden: boolean
+}
+
+export interface CableScheduleRow {
+  id: string
+  label: string
+  type: string
+  type_display: string
+  color: string
+  status: { name: string; color: string; text_color: string } | null
+  a: CableScheduleEnd[]
+  b: CableScheduleEnd[]
+  trays: string[]
+  /** The trays in order, and the riser it leaves the floor by. */
+  route: string
+  /** "stored": a documented route; "trays": tray membership only. */
+  route_source: "stored" | "trays" | ""
+  riser: { label: string; floor: string; vertical_m: number | null } | null
+  computed_m: number | null
+  length: number | null
+  length_unit: string
+  length_m: number | null
+  length_source: "computed" | "entered" | ""
+  notes: string
+  rooms: string[]
+}
+
+/** GET /api/floor-plans/<id>/cable-schedule/ */
+export interface CableSchedule {
+  group: "room" | "tray"
+  rows: CableScheduleRow[]
+  groups: { name: string; rows: string[] }[]
+  totals: {
+    type: string
+    label: string
+    count: number
+    metres: number
+    unmeasured: number
+  }[]
+  total: { count: number; metres: number; unmeasured: number }
+  hidden_count: number
+}
+
+/** A role or status in a floor-plan report's inventory. */
+export interface ReportBadge {
+  name: string
+  color: string
+  text_color: string
+}
+
+/** A rack, cabinet or device in a floor-plan report's inventory. */
+export interface ReportInventoryRow {
+  kind: "rack" | "cabinet" | "device"
+  id: string
+  name: string
+  /** The rack or cabinet a device is listed under. */
+  parent: string | null
+  role: ReportBadge | null
+  type: string
+  status: ReportBadge | null
+  /** A device's rack or cabinet (Hidden when the reader may not view it). */
+  holder: string
+  position: string
+  serial: string
+  asset_tag: string
+  room: string
+  level: string
+}
+
+/** `POST /api/floor-plans/{id}/export/report/tables/`. */
+export interface FloorPlanReportTables {
+  title: string
+  scope: string
+  levels: string[]
+  cables?: CableSchedule
+  inventory?: {
+    groups: { name: string; rows: ReportInventoryRow[] }[]
+    count: { racks: number; cabinets: number; devices: number }
+    hidden_count: number
+  }
+  ports?: {
+    rows: {
+      device: string
+      device_id: string
+      port: string
+      cable: string
+      cable_color: string
+      far: string
+    }[]
+    hidden_count: number
+    truncated: boolean
+  }
+}
+
+export type FloorTileDisplay = "icon" | "photo"
+
+export interface FloorTilePhoto {
+  url: string
+  /** Height / width; null when unknown. */
+  aspect: number | null
+  /** The object's own image, or its device type's front image. */
+  source: "device" | "rack" | "type"
+  /** The device's width (its own, else its type's), for a true-size
+   * photo. */
+  width_mm: number | null
+}
+
+/** A device's measured body size in mm - its own, else its type's; each
+ * axis null where unknown. */
+export interface FloorObjectSize {
+  width_mm: number | null
+  height_mm: number | null
+  depth_mm: number | null
+}
+
+export interface FloorPlanRoomRef {
+  id: string
+  name: string
+  code: string
+  color: string
+}
+
+/** GET /api/floor-plans/<id>/placeable/ - a candidate for the Place picker. */
+export interface FloorPlanPlaceable {
+  kind: "device" | "rack" | "cabinet"
+  id: string
+  name: string
+  /** 0: in the room or location near the pointer; 1: the floor's location;
+   * 2: the rest of the site. */
+  rank: 0 | 1 | 2
+  room: FloorPlanRoomRef | null
+  location: { id: string; name: string } | null
+  status: { id: string; name: string; color: string } | null
+  role: { id: string; name: string; color: string; icon?: string } | null
+  photo: FloorTilePhoto | null
+  /** A device's measured size; null without one (and for racks and
+   * cabinets). Optional for older payloads. */
+  size_mm?: FloorObjectSize | null
+  placed_count: number
+  placed_on: {
+    floor_plan: { id: string; name: string; stack: string }
+    tile_id: string
+    this_floor: boolean
+  }[]
+  /** On a plan made from the Site map: the device's GPS position in the
+   * plan's cells, when it is on the grid. */
+  gps_cell?: [number, number] | null
+}
+
+/** POST /api/floor-plans/<id>/assign-rooms/ - a placed object whose tile
+ * stands in another room's area. */
+export interface FloorPlanRoomMismatch {
+  kind: "device" | "rack" | "cabinet"
+  id: string
+  name: string
+  tile_id: string
+  room: FloorPlanRoomRef | null
+  area_room: FloorPlanRoomRef
+  can_change: boolean
+}
+
+/** A 409 from a save: a row changed (or deleted) elsewhere. A cable's
+ * stored route (`cable_path`) or its length (`cable`) carry the cable's id. */
+export interface FloorPlanConflict {
+  kind:
+    | "tile"
+    | "area"
+    | "label"
+    | "wall"
+    | "tray"
+    | "raised_floor"
+    | "cable_path"
+    | "cable"
+  id: string
+  /** The row as it is now; null when it was deleted. */
+  current:
+    | FloorPlanTile
+    | FloorPlanArea
+    | FloorPlanLabel
+    | FloorPlanWall
+    | FloorPlanTray
+    | RaisedFloorArea
+    | StoredCablePath
+    | CableLengthNow
+    | null
+  changed_by: string
+}
+
+/** A cable's length as it is now, in a `cable` conflict. */
+export interface CableLengthNow {
+  length: number | null
+  length_unit: string
+  length_source: "" | "computed"
+  version: string
 }
 
 export interface FloorPlanTileWritePayload {
@@ -10441,6 +14703,12 @@ export interface FloorPlanTileWritePayload {
   fov_direction?: number | null
   fov_anchor?: FovAnchor
   fov_ptz?: boolean
+  display?: FloorTileDisplay
+  z?: number
+  riser?: boolean
+  /** Omit to keep the pair as it is; null unpairs. */
+  riser_to_id?: string | null
+  riser_height_mm?: number | null
 }
 
 /** POST /api/floor-plans/<id>/tiles/bulk/ - one transaction, fresh list back. */
@@ -10453,26 +14721,376 @@ export interface FloorPlanTilesBulkPayload {
 export interface FloorPlan {
   id: string
   numid: number | null
+  /** The floor's name ("B1", "Ground", "2"). */
   name: string
-  location: LocationOption
+  /** Null on a site-wide floor. */
+  location: LocationOption | null
   site: SiteOption
+  /** The floor plan (stack) this is a floor of; `aligned` when its floors
+   * are levels of one building. */
+  stack: { id: string; name: string; aligned?: boolean } | null
+  /** Sort key inside the stack, lowest first. */
+  floor_order: number
+  /** Set elevation (mm); null on an aligned floor = computed. */
+  elevation_mm: number | null
+  /** The elevation in use: set, else computed on an aligned floor plan. */
+  elevation?: number | null
+  /** The slab under this floor (mm). */
+  slab_mm?: number
+  /** Offset against the aligned stack's frame: cells and degrees. */
+  align_dx?: number
+  align_dy?: number
+  align_rot?: number
   grid_width: number
   grid_height: number
   /** Physical size of one grid cell (mm) - default 600, a raised-floor tile. */
   cell_mm: number
+  /** "grid": tiles on whole cells at quarter turns; "free": any position,
+   * size and angle. Back to grid only through snap-all/. */
+  layout_mode: FloorPlanLayoutMode
   /** Room ceiling height (mm). */
   ceiling_mm: number
-  /** Relative /media/… URL for the blueprint under the grid, or null. */
+  /** Relative /media/… URL for the floor's own picture (the floor layer,
+   * over the base map), or null. */
   background_image: string | null
   background_opacity: number
-  /** View prefs (overlay mode, grid on/off…) - free schema. */
+  /** The floor layer (picture or CAD drawing) is drawn. */
+  background_shown?: boolean
+  /** The base layer: a Site map snapshot, shared by the levels of one
+   * building. */
+  base_map?: FloorPlanBaseMap | null
+  map_opacity?: number
+  /** Set by hand; null: shown except on a basement. */
+  map_shown?: boolean | null
+  /** Whether the base map is drawn. */
+  map_visible?: boolean
+  /** The floors a new frame in From site map grows, shrinks or moves
+   * together: this one and the levels of an aligned floor plan of the same
+   * grid and cell size. Null on a list. */
+  map_levels?: number | null
+  /** What is drawn on those floors, in whole cells: the smallest frame
+   * From site map may shrink to. Null when they are empty, and on a list. */
+  frame_extent?: { x: number; y: number; w: number; h: number } | null
+  /** View defaults (the Display menu's choices, the eyes…) - free schema,
+   * at most 64 KB. Change keys through `PATCH …/view-defaults/`. */
   state: Record<string, unknown>
   description: string
   tile_count: number
+  /** The plan's CAD drawing, when it has one (docs: floor-plans "CAD
+   * drawings"). The full record is GET …/drawing/. */
+  drawing: FloorPlanDrawingSummary | null
+  /** "view": a live view of a rectangle of another plan - it holds nothing,
+   * shows the source's objects there and edits them. */
+  kind?: FloorPlanKind
+  /** What the plan was snapshotted from; null for a plan made otherwise. */
+  snapshot?: FloorPlanSnapshotInfo | null
+  /** The box of the Site map the grid spans, for a plan made from it. */
+  geo?: FloorPlanGeo | null
   tags: Tag[]
   custom_fields: Record<string, unknown>
   created_at: string
   updated_at: string
+}
+
+export type FloorPlanKind = "plan" | "view"
+
+/** A floor's base map: a Site map snapshot under the floor drawing. */
+export interface FloorPlanBaseMap {
+  id: string
+  /** Relative /media/… URL. */
+  image: string | null
+  /** [south, west, north, east] in degrees. */
+  bbox: [number, number, number, number] | null
+  zoom: number | null
+  basemap: "map" | "sat"
+  attribution: string
+  captured_at: string | null
+  /** Floors drawing it (more than one on a building's levels); null in
+   * lists. */
+  floors: number | null
+}
+
+/** A plan's geo anchor: the Site map box its grid spans, linear in Web
+ * Mercator, and the map background rendered for it. */
+export interface FloorPlanGeo {
+  /** [south, west, north, east] in degrees. */
+  bbox: [number, number, number, number]
+  /** Metres per cell. */
+  mpc: number | null
+  zoom: number | null
+  /** The background's basemap; null when it is not a map render. */
+  basemap: "map" | "sat" | null
+  /** When the map background was rendered; null: no map background. */
+  captured_at: string | null
+  attribution: string
+}
+
+/** `POST /api/floor-plans/<id>/expand/` - the grown plan and what moved. */
+export interface FloorPlanExpanded extends FloorPlan {
+  expanded: {
+    left: number
+    top: number
+    right: number
+    bottom: number
+    moved: Record<string, number>
+    /** "rendered": the new render; "padded": the old image placed on a
+     * larger canvas; "none": no background. */
+    background: "rendered" | "padded" | "none"
+  }
+}
+
+/** `POST /api/floor-plans/<id>/import-outlines/` - an outline on offer. */
+export interface FloorPlanOutlineOffer {
+  id: string
+  label: string
+  location: { id: string; name: string } | null
+  color: string
+}
+
+/** A rectangle of a plan in whole cells. */
+export interface FloorPlanCrop {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export interface FloorPlanSnapshotInfo {
+  /** "view": a live view; "copy": an independent copy. */
+  kind: "view" | "copy"
+  /** Null when the source is gone or the reader may not view it. */
+  source: { id: string; name: string; stack: string } | null
+  /** In the source's cells. */
+  crop: FloorPlanCrop | null
+  at: string | null
+  /** A view's source grid, which its background image spans. */
+  source_grid?: { width: number; height: number }
+  /** A view made from a room, location or area: the area it follows (null
+   * otherwise or once the area is gone). */
+  area?: { id: string; name: string } | null
+  /** Cells around the area's box. */
+  margin?: number
+  /** The followed area's outline in the view's cells: outside it reads
+   * dimmed. */
+  mask?: [number, number][] | null
+}
+
+/** POST /api/floor-plans/<id>/snapshot/ - a dragged `crop`, or `area_id`
+ * (a room, location or area on the plan) with a `margin` in cells. */
+export interface FloorPlanSnapshotPayload {
+  name: string
+  crop?: FloorPlanCrop
+  area_id?: string
+  margin?: number
+  mode: "copy" | "view"
+  /** "plan": a floor plan of its own; "floor": a new floor of this one. */
+  target: "plan" | "floor"
+}
+
+/** GET /api/rooms/<id>/plan/ and /api/locations/<id>/plan/ - the part of a
+ * floor plan a room or location is drawn on. With no area, `areas` is empty
+ * and the rest null. */
+export interface FloorPlanRegion {
+  areas: FloorPlanRegionArea[]
+  area: string | null
+  /** The floor the picked area is on. */
+  floor_plan: FloorPlan | null
+  /** The area's box in whole cells of that floor, with the margin. */
+  crop: FloorPlanCrop | null
+  margin: number
+  /** The area's outline in the crop's cells. */
+  outline: [number, number][] | null
+  /** The rows inside the crop, in its cells. */
+  contents: FloorPlanContents | null
+}
+
+export interface FloorPlanRegionArea {
+  id: string
+  name: string
+  /** The linked room's or location's colour, else the area's own. */
+  color: string
+  floor_plan: {
+    id: string
+    name: string
+    stack: { id: string; name: string } | null
+  }
+}
+
+/** A snapshot or unlink answer: the plan, and what crossed the crop's edge
+ * and was copied whole. */
+export interface FloorPlanSnapshotResult extends FloorPlan {
+  crossing: { kind: "tile" | "area" | "label"; id: string; name: string }[]
+}
+
+export type FloorPlanLayoutMode = "grid" | "free"
+
+/** POST /api/floor-plans/<id>/snap-all/ - the tiles a free plan moves to go
+ * back onto the grid; `dry_run` changes nothing. */
+export interface FloorPlanSnapAllResult {
+  layout_mode: FloorPlanLayoutMode
+  moved: number
+  collisions: { id: string; name: string }[]
+  tiles?: FloorPlanTile[]
+}
+
+/** A floor as its floor plan lists it (the switcher's row). */
+export interface FloorPlanFloor {
+  id: string
+  numid: number | null
+  name: string
+  floor_order: number
+  location_id: string | null
+  kind?: FloorPlanKind
+  /** The plan a live view shows. */
+  view_of?: { id: string; name: string } | null
+  elevation_mm?: number | null
+  /** Set, else computed on an aligned floor plan; null otherwise. */
+  elevation?: number | null
+  ceiling_mm?: number
+  slab_mm?: number
+  grid_width?: number
+  grid_height?: number
+  cell_mm?: number
+  align_dx?: number
+  align_dy?: number
+  align_rot?: number
+}
+
+/** GET /api/floor-plan-stacks/ - a floor plan as users see it: a building or
+ * hall and its floors in order (docs: floor-plans "Floors"). */
+export interface FloorPlanStack {
+  id: string
+  name: string
+  description: string
+  /** Null for a site-wide floor plan (it spans the whole site). */
+  location: LocationOption | null
+  site: SiteOption
+  /** Its floors are levels of one building: one footprint, real heights. */
+  aligned?: boolean
+  floors: FloorPlanFloor[]
+  floor_count: number
+  /** The newest change to the floor plan or one of its floors. */
+  last_edited: string | null
+  tags: Tag[]
+  created_at: string
+  updated_at: string
+}
+
+export interface FloorPlanStackWritePayload {
+  name?: string
+  description?: string
+  /** Required on create unless location_id gives it; fixed afterwards. */
+  site_id?: string
+  /** Null: the whole site. */
+  location_id?: string | null
+  tag_ids?: number[]
+}
+
+export type FloorPlanDrawingStatus = "queued" | "ready" | "failed"
+
+export interface FloorPlanDrawingSummary {
+  id: string
+  status: FloorPlanDrawingStatus
+  source_kind: "dxf" | "dwg"
+  source_name: string
+  /** Same-origin /media/… URL of the sanitised SVG; null until ready. */
+  rendered_url: string | null
+  updated_at: string | null
+}
+
+export interface FloorPlanDrawingLayer {
+  name: string
+  /** "#rrggbb" */
+  color: string
+  on: boolean
+  frozen: boolean
+  entity_count: number
+  /** Entity counts per kind; kinds with no entities are left out. */
+  kinds: {
+    geometry?: number
+    hatch?: number
+    dimension?: number
+    text?: number
+  }
+}
+
+export interface FloorPlanDrawingPlacement {
+  x_mm: number
+  y_mm: number
+  rotation: 0 | 90 | 180 | 270
+  /** 0-100 */
+  opacity: number
+  hidden_layers: string[]
+  hide_text: boolean
+}
+
+/** GET /api/floor-plans/<id>/drawing/ */
+export interface FloorPlanDrawing extends FloorPlanDrawingSummary {
+  /** The part of the file a snapshot renders (drawing units); null for a
+   * whole drawing. */
+  clip?: { min_x: number; min_y: number; max_x: number; max_y: number } | null
+  /** On a live view: the plan whose drawing this is. */
+  view_of?: { id: string; name: string }
+  error: string
+  source_bytes: number
+  source_url: string | null
+  rendered_bytes: number
+  rendered_elements: number
+  simplified: string[]
+  skipped: { external?: number; infinite?: number }
+  units: string
+  units_mm_per_unit: number | null
+  /** The units an editor says the drawing is in; null trusts the file.
+   * POST/DELETE …/drawing/units/. */
+  units_override: "mm" | "cm" | "m" | "in" | "ft" | null
+  calibration: {
+    a: [number, number]
+    b: [number, number]
+    distance_mm: number
+    mm_per_unit: number
+  } | null
+  /** The scale in effect. */
+  mm_per_unit: number
+  scale_source: "units" | "calibration" | "override" | "assumed"
+  extents: { min_x: number; min_y: number; max_x: number; max_y: number } | null
+  size: { width: number; height: number }
+  size_mm: { width: number; height: number }
+  layers: FloorPlanDrawingLayer[]
+  placement: Partial<FloorPlanDrawingPlacement>
+  bounds_mm: { x: number; y: number; width: number; height: number }
+  transform_mm: string
+  fit: {
+    grid_width: number
+    grid_height: number
+    fits: boolean
+    min_cell_mm: number
+  } | null
+  processed_at: string | null
+  created_at: string | null
+}
+
+/** GET /api/floor-plans/drawing-support/ */
+export interface FloorPlanDrawingSupport {
+  dxf: boolean
+  dwg: boolean
+  converter: string | null
+  /** Why DWG is refused; empty when it is taken. */
+  message: string
+  max_upload_bytes: number
+}
+
+/** POST/GET /api/floor-plans/<id>/drawing/render/ - a server render with
+ * layers left out, for drawings too large to toggle in the browser. */
+export interface FloorPlanDrawingRender {
+  key: string
+  status: "queued" | "ready" | "failed"
+  error: string
+  url: string | null
+  bytes: number
+  elements: number
+  simplified: string[]
+  hidden_layers: string[]
+  hide_text: boolean
 }
 
 /** A compact cable, as attached to a tray. */
@@ -10501,18 +15119,26 @@ export interface FloorPlanTray {
   /** Height above finished floor (mm, negative = underfloor). Null derives
    * from level: overhead → ceiling−300, underfloor → −300, floor → 0. */
   elevation_mm: number | null
+  /** How many cables the run holds; null when no limit is known. */
+  capacity?: number | null
   description: string
+  /** The cables in it the reader may view. */
   cables: TrayCableMini[]
+  /** Cables in it the reader may not view. */
+  hidden_cable_count: number
   created_at: string
   updated_at: string
 }
 
 export interface RaisedFloorArea {
   id: string
+  /** The whole cells it covers; a polygon's are set from its points. */
   x: number
   y: number
   width: number
   height: number
+  /** A polygon outline in cell units; empty for the rectangle above. */
+  points: [number, number][]
   /** Void depth under the finished floor (mm). */
   plenum_mm: number
   label: string
@@ -10527,6 +15153,7 @@ export interface RaisedFloorAreaWritePayload {
   y?: number
   width?: number
   height?: number
+  points?: [number, number][]
   plenum_mm?: number
   label?: string
   color?: string
@@ -10539,19 +15166,378 @@ export interface FloorPlanWallOpening {
   from: number
   to: number
   height_mm: number | null
+  /** A door's leaf: hinged at the span's start or end, swinging to the
+   * left or the right of the segment's direction. Neither: a plain
+   * opening. */
+  hinge?: "start" | "end"
+  side?: "left" | "right"
 }
 
 export interface FloorPlanWall {
   id: string
   label: string
-  /** [[x, y], …] in cell units, snapped to 0.5 steps (the tray lattice). */
+  /** [[x, y], …] in cell units, to 0.001 cell: on the half-cell lattice
+   * when drawn by hand, exactly on the outline when made from an area. */
   points: [number, number][]
   /** null = full height (the plan's ceiling). */
   height_mm: number | null
+  /** null = the standard 100 mm. */
+  thickness_mm?: number | null
   color: string
   openings: FloorPlanWallOpening[]
+  /** An outer wall: copied to new levels, outlines the 3D slab. */
+  exterior?: boolean
+  /** The area the wall was made from, while linked to it: the wall moves
+   * with the area, and a reshape offers to rebuild it. */
+  source_area?: string | null
   created_at: string
   updated_at: string
+}
+
+export type FloorPlanAreaBorder = "solid" | "dashed" | "none"
+
+/** How an area type fills its areas. */
+export type AreaPattern = "solid" | "hatched" | "crosshatched" | "dotted"
+
+/** An area type - the editable catalog of what a plain floor-plan area is
+ * (Parking, Fence, Road, Gate…), with its colour, fill pattern and icon.
+ * Nothing is seeded. */
+export interface AreaType {
+  id: string
+  numid: number | null
+  name: string
+  slug: string
+  /** #rrggbb or "" for none. */
+  color: string
+  pattern: AreaPattern
+  /** Lucide icon name, or "". */
+  icon: string
+  description: string
+  area_count: number
+  created_at: string
+  updated_at: string
+}
+
+/** A sensitivity label - the editable catalog PDF reports are marked with
+ * (Public, Internal, Confidential…), coloured like a status, with an
+ * optional Lucide icon. `is_default`: new reports start with it. */
+export interface SensitivityLabel {
+  id: string
+  numid: number | null
+  name: string
+  slug: string
+  /** #rrggbb or "" for none. */
+  color: string
+  text_color: string
+  /** Lucide icon name, or "". */
+  icon: string
+  description: string
+  weight: number
+  is_default: boolean
+  permissions?: ObjectPerms
+  created_at: string
+  updated_at: string
+}
+
+/** `?picker=1` on /api/sensitivity-labels/. */
+export type SensitivityLabelRef = Pick<
+  SensitivityLabel,
+  | "id"
+  | "numid"
+  | "name"
+  | "slug"
+  | "color"
+  | "text_color"
+  | "icon"
+  | "is_default"
+>
+
+export interface SensitivityLabelWritePayload {
+  name: string
+  slug?: string
+  color?: string
+  icon?: string
+  description?: string
+  weight?: number
+  is_default?: boolean
+}
+
+/** How an area names its type (and `?picker=1` on /api/area-types/). */
+export interface AreaTypeRef {
+  id: string
+  name: string
+  color: string
+  pattern: AreaPattern
+  icon: string
+}
+
+export interface AreaTypeWritePayload {
+  name: string
+  slug?: string
+  color?: string
+  pattern?: AreaPattern
+  icon?: string
+  description?: string
+}
+
+/** The floor plan a click on an area, label or Site map outline opens
+ * (docs: floor-plans "Opens links"). */
+export interface FloorPlanOpensRef {
+  id: string
+  name: string
+  stack_name: string | null
+  kind: "plan" | "view"
+  /** Whether the reader may change it - a Back button needs it. */
+  can_change: boolean
+}
+
+/** The label a Back button keeps on the plan its shape opens. */
+export interface FloorPlanBackLabelRef {
+  id: string
+  floor_plan_id: string
+  floor_plan_name: string
+  text: string
+}
+
+/** What an area or label opens: absent from older payloads. */
+export interface FloorPlanOpensFields {
+  opens?: FloorPlanOpensRef | null
+  /** It opens a plan the reader may not view. */
+  opens_hidden?: boolean
+  back_label?: FloorPlanBackLabelRef | null
+}
+
+/** A room, a location or a plain area drawn on a floor: a rotated rectangle
+ * or a polygon, under the tiles (docs: floor-plans "Rooms, areas and
+ * labels"). Coordinates are cell units. */
+export interface FloorPlanArea extends FloorPlanOpensFields {
+  id: string
+  shape: "rect" | "polygon"
+  /** The rectangle (polygon: its bounding box, read-only). */
+  x: number
+  y: number
+  width: number
+  height: number
+  /** Degrees about the rectangle's centre; 0 for a polygon. */
+  rotation: number
+  /** [[x, y], …] - a polygon's outline; [] for a rectangle. */
+  points: [number, number][]
+  room: { id: string; name: string; code: string; color: string } | null
+  location: { id: string; name: string; color: string } | null
+  /** What a plain area is (never set while a room or location is linked):
+   * its colour, fill pattern and icon. Absent from older payloads. */
+  area_type?: AreaTypeRef | null
+  /** Overrides the linked object's name. */
+  label: string
+  /** Blank: the room's or location's colour, else the type's. */
+  color: string
+  fill_opacity: number
+  border: FloorPlanAreaBorder
+  show_name: boolean
+  /** How the name is drawn, over the plan's default (`state.area_names`);
+   * a key left out inherits. Absent from older payloads. */
+  name_style?: AreaNameStyle
+  z: number
+  locked: boolean
+  created_at: string
+  updated_at: string
+}
+
+/** Where an area's name sits in its box (inside its walls). */
+export type AreaNamePosition =
+  | "top-left"
+  | "top"
+  | "top-right"
+  | "left"
+  | "center"
+  | "right"
+  | "bottom-left"
+  | "bottom"
+  | "bottom-right"
+
+/** An area name's look: each key optional, one left out inherits. `color`
+ * "" is Auto (the theme-aware ink). */
+export interface AreaNameStyle {
+  position?: AreaNamePosition
+  size?: "s" | "m" | "l"
+  color?: string
+  plate?: boolean
+}
+
+export interface FloorPlanAreaWritePayload {
+  floor_plan_id?: string
+  /** `bulk/` create only: the draft's id for the area, which a wall saved
+   * with it may name as its `source_area_id`. */
+  key?: string
+  shape?: FloorPlanArea["shape"]
+  x?: number
+  y?: number
+  width?: number
+  height?: number
+  rotation?: number
+  points?: [number, number][]
+  room_id?: string | null
+  location_id?: string | null
+  area_type_id?: string | null
+  opens_id?: string | null
+  label?: string
+  color?: string
+  fill_opacity?: number
+  border?: FloorPlanAreaBorder
+  show_name?: boolean
+  name_style?: AreaNameStyle
+  z?: number
+  locked?: boolean
+}
+
+/** The palette a label's colour comes from; "" is the theme's ink. */
+export type FloorPlanLabelColor =
+  "" | "muted" | "red" | "amber" | "green" | "blue" | "violet"
+
+/** Free text on a floor ("North side", "Loading dock"). Its size is the
+ * text's height on the floor in millimetres, so it scales with the plan. */
+export interface FloorPlanLabel extends FloorPlanOpensFields {
+  id: string
+  text: string
+  x: number
+  y: number
+  /** null: sized to the text. */
+  width: number | null
+  height: number | null
+  rotation: number
+  font_mm: number
+  weight: "normal" | "bold"
+  align: "left" | "center" | "right"
+  color: FloorPlanLabelColor
+  /** An opaque chip behind the text, so it reads over lines. */
+  plate: boolean
+  /** The plate's fill from the same palette; "" = the background. Absent
+   * from older payloads. */
+  plate_color?: FloorPlanLabelColor
+  /** A back label: the id of the area or label whose Back button made it. */
+  pair_id?: string | null
+  z: number
+  locked: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface FloorPlanLabelWritePayload {
+  floor_plan_id?: string
+  text?: string
+  x?: number
+  y?: number
+  width?: number | null
+  height?: number | null
+  rotation?: number
+  font_mm?: number
+  weight?: FloorPlanLabel["weight"]
+  align?: FloorPlanLabel["align"]
+  color?: FloorPlanLabelColor
+  plate?: boolean
+  plate_color?: FloorPlanLabelColor
+  opens_id?: string | null
+  z?: number
+  locked?: boolean
+}
+
+interface BulkPart<T> {
+  create?: T[]
+  /** `version`: the row's updated_at the edit is based on - a 409 when it
+   * changed since. */
+  update?: (T & { id: string; version?: string })[]
+  delete?: (string | { id: string; version?: string })[]
+}
+
+/** POST /api/floor-plans/<id>/bulk/ - tiles, areas, labels, walls, raised
+ * floors and trays in one transaction; the fresh lists come back. */
+export interface FloorPlanBulkPayload {
+  tiles?: BulkPart<FloorPlanTileWritePayload>
+  areas?: BulkPart<FloorPlanAreaWritePayload>
+  labels?: BulkPart<FloorPlanLabelWritePayload>
+  walls?: BulkPart<FloorPlanWallWritePayload>
+  raised_floors?: BulkPart<RaisedFloorAreaWritePayload>
+  cable_paths?: {
+    upsert?: CablePathUpsert[]
+    delete?: (string | { cable: string; version?: string })[]
+  }
+  /** New cables (Connect to…), made before the routes, in a planned
+   * status; all or nothing. */
+  cables?: { create: BulkCableCreate[] }
+  /** New trays - runs kept from "After placing". `key` is the draft's id
+   * for one, which `tray_order` of the paths saved with it may name. A
+   * tray with no name is called "Run N". */
+  trays?: {
+    create?: BulkTrayCreate[]
+    /** A tray update writes its cables only when it carries `cable_ids`. */
+    update?: (FloorPlanTrayWritePayload & { id: string; version?: string })[]
+    delete?: (string | { id: string; version?: string })[]
+  }
+}
+
+export interface BulkTrayCreate {
+  key: string
+  points: [number, number][]
+  level?: TrayLevel
+  elevation_mm?: number | null
+  name?: string
+  kind?: string
+  color?: string
+  capacity?: number | null
+  description?: string
+  cable_ids?: string[]
+}
+
+/** A cable's route to store: routed on the server when `legs` is left out,
+ * else the legs given (measured on the server). `write_length` fills a
+ * blank or computed length; `replace_length` also one a person entered. */
+export interface CablePathUpsert {
+  cable: string
+  kind?: StoredCablePath["kind"]
+  /** A manual leg may carry the height it runs at (a suggested run left
+   * as the cable's own path), for its drops. */
+  legs?: { points: [number, number][]; elevation_mm?: number }[]
+  tray_order?: string[]
+  /** The stored path's version the route is based on. */
+  version?: string
+  write_length?: boolean
+  replace_length?: boolean
+  /** The cable's updated_at the length write is based on. */
+  cable_version?: string
+  /** A riser tile of this plan: the cable is routed between floors through
+   * it (and the riser it pairs with), on the server; `legs` are not sent. */
+  riser?: string
+}
+
+export interface FloorPlanBulkResult {
+  tiles: FloorPlanTile[]
+  areas: FloorPlanArea[]
+  labels: FloorPlanLabel[]
+  /** The cable paths the save wrote. */
+  cable_paths?: StoredCablePath[]
+  /** The trays the save made, by the key each was sent with. */
+  trays?: { key: string; id: string }[]
+  /** The cables the save made, by the key each was sent with. */
+  cables?: { key: string; id: string }[]
+  walls?: FloorPlanWall[]
+  raised_floors?: RaisedFloorArea[]
+  /** The plan's trays afterwards. */
+  tray_rows?: FloorPlanTray[]
+}
+
+/** GET /api/floor-plans/{id}/contents/ - everything drawn on a plan in one
+ * read, every row (no pagination), each kind as its own list returns it. */
+export interface FloorPlanContents {
+  /** Newest updated_at across the rows; null for an empty plan. */
+  version: string | null
+  tiles: FloorPlanTile[]
+  trays: FloorPlanTray[]
+  walls: FloorPlanWall[]
+  raised_floors: RaisedFloorArea[]
+  areas: FloorPlanArea[]
+  labels: FloorPlanLabel[]
+  /** The stored cable routes (documented), each with its `cable`. */
+  cable_paths?: (StoredCablePath & { cable: string })[]
 }
 
 export interface FloorPlanWallWritePayload {
@@ -10559,8 +15545,12 @@ export interface FloorPlanWallWritePayload {
   label?: string
   points?: [number, number][]
   height_mm?: number | null
+  thickness_mm?: number | null
   color?: string
   openings?: FloorPlanWallOpening[]
+  /** An area of the same plan - in a `bulk/` save also the draft key of an
+   * area created in it. null unlinks. */
+  source_area_id?: string | null
 }
 
 export interface FloorPlanTrayWritePayload {
@@ -10571,8 +15561,86 @@ export interface FloorPlanTrayWritePayload {
   points?: [number, number][]
   level?: TrayLevel
   elevation_mm?: number | null
+  capacity?: number | null
   description?: string
   cable_ids?: string[]
+}
+
+/** A building (or any location) outlined on the Site map. */
+export interface SiteMapOutline {
+  id: string
+  site_id: string
+  location_id: string | null
+  location: {
+    id: string
+    name: string
+    code: string
+    /** What the location is drawn with: its own colour, else its type's. */
+    color: string
+    icon: string
+    location_type: LocationTypeRef | null
+  } | null
+  /** [[lat, lng], …], 3 to 500 points, never closed. */
+  points: [number, number][]
+  label: string
+  color: string
+  z: number
+  locked: boolean
+  /** The label drawn: its own, else the location's code, else its name. */
+  display_label: string
+  /** The colour drawn: its own, else the type's, else the location's; "" =
+   * neutral. */
+  display_color: string
+  /** The floor plan Open floor plan opens, in place of the location's. */
+  opens?: FloorPlanOpensRef | null
+  opens_hidden?: boolean
+  created_at: string
+  updated_at: string
+}
+
+/** `POST /api/floor-plans/from-map/` - the new site-wide floor, with how
+ * many outlines became areas and the labels of those that could not. */
+export interface FloorPlanFromMap extends FloorPlan {
+  areas_created: number
+  outlines_skipped: string[]
+}
+
+export interface SiteMapOutlineWritePayload {
+  site_id?: string
+  location_id?: string | null
+  points?: [number, number][]
+  label?: string
+  color?: string
+  z?: number
+  locked?: boolean
+  opens_id?: string | null
+}
+
+/** `GET /api/site-map-outlines/<id>/drilldown/` - what is inside it. */
+export interface SiteMapOutlineDrilldown {
+  id: string
+  display_label: string
+  display_color: string
+  site: { id: string; name: string }
+  location: SiteMapOutline["location"]
+  /** In the location and under it, as far as the reader may view; null for
+   * an outline with no location. */
+  counts: {
+    locations: number
+    rooms: number
+    racks: number
+    devices: number
+  } | null
+  floor_plans: {
+    id: string
+    name: string
+    location: { id: string; name: string } | null
+    site_wide: boolean
+    floor_count: number
+    first_floor_id: string | null
+  }[]
+  /** The floor "Open floor plan" opens. */
+  open_floor_id: string | null
 }
 
 /** A geographic cable run on the site map - the outside-plant tray. */
@@ -10635,15 +15703,575 @@ export interface FloorPlanCablePath {
   label: string
   color: string
   type: string
+  /** The type's display name ("Cat6"), "" without a type. */
+  type_display?: string
+  /** The cable's status, with whether it means planned work. */
+  status?: (StatusMini & { is_planned: boolean }) | null
+  /** The stored length, in `length_unit`; null when none is recorded. */
+  length?: number | null
+  length_unit?: string
+  /** Where the length came from: "" a person entered it, "computed" a
+   * floor-plan route worked it out. */
+  length_source?: "" | "computed"
+  /** The cable's stored route on this plan (documented), or null. */
+  path?: StoredCablePath | null
+  /** Each end tile's top above the floor (mm): a rack's height, else 0 -
+   * the drop term of the route length the plan works out. */
+  a_top_mm?: number
+  b_top_mm?: number
   /** Tile ids at each end (device tile, else the device's rack tile). */
   a_tiles: string[]
   b_tiles: string[]
   /** Endpoint device + port name per termination - lets the 3D room anchor
    * the run to the exact photo-port quad. */
-  a_points: { device: string; port: string }[]
-  b_points: { device: string; port: string }[]
+  a_points: FloorPlanCableEnd[]
+  b_points: FloorPlanCableEnd[]
+  /** The ends on no tile of this plan (older servers leave them out). */
+  a_far?: FloorPlanCableFar[]
+  b_far?: FloorPlanCableFar[]
   tray_ids: string[]
 }
+
+/** An end of a plan's cable on no tile of the plan: the device and port,
+ * the floor of the plan's stack it stands on, and what to place to bring
+ * it here when it is on the plan's site - or, Hidden (#453), nothing. */
+export type FloorPlanCableFar =
+  | {
+      device: string
+      port: string
+      device_name?: string
+      hidden?: undefined
+      floor_plan?: { id: string; name: string } | null
+      place?: { kind: "device" | "rack" | "cabinet"; id: string } | null
+    }
+  | { device: null; port: null; hidden: true }
+
+/** A device as a floor plan panel names it: what it is and where it stands. */
+export interface FloorPlanPanelDevice {
+  id: string
+  name: string
+  role: { id: string; name: string; color: string } | null
+  status: StatusMini | null
+  site: { id: string; name: string } | null
+  location: { id: string; name: string } | null
+  rack: { id: string; name: string } | null
+  cabinet: { id: string; name: string } | null
+  position: number | null
+  face: string
+  u_height: number | null
+}
+
+/** One end of a cable in the cable panel - Hidden (#453) names nothing. */
+export type FloorPlanCablePanelEnd =
+  | { hidden: true; device?: undefined; port?: undefined }
+  | {
+      hidden?: undefined
+      device: FloorPlanPanelDevice | null
+      port:
+        | ({
+            kind: string
+            id: string
+            name: string
+            label: string
+            type: string
+            type_display: string
+            description: string
+          } & Partial<{
+            speed: string
+            enabled: boolean
+            mode: string
+            mac_address: string
+            vlan: {
+              id: string
+              vlan_id: number
+              name: string
+              color: string
+            } | null
+            ip_addresses: { id: string; ip_address: string }[]
+            tagged_vlan_count: number
+            lag: { id: string; name: string } | null
+            /** From the device's last SNMP poll; null when never polled. */
+            observed: {
+              oper_status: string
+              admin_status: string
+              speed_mbps: string
+            } | null
+          }>)
+        | null
+    }
+
+/** GET /api/floor-plans/{id}/cable-panel/{cable}/ */
+export interface FloorPlanCablePanel {
+  id: string
+  numid: number | null
+  label: string
+  /** The cable's display name ("Cable #12" without a label). */
+  name: string
+  type: string
+  type_display: string
+  color: string
+  status: StatusMini | null
+  length: number | null
+  length_unit: string
+  length_source: "" | "computed"
+  description: string
+  ends: { A: FloorPlanCablePanelEnd[]; B: FloorPlanCablePanelEnd[] }
+}
+
+export interface FloorPlanPanelCheck {
+  id: string
+  name: string
+  kind: string
+  status: CheckStatus
+  ip: string
+  last_checked: string | null
+  since: string | null
+  latency_ms: number | null
+}
+
+/** One entry of a detail panel's layout: a section heading or a field
+ * (a built-in key, a computed block, or `cf:<key>`). */
+export type PanelLayoutItem = { section: string } | { field: string }
+
+export type PanelObjectKind = "device" | "rack" | "cabinet"
+
+export type PanelLayoutScope =
+  | "default"
+  | "device_type"
+  | "device_role"
+  | "profile"
+  | "rack_type"
+  | "rack_role"
+  | "cabinet_type"
+  | "cabinet_role"
+
+/** The layout a panel was drawn with (`id` null: the built-in default). */
+export interface PanelLayoutResolved {
+  id: string | null
+  scope: PanelLayoutScope | "preview"
+  scope_id: string | null
+  scope_name: string
+  items: PanelLayoutItem[]
+  /** The fields a 2D plan callout adds under the name (at most 3). */
+  callout?: string[]
+}
+
+/** /api/panel-layouts/ - a tenant's saved layout. */
+export interface PanelLayoutRow {
+  id: string
+  object_kind: PanelObjectKind
+  scope: PanelLayoutScope
+  scope_id: string | null
+  scope_name: string
+  items: PanelLayoutItem[]
+  /** The fields a 2D plan callout adds under the name (at most 3). */
+  callout: string[]
+  updated_at: string
+}
+
+/** /api/panel-layouts/catalog/ */
+export type PanelLayoutCatalog = Record<
+  PanelObjectKind,
+  {
+    fields: { key: string; label: string; computed: boolean }[]
+    scopes: PanelLayoutScope[]
+    default: PanelLayoutItem[]
+    cf_model: string
+    /** The attributes a callout may show (and any `cf:<key>`). */
+    callout_fields: string[]
+    callout_max: number
+  }
+>
+
+export interface PanelCustomFieldValue {
+  key: string
+  label: string
+  type: string
+  value: string
+}
+
+type PanelRef = { id: string; name: string }
+type PanelTag = { id: number; name: string; color: string }
+
+/** A rack's or cabinet's device, as its panel lists it. */
+export type PanelContentDevice = Omit<
+  FloorPlanPanelDevice,
+  "site" | "location" | "rack" | "cabinet"
+> & {
+  device_type: string
+  rail: string
+  rail_offset_mm: number | null
+  check: CheckStatus | null
+}
+
+interface PanelCommon {
+  hidden?: undefined
+  layout: PanelLayoutResolved
+  custom_fields: PanelCustomFieldValue[]
+}
+
+export interface DeviceTilePanel extends PanelCommon {
+  kind: "device"
+  device: FloorPlanPanelDevice & {
+    numid: number | null
+    device_type: { id: string; model: string; manufacturer: string } | null
+    platform: PanelRef | null
+    serial_number: string
+    asset_tag: string
+    primary_ip: { id: string; ip_address: string; dns_name: string } | null
+    secondary_ip: { id: string; ip_address: string; dns_name: string } | null
+    oob_ip: { id: string; ip_address: string; dns_name: string } | null
+    tenant: PanelRef | null
+    description: string
+    software_version: string
+    tags: PanelTag[]
+    profiles: { id: string; name: string; color: string }[]
+  }
+  /** Present only when the layout asks for it. */
+  monitoring?: {
+    status: CheckStatus | null
+    counts: Partial<Record<CheckStatus, number>>
+    checks: FloorPlanPanelCheck[]
+  }
+  ports?: {
+    total: number
+    connected: number
+    free: number
+    disabled: number
+    observed: boolean
+    up: number | null
+    down: number | null
+  }
+  ips?: {
+    id: string
+    ip_address: string
+    dns_name: string
+    interface: string
+  }[]
+  /** The preview block: the type's photos, else the model the room draws.
+   * Present only when the layout asks for it. */
+  preview?: {
+    front_image: string | null
+    rear_image: string | null
+    model: Model3DEffective | null
+    model_ports: ModelPortsDoc | null
+    width_mm: number | null
+    height_mm: number | null
+    depth_mm: number | null
+  }
+}
+
+export interface RackTilePanel extends PanelCommon {
+  kind: "rack"
+  rack: {
+    id: string
+    numid: number | null
+    name: string
+    facility_id: string
+    role: { id: string; name: string; color: string } | null
+    status: StatusMini | null
+    site: PanelRef | null
+    location: PanelRef | null
+    rack_type: PanelRef | null
+    u_height: number
+    tenant: PanelRef | null
+    description: string
+    tags: PanelTag[]
+  }
+  monitoring: { status: CheckStatus | null }
+  devices: PanelContentDevice[]
+  used_units: number
+  hidden_count: number
+}
+
+export interface CabinetTilePanel extends PanelCommon {
+  kind: "cabinet"
+  cabinet: {
+    id: string
+    numid: number | null
+    name: string
+    facility_id: string
+    role: { id: string; name: string; color: string } | null
+    status: StatusMini | null
+    site: PanelRef | null
+    location: PanelRef | null
+    cabinet_type: PanelRef | null
+    /** Outer width × height × depth (mm), when all are known. */
+    size_mm: [number, number, number] | null
+    tenant: PanelRef | null
+    description: string
+    tags: PanelTag[]
+  }
+  monitoring: { status: CheckStatus | null }
+  devices: PanelContentDevice[]
+  hidden_count: number
+}
+
+/** GET /api/floor-plans/{id}/tile-panel/{tile}/ (and the settings
+ * preview). */
+export type FloorPlanTilePanel =
+  | { kind: PanelObjectKind; hidden: true; empty?: undefined }
+  | DeviceTilePanel
+  | RackTilePanel
+  | CabinetTilePanel
+
+/** Where one leg of a stored route starts or ends: the tile it was routed
+ * from and that tile's centre then (cells). */
+export interface CablePathAnchor {
+  /** "R": a riser the route leaves the floor by. */
+  end: "A" | "B" | "R"
+  tile: string
+  device: string | null
+  at: [number, number]
+  riser?: true
+}
+
+/** The riser a route between floors leaves this floor by. A stored path
+ * names only its tile and the vertical run; a preview names the pair. */
+export interface CablePathRiser {
+  tile: string
+  riser_mm: number
+  label?: string
+  pair?: string
+  pair_label?: string
+  floor_plan?: { id: string; name: string }
+}
+
+/** One leg of a stored route - one per far tile (a breakout has several). */
+export interface CablePathLeg {
+  from: CablePathAnchor
+  to: CablePathAnchor
+  /** The centreline, A to B, in cells. */
+  points: [number, number][]
+  /** The trays it rides, in travel order. */
+  trays: {
+    id: string
+    entry: [number, number]
+    exit: [number, number]
+    elevation_mm: number
+  }[]
+  /** Free points of a hand-drawn run. */
+  waypoints: [number, number][]
+  /** The height (mm) a run with no tray keeps - a suggested run left as
+   * the cable's own path. */
+  elevation_mm?: number
+}
+
+/** A cable's route on a plan, stored (documented) or computed (a preview,
+ * without id/version). Lengths in millimetres. */
+export interface StoredCablePath {
+  id?: string
+  kind: "trays" | "manual" | "direct"
+  /** A route between floors: this floor's part, to its riser; the
+   * lengths are the whole cable's. */
+  riser?: CablePathRiser | null
+  legs: CablePathLeg[]
+  tray_order: string[]
+  run_mm: number
+  drop_a_mm: number
+  drop_b_mm: number
+  /** Level changes and service loops. */
+  extra_mm: number
+  slack_mm: number
+  /** The total, by the tenant's length rules. */
+  length_mm: number
+  computed_at?: string | null
+  /** Out of date: an end's tile moved, or a tray it rides changed. */
+  stale?: boolean
+  version?: string | null
+}
+
+/** One cable in a route preview - POST /api/floor-plans/<id>/cable-plan/ */
+export interface CablePlanRow {
+  id: string
+  label: string
+  length: number | null
+  length_unit: string
+  length_source: "" | "computed"
+  can_change: boolean
+  /** The stored route, if any. */
+  path: StoredCablePath | null
+  /** The computed route; null with `reason` when there is none. */
+  route: StoredCablePath | null
+  reason: string
+  reachable?: boolean
+  /** Computed minus stored length (mm), null without a stored length. */
+  delta_mm: number | null
+  /** A save would fill the length without being asked to replace it. */
+  write_length: boolean
+  /** How `route` goes: through trays, along a suggested run, or direct. */
+  via?: CablePlanVia | null
+  /** The suggested runs (`CablePlanSuggestion.key`) the route uses. */
+  suggestions?: string[]
+  /** The cable's updated_at, for a length write's conflict check. */
+  cable_version?: string | null
+  /** With `objects`: the other end - the device and port, or Hidden. */
+  far?: { hidden: boolean; device_name: string | null; port: string | null }[]
+  /** With `objects`: the other end is not on this floor (not routed). */
+  off_floor?: boolean
+  /** It leaves the floor and is not routed: the nearest riser it would
+   * leave by. */
+  via_riser?: string
+}
+
+export type CablePlanVia = "trays" | "suggest" | "direct" | "riser"
+
+/** A run suggested where no tray joins a cable's ends. */
+export interface CablePlanSuggestion {
+  key: string
+  level: TrayLevel
+  elevation_mm: number
+  /** The whole run, tile centre to tile centre. */
+  points: [number, number][]
+  /** The part a new tray takes; null when nothing new is needed. */
+  run: [number, number][] | null
+  cable_ids: string[]
+}
+
+export interface CablePlanPreview {
+  cables: CablePlanRow[]
+  /** Runs suggested for cables no tray path serves (`suggest_runs`). */
+  suggestions?: CablePlanSuggestion[]
+  truncated: boolean
+  hidden_count: number
+  cell_mm: number
+  /** The CAD drawing's scale source; "assumed" when it was never set. */
+  scale_source: string | null
+}
+
+/** POST /api/floor-plans/<id>/cable-plan/ - what to preview, against the
+ * unsaved draft. */
+export interface CablePlanRequest {
+  cable_ids?: string[]
+  /** What was just placed: its cables to objects on this floor. */
+  objects?: { kind: "device" | "rack" | "cabinet"; id: string }[]
+  positions?: Record<
+    string,
+    { x: number; y: number; width?: number; height?: number }
+  >
+  new_tiles?: {
+    id: string
+    x: number
+    y: number
+    width: number
+    height: number
+    link_kind: string
+    link_id: string
+  }[]
+  removed_tiles?: string[]
+  /** Saved trays the draft deletes. */
+  removed_trays?: string[]
+  /** Trays as the draft has them: new ones, and saved ones (by their id)
+   * reshaped. */
+  draft_trays?: {
+    id: string
+    points: [number, number][]
+    level: TrayLevel
+    elevation_mm?: number | null
+  }[]
+  choices?: Record<string, { via: "auto" | CablePlanVia; tray_ids?: string[] }>
+  suggest_runs?: boolean
+  keep_runs?: boolean
+  run_level?: "overhead" | "underfloor"
+}
+
+/** What kind of cable Connect to… plans: network (interfaces and panel
+ * ports), console or power. */
+export type ConnectFamily = "data" | "console" | "power"
+
+/** A port as Connect to… pairs it. `media` is "" when the type does not
+ * say; `cage` is an empty transceiver cage. */
+export interface ConnectPort {
+  kind: string
+  id: string
+  name: string
+  device: string
+  device_name: string
+  type: string
+  media: "" | "copper" | "fibre" | "dac" | "cage"
+  connector: string
+  speed_mbps: number | null
+  uplink: boolean
+  mgmt_only: boolean
+  poe_mode: string
+}
+
+/** A port pair - a new cable - in a Connect to… preview. */
+export interface ConnectPair {
+  key: string
+  a: ConnectPort
+  b: ConnectPort
+  /** A cable type that fits the pair, or "". */
+  type: string
+  route: StoredCablePath | null
+  via: CablePlanVia | null
+  suggestions: string[]
+  /** Why there is no route (both ends on one tile). */
+  reason: string
+  /** Why a pair the user edited is not valid; "" when it is. */
+  error: string
+}
+
+/** POST /api/floor-plans/<id>/cable-plan/ with `mode: "new"`. */
+export interface ConnectRequest extends Omit<
+  CablePlanRequest,
+  "cable_ids" | "objects"
+> {
+  mode: "new"
+  source: { kind: "device" | "rack" | "cabinet"; id: string }[]
+  targets: { kind: "device" | "rack" | "cabinet"; id: string }[]
+  family?: ConnectFamily
+  per_target?: number
+  include_mgmt?: boolean
+  /** Ports the draft's new cables already take. */
+  exclude_ports?: { kind: string; id: string }[]
+  /** The pairs as the user edited them; without, the server proposes. */
+  pairs?: {
+    key: string
+    a: { kind: string; id: string }
+    b: { kind: string; id: string }
+  }[]
+}
+
+export interface ConnectPreview {
+  pairs: ConnectPair[]
+  /** Device pairs that got fewer cables than asked, and why. */
+  short: {
+    a_device: { id: string; name: string }
+    b_device: { id: string; name: string }
+    made: number
+    reason: string
+  }[]
+  /** The tenant's planned cable statuses - what a new cable may take. */
+  statuses: { id: string; name: string; color: string }[]
+  can_add: boolean
+  suggestions?: CablePlanSuggestion[]
+  cell_mm: number
+  scale_source: string | null
+}
+
+/** A new cable in a floor plan's save (Connect to…): the cable payload
+ * with the draft's `key`, which `cable_paths` may name as `cable`. */
+export interface BulkCableCreate {
+  key: string
+  a: { kind: string; id: string }[]
+  b: { kind: string; id: string }[]
+  type?: string
+  color?: string
+  status_id: string
+}
+
+/** One end of a plan's cable: the device and port, or - on a device the
+ * reader may not view (#453) - nothing but `hidden`. */
+export type FloorPlanCableEnd =
+  | {
+      device: string
+      port: string
+      /** The device's name. */
+      device_name?: string
+      hidden?: undefined
+    }
+  | { device: null; port: null; hidden: true }
 
 /** A tray as the routing editor sees it. */
 export interface TrayRef {
@@ -10660,35 +16288,49 @@ export interface CableRouting {
   trays: TrayRef[]
   /** Every tray on the plan - the pick list. */
   available: TrayRef[]
+  /** The route stored on this plan, null when there is none. */
+  path: StoredCablePath | null
+  /** PUT only: true when a route was stored; false when the trays named do
+   * not connect the two ends (they stay assigned, no path is stored); null
+   * when no route applies (an end off the plan, or both on one tile). */
+  reachable?: boolean | null
+  /** PUT only: why no route was stored. */
+  detail?: string
 }
 
 export interface FloorPlanWritePayload {
   name?: string
-  location_id?: string
+  /** Required on create unless stack_id or location_id gives it. */
+  site_id?: string
+  /** Null: the whole site. */
+  location_id?: string | null
+  stack_id?: string
+  floor_order?: number
   grid_width?: number
   grid_height?: number
   cell_mm?: number
   ceiling_mm?: number
   background_opacity?: number
+  background_shown?: boolean
+  map_opacity?: number
+  map_shown?: boolean | null
   state?: Record<string, unknown>
+  layout_mode?: FloorPlanLayoutMode
   description?: string
   tag_ids?: number[]
 }
 
 /** GET /api/floor-plans/<id>/state/ - live per-tile metrics, keyed by tile id. */
 export type FloorTileCheck =
-  | "up"
-  | "down"
-  | "degraded"
-  | "stale"
-  | "unknown"
-  | "skipped"
+  "up" | "down" | "degraded" | "stale" | "unknown" | "skipped"
 
 export interface FloorTileRackState {
   kind: "rack"
   used_units: number
   u_height: number
   power: RackPower
+  /** Heat load vs cooling capacity (#434), as the rack page reads it. */
+  cooling?: RackCooling
   total_weight_kg: number
   max_weight_kg: number | null
   device_count: number
@@ -10898,6 +16540,15 @@ export interface VirtualizationSource {
   sync_vm_groups: boolean
   /** Import vApp templates as if they were VMs. Off by default. */
   sync_templates: boolean
+  /** Proxmox: a VNet with exactly two NICs on this source's VMs becomes a
+   * cable between their devices' interfaces. Off by default. */
+  cables_from_vnets: boolean
+  /** Proxmox: the zone the network plan proposes new VNets in. */
+  vnet_zone: string
+  /** Proxmox: names a VNet for a cable with none, e.g. `c{n:04}`. Plan only. */
+  vnet_name_pattern: string
+  /** Proxmox: tags the plan allocates to new VNets, e.g. `1000-1999`. */
+  vnet_tag_range: string
   /** Remove a VM that has vanished from the hypervisor. */
   auto_prune: boolean
   /** Days it must stay missing first. 0 = on the next sync. */
@@ -10995,15 +16646,7 @@ export interface DnsRecordIP {
 }
 
 export type DnsRecordType =
-  | "A"
-  | "AAAA"
-  | "CNAME"
-  | "MX"
-  | "TXT"
-  | "NS"
-  | "SRV"
-  | "PTR"
-  | "CAA"
+  "A" | "AAAA" | "CNAME" | "MX" | "TXT" | "NS" | "SRV" | "PTR" | "CAA"
 
 export interface DnsRecordWritePayload {
   zone: string
@@ -11021,10 +16664,22 @@ export type BackupRunStatus = "queued" | "running" | "success" | "failed"
 export interface StorageKindField {
   name: string
   label: string
-  type: "text" | "password" | "checkbox"
+  type: "text" | "password" | "checkbox" | "number" | "textarea"
   placeholder?: string
   secret?: boolean
   default?: boolean
+  /** Shown in the (i) popover beside the label. */
+  info?: string
+  mono?: boolean
+}
+
+/** POST /api/backups/targets/{id}/test/ - an SFTP target with no trusted
+ * host key answers with the key to confirm instead of testing. */
+export interface BackupTargetTestResult {
+  ok: boolean
+  detail: string
+  confirm_host_key?: boolean
+  host_key?: { fingerprint: string; algorithm: string }
 }
 
 export interface StorageKind {
@@ -11163,20 +16818,9 @@ export interface RestoreRun {
 export type ScriptLanguage = "python"
 export type ScriptVisibility = "owner" | "users" | "groups" | "global"
 export type ScriptRunStatus =
-  | "queued"
-  | "running"
-  | "success"
-  | "failed"
-  | "timeout"
-  | "canceled"
+  "queued" | "running" | "success" | "failed" | "timeout" | "canceled"
 export type ScriptParamType =
-  | "string"
-  | "text"
-  | "integer"
-  | "decimal"
-  | "boolean"
-  | "choice"
-  | "object"
+  "string" | "text" | "integer" | "decimal" | "boolean" | "choice" | "object"
 
 export interface ScriptParam {
   name: string
@@ -11353,12 +16997,7 @@ export interface ChatConnection {
 // ─── Service level agreements ───────────────────────────────────────────────
 
 export type SlaPeriod =
-  | "month"
-  | "quarter"
-  | "year"
-  | "rolling_7"
-  | "rolling_30"
-  | "rolling_90"
+  "month" | "quarter" | "year" | "rolling_7" | "rolling_30" | "rolling_90"
 
 export type SlaState = "ok" | "at_risk" | "breached" | "no_data" | "not_started"
 
@@ -11494,6 +17133,9 @@ export interface SlaAgreement {
   /** Emailed each period's report when it freezes. */
   report_recipients: string[]
   report_format: "pdf" | "csv" | "both"
+  /** The template it was made from. */
+  template: string | null
+  template_detail: { id: string; name: string; differs: string[] } | null
   status: "draft" | "active" | "archived"
   effective_from: string | null
   revision: number
@@ -11645,6 +17287,101 @@ export interface SlaIncident {
   end: string
   seconds: number
   members: string[]
+  /** Cause, ticket, note and dispute; null until someone adds them. */
+  follow_up?: SlaIncidentFollowUp | null
+}
+
+/** An entry of the tenant's incident cause catalog. */
+export interface SlaIncidentCause {
+  id: string
+  name: string
+  description: string
+  color: string
+  incident_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface SlaIncidentFollowUp {
+  id: string
+  cause: string | null
+  cause_detail: { id: string; name: string; color: string } | null
+  ticket_url: string
+  note: string
+  /** Shown on the incident; the figure still counts it. */
+  disputed: boolean
+  updated_at: string | null
+  updated_by: string | null
+}
+
+/** Down time per cause; `cause` null is the incidents with none. */
+export interface SlaCauseRow {
+  cause: string | null
+  name: string
+  color: string
+  down_s: number
+  incidents: number
+  disputed_s: number
+}
+
+export interface SlaReportSchedule {
+  id: string
+  /** Null: the overview report of every agreement. */
+  agreement: string | null
+  agreement_name: string | null
+  frequency: "weekly" | "monthly"
+  /** 0 = Monday. */
+  weekday: number
+  day_of_month: number
+  hour: number
+  period: "current" | "previous"
+  recipients: string[]
+  report_format: "pdf" | "csv" | "both"
+  enabled: boolean
+  report_sent_at: string | null
+  last_error: string
+  last_attempt_at: string | null
+  failures: number
+  next_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+/** A tier such as Gold: the rules an agreement is made from and synced with. */
+export interface SlaTemplate {
+  id: string
+  name: string
+  description: string
+  target_pct: string
+  warning_pct: string | null
+  period: SlaPeriod
+  timezone: string
+  service_hours: Record<string, [string, string][]>
+  holiday_calendar: string | null
+  holiday_calendar_detail: { id: string; name: string } | null
+  count_degraded_as: "up" | "down"
+  count_stale_as: "unmeasured" | "down"
+  count_unknown_as: "unmeasured" | "down"
+  exclude_maintenance: boolean
+  min_outage_seconds: number
+  aggregation: "mean" | "worst" | "all"
+  objectives: SlaObjective[]
+  objectives_in_state: boolean
+  credit_tiers?: SlaCreditTier[]
+  period_fee?: string | null
+  currency?: string
+  agreement_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface SlaTemplateAgreement {
+  id: string
+  name: string
+  status: "draft" | "active" | "archived"
+  revision: number
+  /** Fields where the agreement no longer matches the template. */
+  differs: string[]
 }
 
 export interface SlaFiguresResponse {
@@ -11661,6 +17398,7 @@ export interface SlaFiguresResponse {
   limited?: { hidden_members: number } | null
   members?: SlaMemberFigure[]
   incidents?: SlaIncident[]
+  by_cause?: SlaCauseRow[]
   days?: { date: string; availability: number | null; down_s: number }[]
 }
 
@@ -11675,13 +17413,7 @@ export interface SlaPeriodSummary {
 }
 
 export type AvailabilityFrame =
-  | "24h"
-  | "7d"
-  | "30d"
-  | "90d"
-  | "mtd"
-  | "qtd"
-  | "ytd"
+  "24h" | "7d" | "30d" | "90d" | "mtd" | "qtd" | "ytd"
 
 /** One object's figure in one agreement's current period. */
 export interface SlaStatusAgreement {
@@ -11719,12 +17451,7 @@ export interface SlaStatusResponse {
 // ─── Named dashboards ───────────────────────────────────────────────────────
 
 export type DashboardScopeKey =
-  | "site"
-  | "region"
-  | "role"
-  | "device_type"
-  | "tag"
-  | "sla"
+  "site" | "region" | "role" | "device_type" | "tag" | "sla"
 
 export interface NamedDashboard {
   id: string
@@ -11809,6 +17536,7 @@ export interface SlaAnalysis {
   heatmap: { dow: number; hour: number; down_s: number }[]
   durations: { label: string; count: number }[]
   incidents: SlaIncident[]
+  by_cause: SlaCauseRow[]
   latency: {
     kind: string
     /** The p95 alert line, in ms. */
@@ -11831,4 +17559,2800 @@ export interface SlaAnalysis {
     kinds: string[]
     redundancy: { name: string; count: number }[]
   }
+}
+
+// ─── Oxidized config backups (#35) ──────────────────────────────────────────
+
+export interface OxidizedConnection {
+  id: string
+  name: string
+  url: string
+  username: string
+  password_set: boolean
+  verify_tls: boolean
+  enabled: boolean
+  match_by: "address_name" | "address" | "name"
+  /** Automatic node sync (#385). */
+  auto_sync: boolean
+  sync_interval_minutes: 5 | 10 | 15 | 30 | 60
+  last_checked_at: string | null
+  last_error: string
+  node_count: number | null
+  /** The last successful node sync. */
+  last_sync_at: string | null
+  last_sync_attempt_at: string | null
+  /** Null while automatic sync is off. */
+  next_sync_at: string | null
+  link_count: number
+  sync: {
+    nodes: number | null
+    linked: number | null
+    pinned: number | null
+    /** Matched links waiting for confirmation (#399). */
+    proposed: number | null
+    unmatched_count: number | null
+    /** Links kept despite a namesake (#400). */
+    warning_count: number | null
+    missing_pinned: number | null
+    error: string | null
+  }
+}
+
+export interface OxidizedNodeLink {
+  id: string
+  connection: string
+  connection_name: string
+  /** Exactly one of device / virtual_machine is set (#384). */
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  full_name: string
+  node_name: string
+  node_group: string
+  node_ip: string
+  node_model: string
+  matched_by: "address" | "name" | "manual"
+  /** A sync's match that serves no config until confirmed (#399). */
+  proposed: boolean
+  last_seen_at: string | null
+  created_at: string
+}
+
+export interface OxidizedUnmatchedNode {
+  full_name: string
+  name: string
+  ip: string
+  model: string
+  reason: string
+}
+
+export interface OxidizedDeviceLink {
+  id: string
+  connection: string
+  connection_name: string
+  full_name: string
+  node_ip: string
+  node_model: string
+  matched_by: string
+  last_seen_at: string | null
+}
+
+export interface OxidizedConfig {
+  link: OxidizedDeviceLink
+  config: string
+  bytes: number
+  lines: number
+  cached: boolean
+}
+
+export interface OxidizedVersion {
+  oid: string
+  date: string | null
+  author: string
+  email: string
+  message: string
+}
+
+export interface OxidizedDiff {
+  from: string
+  to: string
+  diff: string
+  too_large: boolean
+  added: number
+  removed: number
+}
+
+// ─── Stored device configs (/api/devices/<id>/stored-configs/) ─────────────
+
+/** One stored version of a device's config. The list omits `config`. */
+export interface DeviceConfigVersion {
+  id: string
+  device: string
+  source: "upload" | "manual"
+  file_name: string
+  note: string
+  /** Bytes of UTF-8 text. */
+  size: number
+  sha256: string
+  created_by: number | null
+  created_by_name: string
+  created_at: string
+  config?: string
+}
+
+/** A diff between two stored versions; same shape as the Oxidized one. */
+export type DeviceConfigVersionDiff = OxidizedDiff
+
+// ─── PRTG monitoring ────────────────────────────────────────────────────────
+
+/** One PRTG core server Danbyte reads from. The API key is write-only. */
+export interface PrtgConnection {
+  id: string
+  name: string
+  /** The classic web interface; the API lives under /api/ on it. */
+  url: string
+  /** Blank derives it from `url`; `v2_base` is what is used. */
+  api_v2_url: string
+  v2_base: string
+  api_key_set: boolean
+  verify_tls: boolean
+  enabled: boolean
+  status_interval_seconds: number
+  provision_scope: "checks" | "policies"
+  /** The PRTG monitoring engines whose `prtg` checks this answers. */
+  engines: string[]
+  engine_names: { id: string; name: string }[]
+  /** PRTG status code -> Danbyte state; stored cleaned, so every code is in
+   * it once saved. Empty = the defaults. */
+  state_map: Record<string, string>
+  link_mode: "auto" | "review"
+  push_enabled: boolean
+  /** Whether a push token exists. The token is shown once, by
+   * rotate-hook-token. */
+  hook_token_set: boolean
+  /** Acknowledgements both ways: Danbyte → PRTG and PRTG → Danbyte. */
+  write_acknowledgements: boolean
+  /** Pause linked PRTG devices for Danbyte's maintenance windows. */
+  sync_maintenance: boolean
+  last_maintenance_sync_at: string | null
+  /** Propose a Danbyte device for every PRTG device nothing answers to. */
+  adopt_devices: boolean
+  adopt_site: string | null
+  adopt_role: string | null
+  adopt_device_type: string | null
+  adopt_names: {
+    site: string | null
+    role: string | null
+    device_type: string | null
+  }
+  /** Read PRTG's system information into the drift inbox. */
+  read_inventory: boolean
+  last_inventory_at: string | null
+  version: string
+  supported: boolean
+  /** Whether API v2 answered the last test; null until one has run. */
+  v2_available: boolean | null
+  last_checked_at: string | null
+  last_error: string
+  last_status_at: string | null
+  last_status_summary: Record<string, number | string>
+  /** Register every device and VM (less the usual exclusions). */
+  register_all: boolean
+  register_profile: string | null
+  register_profile_name: string
+  register_group_id: string
+  register_group_path: string
+  groups_read_at: string | null
+  /** Group trees built from Danbyte's sites, locations and roles. */
+  group_layout: PrtgGroupLayout
+  layout_regions: boolean
+  layout_locations: boolean
+  /** The probe or group the layout is built under; "" = the registration
+   * group. */
+  layout_root_id: string
+  layout_root_path: string
+  last_plan_at: string | null
+  last_plan_summary: Record<string, number | string>
+  /** Writing to PRTG. */
+  seed_device_objid: string
+  send_credentials: boolean
+  /** Send the object's Danbyte tags to PRTG. */
+  send_tags?: boolean
+  /** Also site-<slug> and role-<slug>. */
+  tag_site_role?: boolean
+  auto_apply_registration: boolean
+  prune_devices: boolean
+  /** Tick "Also remove from PRTG" by default in the delete dialogs. */
+  delete_default_remove?: boolean
+  /** What this PRTG can create: v2, seed (copies), none, or "" before a
+   * check. */
+  write_mode: "" | "v2" | "seed" | "none"
+  write_detail: string
+  write_checked_at: string | null
+  last_apply_at: string | null
+  last_apply_summary: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+/** Whether PRTG should monitor a device or VM, set on the object. */
+export type PrtgSync = "inherit" | "always" | "never"
+
+export type PrtgGroupLayout = "none" | "sites" | "roles" | "sites_roles"
+
+/** GET /api/prtg/connections/<id>/layout-preview/ */
+export interface PrtgLayoutPreview {
+  root: { objid: string; path: string; name: string; kind: string } | null
+  layout: PrtgGroupLayout
+  rows: {
+    object: { kind: "device" | "virtual_machine"; id: string; name: string }
+    path: {
+      name: string
+      kind: "region" | "site" | "location" | "role"
+      exists: boolean
+      matched_by: "" | "tag" | "name"
+    }[]
+  }[]
+  groups: { path: string; names: string[]; objects: string[] }[]
+  /** How many devices and VMs the caller may view; the rows cover the
+   * first 500. */
+  total?: number
+}
+
+/** Where a profile puts the credentials one PRTG settings section holds. */
+export type PrtgCredentialMode = "inherit" | "group" | "device"
+
+export interface PrtgCredentialPlacementEntry {
+  mode: PrtgCredentialMode
+  credential?: string
+  snmp_profile?: string
+}
+
+export type PrtgCredentialPlacement = Record<
+  string,
+  PrtgCredentialPlacementEntry
+>
+
+/** A credential section a profile's sensors need. */
+export interface PrtgCredentialSection {
+  section: string
+  label: string
+  /** Danbyte can set it; otherwise only Inherit. */
+  writable: boolean
+  kinds: string[]
+}
+
+/** What PRTG has in effect for a credential section. */
+export interface PrtgCredentialState {
+  set: boolean | null
+  inherited: boolean | null
+  source: string
+  text?: string
+}
+
+/** GET /api/prtg/connections/<id>/credential-state/ */
+export interface PrtgCredentialStates {
+  objid: string
+  sections: Record<string, PrtgCredentialState>
+  error?: string
+}
+
+/** /api/prtg/credentials/ - secrets are write-only. */
+export interface PrtgCredential {
+  id: string
+  connection: string
+  name: string
+  kind: "proxmox" | "vmware" | "windows_login" | "ssh"
+  kind_display: string
+  params: {
+    user?: string
+    realm?: string
+    token_id?: string
+    domain?: string
+    port?: number
+  }
+  description: string
+  password_set: boolean
+  token_secret_set: boolean
+  private_key_set: boolean
+  created_at: string
+  updated_at: string
+}
+
+/** A probe or group a PRTG device can live under. */
+export interface PrtgGroup {
+  objid: string
+  name: string
+  kind: "probe" | "group"
+  path: string
+  probe: string
+  parent_id: string
+  tags?: string[]
+}
+
+/** GET /api/prtg/groups/?connection= */
+export interface PrtgGroups {
+  connection: string
+  read_at: string | null
+  groups: PrtgGroup[]
+  error: string
+}
+
+export interface PrtgSensorKindParam {
+  name: string
+  type: "str" | "int" | "bool" | "choice"
+  label: string
+  default: string | number | boolean | null
+  required: boolean
+  choices: string[]
+  minimum: number | null
+  maximum: number | null
+}
+
+export interface PrtgSensorKind {
+  value: string
+  label: string
+  needs: "snmp" | "windows" | null
+  per: "device" | "interface"
+  default_name: string
+  params: PrtgSensorKindParam[]
+}
+
+/** A sensor kind PRTG offers to add by hand
+ * (`/api/prtg/connections/<id>/sensor-kinds/`). */
+export interface PrtgAddableKind {
+  /** PRTG's kind id ("ping", "paessler.snmp.traffic_sensor"), or Danbyte's
+   * kind when the list is Danbyte's own (seed copies). */
+  id: string
+  name: string
+  description: string
+  help: string
+  category: string
+  /** `danbyte`: Danbyte's parameter form; `generic`: PRTG's schema. */
+  form: "danbyte" | "generic"
+  danbyte_kind: string | null
+  /** Picks rows from PRTG's metascan first (one sensor per row). */
+  scan: boolean
+  credentials: string
+  manual: string
+  copy_from_seed: boolean
+  /** The same facts under the picker's names (the server sends both). */
+  danbyte_form?: boolean
+  needs_scan?: boolean
+  credential_group?: string
+}
+
+export interface PrtgAddableKinds {
+  mode: "" | "v2" | "seed" | "none"
+  source: "prtg" | "danbyte"
+  read_at: string | null
+  kinds: PrtgAddableKind[]
+  danbyte_forms: number
+  detail: string
+}
+
+/** One field of PRTG's create form for a kind. */
+export interface PrtgSchemaField {
+  key: string
+  section: string
+  section_title: string
+  name: string
+  label: string
+  type: "text" | "password" | "number" | "select" | "multi" | "checkbox"
+  default: unknown
+  required: boolean
+  options: { value: string; label: string }[]
+  minimum: number | null
+  maximum: number | null
+  help: string
+}
+
+export interface PrtgSensorSchema {
+  kind: string
+  fields: PrtgSchemaField[]
+  scan: { section: string; field: string } | null
+  /** Set when no linked device could describe the kind: no fields. */
+  note?: string
+}
+
+export interface PrtgScanRow {
+  value: string
+  name: string
+  status: string
+  connected: boolean | null
+  info: Record<string, unknown>
+}
+
+export interface PrtgDeviceTemplates {
+  source: "prtg" | "defaults"
+  read_at: string | null
+  templates: { file_name: string; name: string; id: string }[]
+}
+
+export interface PrtgAddSensorResult {
+  detail: string
+  objids: string[]
+  failed: string[]
+  sensors: PrtgSensor[]
+}
+
+/** GET /api/prtg/profiles/kinds/ */
+export interface PrtgSensorKinds {
+  kinds: PrtgSensorKind[]
+  intervals: number[]
+}
+
+export interface PrtgSensorDefinition {
+  id?: string
+  position?: number
+  kind: string
+  kind_label?: string
+  /** `danbyte`: Danbyte's own kind and form; `generic`: a PRTG kind id with
+   * PRTG's create form as `section.field` params. */
+  form?: "danbyte" | "generic"
+  name: string
+  params: Record<string, unknown>
+  interval_seconds: number | null
+  required: boolean
+  tags: string[]
+}
+
+export interface PrtgSensorProfile {
+  id: string
+  connection: string
+  name: string
+  description: string
+  definitions: PrtgSensorDefinition[]
+  policy_count: number
+  credential_placement?: PrtgCredentialPlacement
+  credential_sections?: PrtgCredentialSection[]
+  created_at: string
+  updated_at: string
+}
+
+export type PrtgPolicyScope =
+  | "global"
+  | "region"
+  | "site"
+  | "location"
+  | "platform"
+  | "device_type"
+  | "device_role"
+
+export interface PrtgPolicy {
+  id: string
+  connection: string
+  name: string
+  enabled: boolean
+  priority: number
+  scope: PrtgPolicyScope
+  scope_display: string
+  region: string | null
+  target_site: string | null
+  location: string | null
+  platform: string | null
+  device_type: string | null
+  device_role: string | null
+  target_name: string
+  match_tags: string[]
+  match_name: string
+  match_hardware: string
+  applies_to_devices: boolean
+  applies_to_vms: boolean
+  profile: string | null
+  profile_name: string
+  group_id: string
+  group_path: string
+  /** Place matched objects by the connection's group layout. */
+  use_layout?: boolean
+  /** Overrides the profiles' credential placement, section by section. */
+  credential_placement?: PrtgCredentialPlacement
+  created_at: string
+  updated_at: string
+  /** Only on GET /api/prtg/policies/<id>/: how many objects it matches. */
+  match_count?: number
+}
+
+/** Why an object is left out of PRTG's plan or a planned row cannot be
+ * written: the sentence, and what the SPA links it to. */
+export interface PrtgIssue {
+  code:
+    | "excluded"
+    | "retired"
+    | "address_excluded"
+    | "no_check"
+    | "no_match"
+    | "already_linked"
+    | "no_group"
+    | "group_gone"
+    | "no_snmp"
+    | "no_windows"
+    | "no_windows_vm"
+    | "no_address"
+    | "unwanted_sensor"
+    | "not_created_sensor"
+    | "no_writes"
+    | "snmp_scan"
+    | "group_writes"
+    | "credentials_missing"
+    | "no_credential"
+    | "empty_group"
+  text: string
+  /** The policy that decides the group, for no_group / group_gone; the
+   * policy that places a credential. */
+  policy?: string
+  /** The profile that places a credential, for credentials_missing and
+   * no_credential. */
+  profile?: string
+  /** The PRTG settings section a credential issue is about. */
+  section?: string
+  /** The object whose tab fixes it. */
+  object?: { kind: "device" | "virtual_machine"; id: string }
+}
+
+/** GET /api/prtg/policies/<id>/matches/ - one device or VM a policy hits. */
+export interface PrtgPolicyMatch {
+  kind: "device" | "virtual_machine"
+  id: string
+  name: string
+  site: { id: string; name: string } | null
+  role: { id: string; name: string } | null
+  platform: { id: string; name: string } | null
+  prtg_sync: PrtgSync
+  linked: boolean
+  link: { objid: string; name: string; url: string } | null
+  managed: boolean
+  via: "" | "never" | "always" | "policy" | "register_all"
+  reason: string
+  /** The policy that decides the object's group, when a policy does. */
+  group_policy: { id: string; name: string } | null
+  wins_group: boolean
+  policies: { id: string; name: string }[]
+}
+
+/** What registers an object in PRTG, in the plan's words. */
+export type PrtgRegistrationMode =
+  "never" | "always" | "policies" | "register_all" | "none"
+
+/** GET /api/prtg/plan/?device=|virtual_machine= - one per connection.
+ * `linked` says whether it is in PRTG, `managed` whether Danbyte created
+ * that PRTG device, `registration` what registers it and `planned` what
+ * the next plan proposes. */
+/** What a device or VM save made of a changed PRTG setting. */
+export interface PrtgSavePlan {
+  state: "applying" | "planned" | "attention" | "excluded" | "none"
+  connections: string[]
+  /** The saved object, for the toast's links. */
+  object?: { kind: "device" | "virtual_machine"; id: string }
+  /** With attention: the first thing blocking its rows. */
+  issue?: PrtgIssue | null
+}
+
+/** POST /api/prtg/changes/apply-object/ - one entry per connection. */
+export interface PrtgApplyObjectResult {
+  connection: { id: string; name: string }
+  applied: number
+  failed: { id: string; kind: string; ok: boolean; detail: string }[]
+  results: {
+    id: string
+    kind: string
+    ok: boolean
+    detail: string
+    status: PrtgChangeStatus
+  }[]
+  link: { id: string; objid: string; name: string; url: string } | null
+}
+
+export interface PrtgPlanEntry {
+  connection: {
+    id: string
+    name: string
+    /** Apply automatically is on for the connection. */
+    auto_apply?: boolean
+    write_mode?: string
+  }
+  prtg_sync: PrtgSync
+  /** Danbyte created the linked PRTG device. */
+  managed: boolean
+  /** Something registers the object (Monitor in PRTG, a policy, Register
+   * all). */
+  registers: boolean
+  registration: {
+    mode: PrtgRegistrationMode
+    policies: { id: string; name: string }[]
+    group: PrtgPlanEntry["group"]
+  }
+  planned: {
+    create_device: boolean
+    sensors: {
+      key: string
+      name: string
+      kind: string
+      kind_label: string
+      interface: { id: string; name: string } | null
+    }[]
+    move: {
+      from: { objid: string; path: string } | null
+      to: { objid: string; path: string; kind?: string } | null
+    } | null
+    remove: { objid: string; name: string; kind: string }[]
+    /** Why nothing is planned, when nothing registers it. */
+    reasons: PrtgIssue[]
+    /** Planned rows for this object waiting in the review queue. */
+    queued: number
+    /** Of those, the ones Add to PRTG now would write. */
+    ready?: number
+    /** How the queued rows stand. */
+    statuses?: PrtgChangeStatus[]
+    /** An apply of this object's rows is queued or running. */
+    applying?: boolean
+  }
+  via: "" | "never" | "always" | "policy" | "register_all"
+  reason: string
+  linked: {
+    objid: string
+    name: string
+    group: string
+    url: string
+    host?: string
+    matched_by?: string
+    created_here?: boolean
+    created_at?: string
+    sent_tags?: string[]
+  } | null
+  group: {
+    objid: string
+    path: string
+    kind?: string
+    source: string
+    policy?: string
+    policy_id?: string
+  } | null
+  policies: { id: string; name: string }[]
+  profiles: string[]
+  sensors: {
+    key: string
+    definition: string
+    profile: string
+    kind: string
+    kind_label: string
+    name: string
+    params: Record<string, unknown>
+    interval_seconds: number | null
+    tags: string[]
+    required: boolean
+    interface: { id: string; name: string } | null
+    template: string
+    present: boolean
+    sensor: { objid: string; name: string } | null
+  }[]
+  credentials: { kind: string; name: string; version?: string }[]
+  /** Where each credential section its sensors need is set, and for
+   * Inherit what PRTG had in effect at the last read. */
+  credential_placement?: {
+    section: string
+    label: string
+    mode: PrtgCredentialMode
+    credential: string
+    state: PrtgCredentialState | null
+    text: string
+  }[]
+  problems: string[]
+  last_apply?: PrtgLastApply | null
+  /** The reason as an issue, when the object is left out. */
+  reason_issue?: PrtgIssue | null
+  /** The problems as issues, with their link targets. */
+  issues?: PrtgIssue[]
+  /** Per wanted sensor, where it stands, and the sensors no policy wants. */
+  coverage?: PrtgCoverage
+}
+
+/** Where one sensor a policy wants stands for an object. */
+export type PrtgCoverageStatus =
+  "present" | "planned" | "failed" | "waiting" | "skipped" | "off"
+
+/** A wanted sensor turned off (or on) for one device or VM. */
+export interface PrtgSensorOverride {
+  enabled: boolean
+  /** Who set it. */
+  by: string
+  at: string
+  note: string
+}
+
+/** The plan entry's `coverage`: the sensors the matching policies and
+ * profiles want for the object, and the PRTG sensors none of them wants. */
+export interface PrtgCoverage {
+  policies: {
+    id: string
+    name: string
+    profile: { id: string; name: string } | null
+  }[]
+  group: PrtgPlanEntry["group"]
+  wanted: {
+    key: string
+    definition: string
+    profile: { id: string; name: string } | null
+    policy: { id: string; name: string } | null
+    name: string
+    kind: string
+    kind_label: string
+    required: boolean
+    interface: { id: string; name: string } | null
+    status: PrtgCoverageStatus
+    /** Set for this object against what the policies say. */
+    override?: PrtgSensorOverride | null
+    sensor_id?: string
+    sensor_objid?: string
+    /** The queue row that would write it (or did, and failed). */
+    change_id?: string
+    reason?: string
+    issue?: PrtgIssue | null
+  }[]
+  /** How many of `wanted` PRTG has; sensors turned off are not counted. */
+  present: number
+  extra: {
+    sensor_id: string
+    objid: string
+    name: string
+    kind_label: string
+    /** manual: added by hand in Danbyte; danbyte: an old definition;
+     * prtg: made in PRTG. */
+    origin: "manual" | "danbyte" | "prtg"
+  }[]
+}
+
+/** GET /api/prtg/connections/defaults/ - what the state map editor needs. */
+export interface PrtgDefaults {
+  codes: { value: string; label: string; fixed: boolean; reason: string }[]
+  default_map: Record<string, string>
+  statuses: {
+    value: string
+    label: string
+    color: string
+    text_color: string
+  }[]
+}
+
+export interface PrtgDeviceLink {
+  id: string
+  connection: string
+  /** The Danbyte tags Danbyte last wrote onto the PRTG device. */
+  sent_tags?: string[]
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  objid: string
+  name: string
+  host: string
+  probe_name: string
+  group_path: string
+  matched_by: string
+  created_here: boolean
+  tagged: boolean
+  status_raw: number | null
+  /** The roll-up of the device's sensors; "" until a read has seen it. */
+  state: CheckStatus | ""
+  sensor_counts: Record<string, number>
+  status_read_at: string | null
+  last_seen_at: string | null
+  /** The device's page in PRTG. */
+  url: string
+  /** Set while Danbyte holds the PRTG device paused for a maintenance
+   * window: when it paused it, until when, and for which windows. */
+  maintenance_paused_at: string | null
+  maintenance_paused_until: string | null
+  /** Paused in PRTG, by anyone. */
+  paused?: boolean
+  maintenance_events: { id: string; name: string }[]
+  maintenance_note: string
+  /** What Danbyte last wrote to PRTG for this device. */
+  last_apply?: PrtgLastApply | Record<string, never>
+  /** How the connection creates objects in PRTG: sensors can be added by
+   * hand under `v2` and `seed`. */
+  write_mode?: "" | "v2" | "seed" | "none"
+  /** Set while a retirement rule holds the PRTG device paused. */
+  rule_paused_at?: string | null
+  rule_paused_name?: string
+  /** The connection's default for "Also remove from PRTG". */
+  delete_default_remove?: boolean
+}
+
+export type PrtgRetireAction = "pause" | "delete" | "nothing"
+
+/** What happens in PRTG to a linked object that retires. */
+export interface PrtgRetireRule {
+  id: string
+  connection: string
+  name: string
+  position: number
+  /** Status slugs: any of them matches. */
+  statuses: string[]
+  /** Tag slugs: any of them matches. */
+  tags: string[]
+  action: PrtgRetireAction
+  action_display: string
+  /** Deletes the beat may apply by itself. */
+  allow_auto: boolean
+  /** Deletes reach PRTG devices Danbyte did not create. */
+  delete_any: boolean
+  created_at: string
+  updated_at: string
+}
+
+/** What a delete did in PRTG, one row per linked PRTG device. */
+export interface PrtgDeleteResult {
+  connection: string
+  objid: string
+  name: string
+  object: string
+  action: "remove" | "pause"
+  ok: boolean
+  queued: boolean
+  detail: string
+}
+
+/** Where an adopted PRTG device lands, by what it looks like. */
+export interface PrtgAdoptionRule {
+  id: string
+  connection: string
+  scope: "name" | "group" | "probe" | "ip"
+  scope_display: string
+  /** Glob by default, `regex:` for a regular expression, a CIDR for an
+   * address rule. */
+  pattern: string
+  site: string
+  site_name: string
+  role: string | null
+  role_name: string
+  device_type: string | null
+  device_type_name: string
+  weight: number
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface PrtgChange {
+  id: string
+  kind:
+    | "link_device"
+    | "adopt"
+    | "ambiguous"
+    | "create_device"
+    | "add_sensor"
+    | "remove_sensor"
+    | "move_device"
+    | "update_host"
+    | "remove_device"
+    | "create_group"
+    | "rename_group"
+    | "remove_group"
+    | "group_creds"
+    | "pause_device"
+    | "resume_device"
+  kind_display: string
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  key: string
+  detail: Record<string, unknown>
+  ignored: boolean
+  applicable: boolean
+  /** A write to PRTG from the planning pass. */
+  planned: boolean
+  /** Where the row stands in the inbox. */
+  status: PrtgChangeStatus
+  /** Deletes something in PRTG: applied row by row, never by Apply all. */
+  destructive: boolean
+  /** A decision row's extra choice: a separate PRTG device for its object. */
+  decision?: { can_create: boolean } | null
+  created_at: string
+  updated_at: string
+}
+
+export type PrtgChangeStatus =
+  "ready" | "attention" | "applied" | "failed" | "decision"
+
+/** GET /api/prtg/changes/counts/ - the queue's rows by where they stand. */
+export interface PrtgChangeCounts {
+  open: number
+  applied: number
+  dismissed: number
+}
+
+/** One entry of a planned row's apply log (`detail.log`). */
+export interface PrtgApplyLogEntry {
+  at: string
+  by: string
+  ok: boolean
+  detail: string
+  steps: string[]
+  /** PRTG's own words, when the detail is Danbyte's reading of them. */
+  prtg?: string
+  issue?: PrtgIssue
+}
+
+/** A Danbyte object a decision row could link its PRTG device to. */
+export interface PrtgDecisionCandidate {
+  kind: "device" | "virtual_machine"
+  id: string
+  name: string
+  site: string
+  address: string
+}
+
+/** A PRTG device on a decision row. */
+export interface PrtgDecisionRemote {
+  objid: string
+  name: string
+  host: string
+  group?: string
+}
+
+/** What Danbyte last wrote to PRTG for an object. */
+export interface PrtgLastApply {
+  at: string
+  kind: string
+  ok: boolean
+  detail: string
+  result: Record<string, unknown>
+  by: string
+}
+
+/** POST /api/prtg/changes/apply-selected/ and apply-all/. */
+export interface PrtgApplyResults {
+  applied: number
+  failed: { id: string; detail: string }[]
+  results: { id: string; ok: boolean; detail: string; status?: string }[]
+}
+
+/** GET /api/prtg/device-states/ - one entry per linked device. */
+export interface PrtgDeviceState {
+  state: CheckStatus | null
+  down: number
+  warning: number
+  name: string
+  url: string
+}
+
+/** One imported PRTG sensor (GET /api/prtg/sensors/). Read-only: the row is
+ * PRTG's, rewritten by every status read. Belongs to a device or a VM. */
+export interface PrtgSensor {
+  id: string
+  connection: string
+  connection_name: string
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  /** The link (PRTG device) the sensor sits on. */
+  link?: string
+  /** The PRTG device the sensor sits on. */
+  prtg_device: string
+  objid: string
+  name: string
+  /** PRTG's raw type ("ping", "paessler.http.http_sensor.51"). */
+  kind: string
+  /** Its display name ("Ping v2"). */
+  kind_label: string
+  status_raw: number | null
+  /** PRTG's own word ("Paused by Dependency"). */
+  status: string
+  /** The Danbyte state the connection's map gives it. */
+  state: CheckStatus | ""
+  paused: boolean
+  /** Down (Acknowledged) in PRTG. */
+  acknowledged: boolean
+  /** Danbyte can acknowledge it in PRTG now: down, and the connection
+   * writes acknowledgements. */
+  ackable?: boolean
+  message: string
+  tags: string[]
+  active: boolean
+  last_value: string
+  last_value_raw: number | null
+  unit: string
+  interval_seconds: number | null
+  uptime_pct: number | null
+  downtime_pct: number | null
+  priority: number | null
+  last_check_at: string | null
+  last_up_at: string | null
+  last_down_at: string | null
+  probe_name: string
+  group_path: string
+  last_seen_at: string | null
+  /** The sensor's page in PRTG. */
+  url: string
+  /** The PRTG device's page. */
+  device_url: string
+  channels_at: string | null
+  /** The address PRTG reaches the device on (the link's host). */
+  ip_address: { id: string; address: string; dns_name: string } | null
+  /** The port an SNMP traffic sensor measures: a device interface or, with
+   * `kind: "vm_interface"`, a VM's; `parent` is the device or VM. */
+  interface: {
+    id: string
+    name: string
+    kind: "interface" | "vm_interface"
+    parent: string
+  } | null
+  /** The service an HTTP or SSL sensor checks, by its port. */
+  service: { id: string; name: string; ports: string } | null
+}
+
+/** GET /api/prtg/sensors/summary/ - counts for a status strip. The four
+ * states count sensors that are not paused; `paused` counts the rest. */
+export interface PrtgSensorSummary {
+  total: number
+  down: number
+  degraded: number
+  up: number
+  unknown: number
+  paused: number
+  acknowledged: number
+  read_at: string | null
+}
+
+/** PRTG's lookup vocabulary for one lookup value. */
+export type PrtgLookupState = "ok" | "warning" | "error" | "none" | "unknown"
+
+export interface PrtgChannel {
+  id: string
+  name: string
+  /** PRTG's display string ("0.03 Mbit/s", "No"). */
+  value: string
+  /** The number in the displayed unit, or a lookup channel's key. */
+  value_raw: number | null
+  unit: string
+  kind: "number" | "percent" | "lookup" | "text"
+  state: CheckStatus
+  /** PRTG's word for the channel's status. */
+  status: string
+  lookup_label: string
+  limits: {
+    warn_min: number | null
+    warn_max: number | null
+    error_min: number | null
+    error_max: number | null
+  }
+  /** Every value the lookup knows; `to` is set for a range. */
+  lookup_states: {
+    value: number
+    to: number | null
+    label: string
+    state: PrtgLookupState
+  }[]
+  min: number | null
+  max: number | null
+  primary: boolean
+}
+
+/** GET /api/prtg/sensors/<id>/channels/ - read on demand, cached for one
+ * status interval. `stale` when PRTG failed and the last read is served. */
+export interface PrtgChannels {
+  fetched_at: string
+  stale?: boolean
+  summary: {
+    message?: string
+    status?: string
+    last_value?: string
+    uptime_for?: string
+    downtime_for?: string
+  }
+  rows: PrtgChannel[]
+}
+
+export type PrtgHistoryRange = "1h" | "24h" | "7d"
+
+/** GET /api/prtg/sensors/<id>/history/?range=&channel= */
+export interface PrtgHistory {
+  range: PrtgHistoryRange
+  avg: number | null
+  fetched_at: string | null
+  stale: boolean
+  channels: {
+    id: string
+    name: string
+    unit: string
+    points: { t: string; v: number | null }[]
+  }[]
+}
+
+/** How a pinned channel is drawn: `auto` follows the channel (a gauge for
+ * a number, the lookup bar for a lookup, the text for text). */
+export type PrtgPinDisplay = "auto" | "gauge" | "lookup" | "value"
+
+/** GET /api/prtg/sensor-pins/?device=|virtual_machine= - a sensor or channel pinned
+ * to a device's or VM's Overview. */
+export interface PrtgSensorPin {
+  id: string
+  sensor: string
+  /** Blank: the whole sensor is pinned. */
+  channel_id: string
+  display: PrtgPinDisplay
+  position: number
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  /** Exactly one of the six names the pin's object. */
+  ip_address: { id: string; name: string } | null
+  interface: { id: string; name: string } | null
+  vm_interface: { id: string; name: string } | null
+  service: { id: string; name: string } | null
+  sensor_info: {
+    name: string
+    kind_label: string
+    state: CheckStatus
+    status: string
+    paused: boolean
+    url: string
+    last_value: string
+    last_check_at: string | null
+  }
+  created_at: string
+}
+
+export interface PrtgHookToken {
+  token: string
+  path: string
+}
+
+export interface PrtgTestResult {
+  ok: boolean
+  detail: string
+  version: string
+  probes: number | null
+  sensors: number | null
+  v2_available: boolean | null
+  v2_detail: string
+}
+
+// ─── Object reports (api/object_report.py) ──────────────────────────────────
+
+/** The types a PDF report covers, by RBAC slug. */
+export type ObjectReportKind = "device" | "prefix" | "ipaddress"
+
+/** Every report the report dialog makes: the object reports and the
+ * topology report (api/reports/kinds/topology.py). */
+export type ReportKind = ObjectReportKind | "topology"
+
+export interface ObjectReportColumn {
+  key: string
+  label: string
+}
+
+export interface ObjectReportSection {
+  key: string
+  label: string
+  kind: string
+  /** On when nothing was chosen before. */
+  default: boolean
+  /** False when the reader may not view it; `note` says why. */
+  available: boolean
+  note?: string
+  /** A section of the latest N entries (journal, change log). */
+  last: boolean
+  columns: ObjectReportColumn[]
+  default_columns: string[]
+}
+
+/** `GET /api/<type>/report/`: what a report can hold for this reader. */
+export interface ObjectReportSchema {
+  type: ReportKind
+  label: string
+  plural: string
+  columns: ObjectReportColumn[]
+  default_columns: string[]
+  group_by: ObjectReportColumn[]
+  /** The grouping a list starts with (prefixes: `vrf`), else null. */
+  default_group_by?: string | null
+  sections: ObjectReportSection[]
+  papers: string[]
+  /** The list can show each prefix's IP addresses (`options.show_ips`). */
+  show_ips?: boolean
+  /** The cover page: the tenant's name (the project line's default), whether
+   * it has an uploaded image, and its default background. */
+  cover?: {
+    project: string
+    upload: boolean
+    background: ReportCoverStyle
+  }
+  limits: {
+    objects: number
+    object_pages: number
+    section_rows: number
+    total_rows: number
+    columns: number
+    last: number
+    /** Table cells a report may hold before it renders in the background. */
+    cells?: number
+    /** Table cells a background report may hold before it is refused. */
+    background_cells?: number
+    /** The topology report: devices a view's tables list. */
+    devices?: number
+  }
+}
+
+/** One topology view in a topology report, drawn by the browser as the
+ * map's Export ▸ PDF draws it (lib/diagram/pdf-drawing.ts). */
+export interface TopologyReportView {
+  /** The saved view, when it is one. */
+  view?: string | null
+  title: string
+  filters: string
+  /** The drawing (sanitised on the server); "" for an estimate. */
+  svg: string
+  /** The devices the drawing shows. */
+  device_ids: string[]
+}
+
+/** `POST /api/topology/report/`'s body. */
+export interface TopologyReportRequest {
+  views: TopologyReportView[]
+  sections?: string[]
+  columns?: Record<string, string[]>
+  options?: {
+    title?: string
+    paper?: "a4" | "letter" | "a3"
+    orientation?: "portrait" | "landscape"
+    diagram_orientation?: "portrait" | "landscape"
+    title_block?: boolean
+    toc?: boolean | null
+    dividers?: "auto" | "full" | "compact"
+    /** Several views: one PDF with a chapter each, or a ZIP of PDFs. */
+    output?: "pdf" | "zip"
+    cover?: boolean
+    cover_title?: string
+    cover_subtitle?: string
+    cover_project?: string
+    cover_background?: ReportCoverBackground
+    /** This report's cover and chapter banner colours. */
+    cover_colors?: { horizon: string; wave: string; crest: string }
+    /** The sensitivity label every page is marked with. */
+    sensitivity_label?: string
+  }
+}
+
+/** `POST /api/<type>/report/?estimate=1`: what the report would cost. */
+export interface ObjectReportEstimate {
+  cells: number
+  /** Objects with details, and the cover page. */
+  pages: number
+  seconds: number
+  mode: "now" | "background" | "too_large"
+  /** Table cells that fit now and in the background. */
+  fits: { now: number; background: number }
+  /** Too large: what fits. */
+  detail?: string
+}
+
+/** `POST /api/<type>/report/?print=1`: a link now, or a background job
+ * (202) to poll at `status`. */
+export type ObjectReportStarted =
+  | { url: string }
+  | { job: string; status: string; state: string; seconds: number }
+
+/** `GET /api/<type>/report/job/<token>/`. */
+export interface ObjectReportJobStatus {
+  state: "queued" | "waiting" | "running" | "done" | "failed"
+  /** 0-95, the render's time so far against its estimate. */
+  progress?: number
+  url?: string
+  detail?: string
+}
+
+/** `POST /api/<type>/report/`'s body. */
+export interface ObjectReportRequest {
+  ids?: string[]
+  filters?: Record<string, string | string[]>
+  sections?: string[]
+  /** Per section, and `list` for the objects' table. */
+  columns?: Record<string, string[]>
+  options?: {
+    title?: string
+    paper?: "a4" | "letter" | "a3"
+    orientation?: "portrait" | "landscape"
+    group_by?: string | null
+    include_summary?: boolean
+    list_table?: boolean
+    per_object?: boolean
+    /** Prefixes: each list row followed by its IP addresses. */
+    show_ips?: boolean
+    last?: number
+    /** A cover page before the report (api/report_cover.py). */
+    cover?: boolean
+    cover_title?: string
+    /** Blank for none; absent for the generated one. */
+    cover_subtitle?: string
+    cover_project?: string
+    cover_background?: ReportCoverBackground
+    /** This report's cover colours, in place of the tenant's. */
+    cover_colors?: { horizon: string; wave: string; crest: string } | null
+    /** The sensitivity label the report is marked with; null for none. */
+    sensitivity_label?: string | null
+  }
+}
+
+/** GET /api/virtualization-sources/<id>/network-plan/ - read-only. */
+export interface NetworkPlanRef {
+  id: string
+  name: string
+}
+export interface NetworkPlanCable {
+  id: string
+  numid: number | null
+  label: string
+}
+export interface NetworkPlanNic {
+  vm: NetworkPlanRef
+  device: NetworkPlanRef
+  interface: NetworkPlanRef
+  cable: NetworkPlanCable
+  nic: string | null
+  mac: string
+  current: string | null
+  wanted: string
+}
+export interface NetworkPlan {
+  source: NetworkPlanRef
+  device: NetworkPlanRef | null
+  zone: string
+  generated_at: string
+  counts: Record<string, number>
+  vnets_to_create: {
+    name: string
+    zone: string
+    tag: number | null
+    suggested: boolean
+    cables: NetworkPlanCable[]
+  }[]
+  nics_wrong_vnet: NetworkPlanNic[]
+  nics_without_vnet: NetworkPlanNic[]
+  unused_vnets: {
+    name: string
+    zone: string
+    tag: number | null
+    alias: string
+  }[]
+  duplicates: { vnet: string; cables: NetworkPlanCable[] }[]
+  conflicts: {
+    kind: string
+    detail: string
+    cable?: NetworkPlanCable
+    vm?: NetworkPlanRef
+    interface?: NetworkPlanRef
+  }[]
+  cables_skipped: { cable: NetworkPlanCable; reason: string }[]
+  notes: string[]
+}
+
+// ─── Known vulnerabilities (#451) ────────────────────────────────────────
+
+export type VulnUpdateSource = "upload" | "server" | "browser"
+export type VulnImportKind = "nvd" | "osv" | "msrc" | "kev" | "epss"
+export type VulnPriority = "fix_first" | "high" | "medium" | "low"
+export type VulnSeverity = "critical" | "high" | "medium" | "low" | "none" | ""
+export type VulnConfidence = "exact" | "range" | "partial"
+export type VulnRunStatus = "running" | "ok" | "failed" | "abandoned"
+/** DRF sends decimals as strings. */
+export type DecimalValue = string | number
+
+export interface VulnSyncRun {
+  id: string
+  via: VulnUpdateSource
+  status: VulnRunStatus
+  started_at: string
+  finished_at: string | null
+  started_by: string | null
+  plan: Record<string, unknown> | null
+  counts: Record<string, unknown> | null
+  error: string
+}
+
+/** GET /api/vulnerabilities/settings/ - everyone reads `enabled`; the rest
+ * is there for a deployment admin only (`can_manage`). */
+export interface VulnSettings {
+  enabled: boolean
+  can_manage?: boolean
+  update_source?: VulnUpdateSource
+  update_sources?: VulnUpdateSource[]
+  nvd_url?: string
+  epss_url?: string
+  kev_url?: string
+  osv_url?: string
+  sync_epss?: boolean
+  sync_kev?: boolean
+  /** Microsoft's monthly documents (server and upload modes only). */
+  sync_msrc?: boolean
+  msrc_url?: string
+  msrc?: { months: number; newest: string | null; last_read_at: string | null }
+  nvd_api_key_set?: boolean
+  last_sync_at?: string | null
+  last_sync_status?: string
+  last_sync_error?: string
+  last_sync_via?: string
+  last_run?: VulnSyncRun | null
+  records?: number
+  records_by_kind?: { cpe: number; purl: number; msrc?: number }
+  import_kinds?: VulnImportKind[]
+  import_max_bytes?: number
+}
+
+export interface VulnSettingsPatch {
+  enabled?: boolean
+  update_source?: VulnUpdateSource
+  nvd_url?: string
+  epss_url?: string
+  kev_url?: string
+  osv_url?: string
+  sync_epss?: boolean
+  sync_kev?: boolean
+  sync_msrc?: boolean
+  msrc_url?: string
+  nvd_api_key?: string
+  nvd_api_key_clear?: boolean
+}
+
+export interface VulnRecordBrief {
+  vuln_id: string
+  aliases: string[]
+  summary: string
+  published: string | null
+  cvss_version: string
+  cvss_score: DecimalValue | null
+  cvss_severity: VulnSeverity
+  attack_vector: string
+  kev: boolean
+  kev_added: string | null
+  kev_due: string | null
+  epss: DecimalValue | null
+  epss_percentile: DecimalValue | null
+  analysed: boolean
+}
+
+export interface VulnRef {
+  id: string
+  name: string
+}
+
+export interface VulnMatch {
+  id: string
+  cve: VulnRecordBrief
+  priority: VulnPriority
+  confidence: VulnConfidence
+  /** `os_build`: the host's Windows build against Microsoft's fixed builds
+   * (no mapping, no package; `version` is the build). */
+  via: "platform" | "application" | "package" | "os_build"
+  version: string
+  device: VulnRef | null
+  virtual_machine: VulnRef | null
+  installed_software: {
+    id: string
+    version: string
+    application: VulnRef | null
+  } | null
+  /** Null for a match through an inventoried package (`via: "package"`). */
+  mapping: { id: string; identifier: string; platform?: VulnRef | null } | null
+  /** The package discovery read from the host (`via: "package"`). */
+  host_package?: {
+    id: string
+    name: string
+    version: string
+    arch: string
+    source_name: string
+    ecosystem: string
+    purl: string
+  } | null
+  /** The exception that covers it, if one does. */
+  exception: VulnExceptionBrief | null
+  first_seen_at: string
+  last_seen_at: string
+  resolved_at: string | null
+}
+
+export type VulnExceptionStatus = "not_applicable" | "risk_accepted"
+export type VulnExceptionScope =
+  "device" | "virtual_machine" | "platform" | "application" | "tenant"
+
+export interface VulnExceptionBrief {
+  id: string
+  numid: number | null
+  status: VulnExceptionStatus
+  scope: VulnExceptionScope
+  expires_on: string | null
+  owner_name: string
+}
+
+export type VulnVersionScheme =
+  | "auto"
+  | "cisco_ios"
+  | "cisco_iosxe"
+  | "cisco_nxos"
+  | "junos"
+  | "arista_eos"
+  | "semver"
+  | "pep440"
+  | "dpkg"
+  | "apk"
+  | "rpm"
+  | "generic"
+
+export interface ProductMapping {
+  id: string
+  numid: number | null
+  subject_type: "platform" | "devicetype" | "application"
+  platform: VulnRef | null
+  device_type: VulnRef | null
+  application: VulnRef | null
+  kind: "cpe" | "purl"
+  part: "" | "o" | "a" | "h"
+  vendor: string
+  product: string
+  identifier: string
+  version_scheme: VulnVersionScheme
+  /** The scheme in force (`auto` resolved). */
+  scheme: VulnVersionScheme
+  enabled: boolean
+  coverage: Record<string, number>
+  matched_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ProductMappingWrite {
+  platform?: string
+  device_type?: string
+  application?: string
+  identifier?: string
+  version_scheme?: VulnVersionScheme
+  enabled?: boolean
+}
+
+export interface VulnCoverageRow {
+  mapping: ProductMapping
+  objects: number
+  matched: number
+  blank_version: number
+  version_not_understood: number
+  records: Record<string, number>
+}
+
+export interface CpeSearchRow {
+  part: string
+  vendor: string
+  product: string
+  cpe: string
+  /** Local: records in the store naming it. */
+  cves?: number
+  /** Remote: an example title and how many CPE names NVD has for it. */
+  example_title?: string
+  names?: number
+  deprecated?: boolean
+}
+
+export interface CpeSearchResult {
+  query: string
+  typed: CpeSearchRow | null
+  local: CpeSearchRow[]
+  remote: CpeSearchRow[]
+  remote_status: "ok" | "cached" | "off" | "limited" | "error"
+  remote_error: string
+  retry_after?: number
+  /** Where the store's records come from; NVD is asked only for `server`. */
+  update_source?: VulnUpdateSource
+}
+
+/** A device's or VM's open vulnerability records (the list column). */
+export interface HostVulnerabilities {
+  open: number
+  /** The worst priority among them; "" when none is open. */
+  priority: VulnPriority | ""
+  kev: boolean
+}
+
+/** `vulnerability_summary` on device and VM table rows and detail reads
+ * (#451): the open matches no exception covers - what the host's
+ * Vulnerabilities tab lists by default. Null while the feature is off and
+ * on the plain list. */
+export interface HostVulnerabilitySummary {
+  open: number
+  /** The worst CVSS severity among them; "" when none is open or scored. */
+  worst_severity: VulnSeverity
+  max_cvss: number | null
+  fix_first: number
+  kev: number
+}
+
+/** GET /api/vulnerabilities/ - one row per record matched in the tenant. */
+export interface VulnRecordRow extends VulnRecordBrief {
+  /** The record id again, as every list row's key. */
+  id: string
+  priority: VulnPriority | ""
+  devices: number
+  virtual_machines: number
+  installs: number
+  matches: number
+  /** Its matches an exception covers (not in the other counts). */
+  excepted: number
+  first_seen_at: string
+}
+
+/** GET /api/vulnerabilities/<id>/ - the record with its open matches. */
+export interface VulnRecordDetail extends VulnRecordBrief {
+  last_modified: string | null
+  vuln_status: string
+  rejected: boolean
+  cvss_vector: string
+  cvss_verified: boolean
+  cwes: string[]
+  references: { url: string; tags?: string[] }[]
+  fixed_in: {
+    part?: string
+    vendor?: string
+    product?: string
+    version: string
+  }[]
+  osv_fixed_in: { ecosystem: string; name: string; version: string }[]
+  /** Microsoft's fixed builds per Windows product. */
+  msrc_fixed_in?: {
+    product: string
+    month: string
+    fixed: string[]
+    kbs: string[]
+  }[]
+  kev_action: string
+  kev_ransomware: string
+  epss_date: string | null
+  source: string
+  fetched_at: string | null
+  priority: VulnPriority
+  affected_count: number
+  excepted_count: number
+  affected: VulnMatch[]
+}
+
+/** GET /api/vulnerabilities/summary/ - the dashboard widget's numbers. */
+export interface VulnSummary {
+  records: number
+  devices: number
+  virtual_machines: number
+  matches: number
+  kev: number
+  critical: number
+  new_this_week: number
+  excepted: number
+  excepted_records: number
+  by_priority: Record<VulnPriority, number>
+}
+
+export type VulnAnalysisState =
+  "not_affected" | "false_positive" | "exploitable"
+export type VulnAnalysisJustification =
+  | ""
+  | "code_not_present"
+  | "code_not_reachable"
+  | "requires_configuration"
+  | "requires_dependency"
+  | "requires_environment"
+  | "protected_by_compiler"
+  | "protected_at_runtime"
+  | "protected_at_perimeter"
+  | "protected_by_mitigating_control"
+export type VulnAnalysisResponse =
+  | "can_not_fix"
+  | "will_not_fix"
+  | "update"
+  | "rollback"
+  | "workaround_available"
+
+/** GET /api/vulnerability-exceptions/ - a decision about one record. */
+export interface VulnException {
+  id: string
+  numid: number | null
+  cve: {
+    id: string
+    vuln_id: string
+    aliases: string[]
+    cvss_score: DecimalValue | null
+    cvss_severity: VulnSeverity
+    kev: boolean
+    summary: string
+  }
+  scope: VulnExceptionScope
+  device: VulnRef | null
+  virtual_machine: VulnRef | null
+  platform: VulnRef | null
+  application: VulnRef | null
+  status: VulnExceptionStatus
+  reason: string
+  owner: { id: number; username: string; display_name: string } | null
+  owner_name: string
+  expires_on: string | null
+  active: boolean
+  analysis_state: VulnAnalysisState
+  analysis_justification: VulnAnalysisJustification
+  analysis_response: VulnAnalysisResponse[]
+  cyclonedx: Record<string, unknown>
+  /** Open matches it covers that you may see. */
+  matches: number
+  created_by: { id: number; username: string; display_name: string } | null
+  expiry_notified_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+/** POST/PATCH /api/vulnerability-exceptions/. Record and scope only on
+ * create. */
+export interface VulnExceptionWrite {
+  vuln_id?: string
+  status?: VulnExceptionStatus
+  reason?: string
+  owner_id?: number | null
+  expires_on?: string | null
+  device_id?: string
+  virtual_machine_id?: string
+  platform_id?: string
+  application_id?: string
+  analysis_state?: VulnAnalysisState
+  analysis_justification?: VulnAnalysisJustification
+  analysis_response?: VulnAnalysisResponse[]
+}
+
+/** GET /api/vulnerability-exceptions/scopes/ - what the caller may create. */
+export interface VulnExceptionScopes {
+  scopes: VulnExceptionScope[]
+  site_limited: boolean
+  /** May name another owner (the people picker's rule); else it is `you`. */
+  can_pick_owner: boolean
+  you: { id: number; username: string; display_name: string }
+}
+
+export type VulnNotifyOn = "fix_first" | "critical" | "kev"
+
+export interface VulnPolicy {
+  kev_is_fix_first: boolean
+  fix_first_epss: DecimalValue
+  fix_first_cvss: DecimalValue
+  high_cvss: DecimalValue
+  high_epss: DecimalValue
+  high_epss_cvss: DecimalValue
+  medium_cvss: DecimalValue
+  notify_on: VulnNotifyOn[]
+  notify_enabled: boolean
+  updated_at: string
+  can_change: boolean
+}
+
+// ─── Discovery (#451 B2) ─────────────────────────────────────────────────
+
+export interface DiscoveryStatus {
+  /** The deployment switch, whichever way it is set. */
+  deployment_enabled: boolean
+  deployment: {
+    enabled: boolean
+    /** `env`: DANBYTE_DISCOVERY_ENABLED locks it; `setting`: stored, changed
+     * on the Discovery card by deployment admins. */
+    source: "env" | "setting"
+    changed_by: string
+    changed_at: string | null
+    can_change: boolean
+  }
+  /** The tenant's Discovery integration toggle. */
+  enabled: boolean
+  /** Both on. */
+  active: boolean
+  can_manage: boolean
+  /** Run now may offer "Accept new host keys" on this deployment. */
+  first_use_keys_allowed: boolean
+}
+
+export interface DiscoverySettings {
+  deny_subnets: string[]
+  /** The transports discovery may log in with, tried in this order. */
+  transports: { ssh_key: boolean; ssh_password: boolean; winrm: boolean }
+  winrm: {
+    /** WinRM can be switched on: built in and not forbidden. */
+    available: boolean
+    /** Badge text when it cannot: "Not available in this build", … */
+    label: string
+    reason: string
+  }
+  /** Service scans may use an nmap the admin installed (#451 B4). */
+  nmap: {
+    /** Found, runnable and not forbidden by the deployment. */
+    available: boolean
+    enabled: boolean
+    path: string
+    version: string
+    /** "nmap 7.95 at /usr/bin/nmap", "Not found", … */
+    label: string
+    reason: string
+    /** Outposts whose agent found an nmap it may run. */
+    outposts?: string[]
+  }
+  can_change: boolean
+  updated_at: string
+}
+
+export type InventoryRunStatus =
+  | "queued"
+  | "running"
+  | "ok"
+  | "partial"
+  | "failed"
+  | "skipped"
+  | "nothing_read"
+
+export type InventoryHostStatus =
+  | "ok"
+  | "auth_failed"
+  | "host_key_refused"
+  | "tls_refused"
+  | "unreachable"
+  | "timeout"
+  | "unsupported"
+  | "failed"
+  | "no_credential"
+  | "no_address"
+  | "exempt"
+  | "denied"
+  | "maintenance"
+  | "blocked"
+  /** A run on Outposts: why a host was not handed to one. */
+  | "no_outpost"
+  | "outpost_offline"
+  | "outpost_unsupported"
+
+export interface InventoryRunCounts {
+  hosts?: number
+  ok?: number
+  packages?: number
+  changed?: number
+  [status: string]: number | undefined
+}
+
+/** `inventory` reads packages; `service_scan` scans TCP ports (#451 B3). */
+export type DiscoveryProfileKind = "inventory" | "service_scan"
+
+/** Where a profile runs: the server, one Outpost, or each host's Outpost. */
+export type DiscoveryRunsOn = "server" | "outpost" | "host"
+
+export interface DiscoveryOutpostAbility {
+  ok: boolean
+  /** The host status a run would record when it cannot ("" when it can). */
+  status: "" | "no_outpost" | "outpost_offline" | "outpost_unsupported"
+  reason: string
+}
+
+/** An Outpost as the Runs on picker shows it (`/api/discovery/outposts/`). */
+export interface DiscoveryOutpost {
+  id: string
+  name: string
+  enabled: boolean
+  transport: "pull" | "ssh"
+  online: boolean
+  last_seen_at: string | null
+  agent_version: string
+  /** The discovery kinds its agent advertised; empty for an older agent. */
+  kinds: DiscoveryProfileKind[]
+  nmap_version: string
+  can: {
+    inventory: DiscoveryOutpostAbility
+    service_scan: DiscoveryOutpostAbility
+    nmap: DiscoveryOutpostAbility
+  }
+}
+
+export interface InventoryProfile {
+  id: string
+  numid: number | null
+  name: string
+  description: string
+  enabled: boolean
+  kind: DiscoveryProfileKind
+  /** Service scan: ports and "a-b" ranges; empty = the default list. */
+  ports: (number | string)[]
+  /** Service scan: new connections per second across a run. */
+  connects_per_second: number
+  /** The deployment's ceiling on connects_per_second. */
+  rate_cap: number
+  /** Service scan engine (#451 B4). */
+  scan_engine: "builtin" | "nmap"
+  /** nmap only: --version-intensity 0-5 and the timing template -T2..-T4. */
+  nmap_version_intensity: number
+  nmap_timing: number
+  /** Where it runs; a run on Outposts never falls back to the server. */
+  runs_on: DiscoveryRunsOn
+  outpost_id: string | null
+  outpost: DiscoveryOutpost | null
+  site_ids: string[]
+  prefix_ids: string[]
+  device_ids: string[]
+  virtual_machine_ids: string[]
+  /** The monitoring policy scope kinds, resolved by the monitoring resolver. */
+  region_ids: string[]
+  vrf_ids: string[]
+  platform_ids: string[]
+  device_type_ids: string[]
+  device_role_ids: string[]
+  /** Everything in the tenant; set only with `confirm_global: true`. */
+  scope_global: boolean
+  scope: {
+    sites: { id: string; name: string }[]
+    prefixes: { id: string; name: string }[]
+    devices: { id: string; name: string }[]
+    virtual_machines: { id: string; name: string }[]
+    regions: { id: string; name: string }[]
+    vrfs: { id: string; name: string }[]
+    platforms: { id: string; name: string }[]
+    device_types: { id: string; name: string }[]
+    device_roles: { id: string; name: string }[]
+    global: boolean
+  }
+  interval_hours: number
+  window_start: string | null
+  window_end: string | null
+  max_concurrency: number
+  timeout_seconds: number
+  authorisation: string
+  authorised: boolean
+  authorised_by_name: string
+  authorised_at: string | null
+  /** A shared credential tried right after each host's own. */
+  shared_credential_id: string | null
+  shared_credential: { id: string; name: string; kind: string } | null
+  /** Why it cannot run now; "" when it can. */
+  blocked_reason: string
+  /** The caller's change/delete rights on this profile. */
+  permissions?: ObjectPerms
+  last_run_at: string | null
+  last_run: {
+    id: string
+    status: InventoryRunStatus
+    created_at: string
+    finished_at: string | null
+    counts: InventoryRunCounts
+  } | null
+  created_at: string
+  updated_at: string
+}
+
+/** A monitoring policy's scope as profile fields, for the profile dialog's
+ * copy (`/api/discovery/policy-scope/<id>/`). A copy, not a link. */
+export interface DiscoveryPolicyScope {
+  id: string
+  scope: string
+  scope_label: string
+  target: { id: string; name: string } | null
+  global: boolean
+  /** The profile field the target lands in, e.g. "device_role_ids". */
+  field: string | null
+  /** The policy narrows its scope with filters or a target, not copied. */
+  filters: boolean
+  copyable: boolean
+  reason: string
+}
+
+export interface InventoryRun {
+  id: string
+  profile: { id: string; name: string }
+  trigger: "manual" | "schedule"
+  kind: DiscoveryProfileKind
+  started_by_name: string
+  /** The profile's authorisation when the run was queued, and who
+   * recorded it; blank on runs from before it was kept. */
+  authorisation?: string
+  authorised_by_name?: string
+  engine: string
+  status: InventoryRunStatus
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  counts: InventoryRunCounts
+  /** One line by reason: "61 without a credential". */
+  summary: string
+  /** Run now with "Accept new host keys" ticked. */
+  accept_new_host_keys: boolean
+  errors: string[]
+  /** A run on Outposts: hosts still waiting for or with their Outpost. */
+  outstanding?: number
+  /** Detail only: whether the store has advisory data for the packages
+   * this run brought; null when that does not apply. */
+  advisories?: PackageAdvisoryState | null
+}
+
+/** Whether the vulnerability store holds advisory data for packages read
+ * after its last fetch (#451, `discovery.advisories`). */
+export interface PackageAdvisoryState {
+  mode: "upload" | "server" | "browser" | ""
+  /** `no_source`: OSV publishes no advisories for the host's distribution,
+   * so its packages are never matched. */
+  state: "fetched" | "not_fetched" | "queued" | "running" | "no_source"
+  last_fetch: string | null
+  /** With `no_source`: the distribution, "Fedora". */
+  distribution?: string
+  /** The caller may sync or import (deployment admin). */
+  can_sync?: boolean
+}
+
+/** How discovery read a host, most secure first; `ssh` is an older run. */
+export type InventoryTransport = "ssh_key" | "ssh_password" | "winrm" | "ssh"
+
+export interface InventoryHostResult {
+  id: string
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  address: string
+  status: InventoryHostStatus
+  transport: InventoryTransport | ""
+  /** Each transport considered, in order: skipped (and why) or what it
+   * answered. */
+  attempts: { transport: InventoryTransport; outcome: string; reason: string }[]
+  /** "host", "shared: <name>", or "" when nothing was tried. */
+  credential_source: string
+  /** The host's key was accepted on first use by this run. */
+  key_first_use: boolean
+  message: string
+  packages: number
+  added: number
+  removed: number
+  updated: number
+  finished_at: string | null
+  /** Service scan: the address scanned, open ports, connections made. */
+  ip_address?: string | null
+  services?: number
+  connects?: number
+  /** What read it: "server", or "outpost: <name>"; "" when nothing did. */
+  engine?: string
+}
+
+export type ServiceConfidence = "high" | "medium" | "low"
+
+/** An open TCP port a service scan found (`/api/discovery/services/`). */
+export interface ObservedService {
+  id: string
+  address: string
+  port: number
+  protocol: string
+  ip_address: string
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  service_name: string
+  banner: string
+  product: string
+  vendor: string
+  version: string
+  cpe: string
+  os_guess: string
+  source: "danbyte" | "recog" | "nmap" | "banner" | "port"
+  rule: string
+  confidence: ServiceConfidence
+  http: {
+    status?: number
+    server?: string
+    powered_by?: string
+    location?: string
+    title?: string
+  }
+  tls: {
+    subject_cn?: string
+    issuer_cn?: string
+    not_after?: string
+    fingerprint_sha256?: string
+    self_signed?: boolean
+  }
+  certificate: string | null
+  first_seen: string
+  last_seen: string
+  gone_at: string | null
+  run: string | null
+}
+
+export type FindingKind =
+  | "service"
+  | "software"
+  | "cpe"
+  // From the package inventory (#451).
+  | "platform"
+  | "application"
+  | "link"
+
+/** A host and the package that put it in an `application`/`link` finding. */
+export interface FindingPackageEvidence {
+  kind: "device" | "virtual_machine"
+  id: string
+  name: string
+  package: string
+  version: string
+}
+
+export interface FindingEvidence {
+  observed_id: string
+  address: string
+  port: number
+  protocol: string
+  service_name: string
+  banner: string
+  source: ObservedService["source"]
+  rule: string
+  confidence: ServiceConfidence
+  product: string
+  vendor: string
+  version: string
+  cpe: string
+  last_seen: string
+}
+
+/** A proposal in the review queue (`/api/discovery/findings/`). */
+export interface DiscoveryFinding {
+  id: string
+  kind: FindingKind
+  host: { kind: "device" | "virtual_machine"; id: string; name: string } | null
+  title: string
+  proposal: {
+    name?: string
+    protocol?: string
+    port?: number
+    application?: { id: string; name: string } | null
+    application_name?: string
+    version?: string
+    identifier?: string
+    /** `platform`: the tenant's platform (null: create one), its name, the
+     * host's platform now and the end-of-life cycle it gets. */
+    platform?: { id: string; name: string } | null
+    platform_name?: string
+    current?: { id: string; name: string } | null
+    eol?: { product: string; cycle: string } | null
+    /** `application` / `link`. */
+    software?: string
+    package_names?: string[]
+    hosts?: number
+  }
+  /** `platform`: what the read found. */
+  os?: {
+    os_id: string
+    version_id: string
+    pretty_name: string
+    collected_at: string
+  }
+  /** `application` / `link`: up to 20 hosts with the package. */
+  packages?: FindingPackageEvidence[]
+  confidence: ServiceConfidence
+  ignored: boolean
+  evidence: FindingEvidence[]
+}
+
+export interface FindingsPage extends Paginated<DiscoveryFinding> {
+  totals: Record<FindingKind, number>
+}
+
+/** A host as a profile's scope resolves now (`.../hosts/`). */
+export interface InventoryScopeHost {
+  kind: "device" | "virtual_machine" | "ipaddress"
+  ip_address?: { id: string; address: string }
+  id: string
+  name: string
+  address: string
+  status: InventoryHostStatus | "ready"
+  message: string
+  credential: { id: string; name: string } | null
+  credential_source: string
+  scan_exempt: boolean
+  /** "server", or the "outpost: <name>" that would read it. */
+  engine?: string
+  /** Whether the caller may set its scan_exempt. */
+  permissions?: { change: boolean }
+}
+
+/** `POST /api/discovery/exempt/` with `objects`. */
+export interface ScanExemptManyResult {
+  updated: { kind: string; id: string }[]
+  scan_exempt: boolean
+  not_found: number
+}
+
+/** An observed SSH host key nobody has accepted yet (`…/host-keys/`). */
+export interface PendingHostKey {
+  id: string
+  device: { id: string; name: string } | null
+  virtual_machine: { id: string; name: string } | null
+  address: string
+  key_type: string
+  fingerprint: string
+  first_seen: string | null
+  last_seen: string | null
+  /** The host has an accepted key of this type and this one differs. */
+  mismatch: boolean
+  can_accept: boolean
+}
+
+export interface HostKeyAcceptResult {
+  accepted: string[]
+  refused: { id: string; reason: string }[]
+  not_found: number
+}
+
+export type SharedCredentialKind =
+  | "ssh_password"
+  | "ssh_key"
+  | "https_login"
+  | "windows_login"
+  | "proxmox"
+  | "vmware"
+  | "winrm_cert"
+
+/** A login shared by every host its scope matches (Settings → Credentials). */
+export interface SharedCredential {
+  id: string
+  name: string
+  kind: SharedCredentialKind
+  username: string
+  port: number | null
+  secret_managed: boolean
+  secret_provider: string
+  secret_path: string
+  secret_set: boolean
+  description: string
+  enabled: boolean
+  weight: number
+  fall_through: boolean
+  applies_to_devices: boolean
+  applies_to_vms: boolean
+  all_hosts: boolean
+  role_ids: string[]
+  device_type_ids: string[]
+  platform_ids: string[]
+  site_ids: string[]
+  tag_ids: string[]
+  scope: {
+    roles: { id: string; name: string; color: string }[]
+    device_types: { id: string; name: string }[]
+    platforms: { id: string; name: string }[]
+    sites: { id: string; name: string }[]
+    tags: { id: string; name: string; color: string }[]
+  }
+  created_at: string
+  updated_at: string
+}
+
+export interface SharedCredentialMatches {
+  count: number
+  sample: { kind: "device" | "virtual_machine"; id: string; name: string }[]
+}
+
+export interface HostPackage {
+  id: string
+  name: string
+  version: string
+  arch: string
+  source_name: string
+  source_version: string
+  /** `generic`: a Windows program - inventory only, never matched. */
+  type: "deb" | "rpm" | "apk" | "generic"
+  ecosystem: string
+  purl: string
+  publisher: string
+  first_seen: string
+  last_seen: string
+  /** The application whose package names take it (#451); null when none,
+   * or without application view. */
+  application?: { id: string; name: string } | null
+  /** Open matches through this package no exception covers, with the
+   * worst CVSS severity; null while vulnerability data is off. */
+  cves?: { count: number; severity: VulnSeverity | "" } | null
+}
+
+export interface HostOsFact {
+  os_id: string
+  version_id: string
+  codename: string
+  pretty_name: string
+  ecosystem: string
+  package_manager: string
+  /** Windows: build and UBR (`version_id` holds 10.0.<build>.<ubr>). */
+  build: string
+  ubr: number | null
+  edition: string
+  display_version: string
+  /** Windows: registry InstallationType (`Server` = Desktop Experience,
+   * `Server Core`, `Client`) and the OS architecture (`x64`, `arm64`, `x86`). */
+  installation_type: string
+  architecture: string
+  hotfixes: { id: string; description: string; installed_on: string }[]
+  features: string[]
+  transport: InventoryTransport | ""
+  collected_at: string
+}
+
+export interface HostPackagePage extends Paginated<HostPackage> {
+  os: HostOsFact | null
+  /** Windows: the Microsoft product it matches as (blank with a `flag`
+   * when it cannot be placed) and its open OS-build CVEs. */
+  os_build?: {
+    product: string
+    build: string
+    flag: "" | "product_unknown" | "ubr_unknown"
+    open: number
+  } | null
+  /** Whether the store holds advisory data for these packages yet; null
+   * while vulnerability data is off or nothing is matched. */
+  advisories?: PackageAdvisoryState | null
+}
+
+// ─── Device dependencies (#450) ─────────────────────────────────────────────
+
+export type DependencyLineStyle = "solid" | "dashed" | "dotted"
+
+/** /api/dependency-media/ - what a dependency runs over (editable catalog). */
+export interface DependencyMedium {
+  id: string
+  name: string
+  slug: string
+  /** #rrggbb or "" for none. */
+  color: string
+  text_color: string
+  /** Lucide icon name, or "". */
+  icon: string
+  line_style: DependencyLineStyle
+  description: string
+  weight: number
+  usage_count: number
+  owning_site: { id: string; name: string } | null
+  permissions?: ObjectPerms
+  created_at: string
+  updated_at: string
+}
+
+/** `?picker=1` on /api/dependency-media/, and a dependency's `medium`. */
+export type DependencyMediumRef = Pick<
+  DependencyMedium,
+  "id" | "name" | "slug" | "color" | "text_color" | "icon" | "line_style"
+>
+
+export interface DependencyMediumWritePayload {
+  name: string
+  slug?: string
+  color: string
+  icon: string
+  line_style: DependencyLineStyle
+  weight: number
+  description: string
+}
+
+export type DependencyKind = "dependency" | "peer"
+
+/** One end of a dependency; null when the caller may not view the device. */
+export interface DependencyEnd {
+  id: string
+  name: string
+  site: { id: string; name: string } | null
+}
+
+/** /api/device-dependencies/ - the downstream depends on the upstream. */
+export interface DeviceDependency {
+  id: string
+  numid: number | null
+  upstream: DependencyEnd | null
+  downstream: DependencyEnd | null
+  kind: DependencyKind
+  kind_display: string
+  medium: DependencyMediumRef | null
+  redundancy_group: string
+  description: string
+  comments: string
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  created_at: string
+  updated_at: string
+}
+
+export interface DeviceDependencyWritePayload {
+  upstream_id?: string
+  downstream_id?: string
+  kind?: DependencyKind
+  medium_id?: string | null
+  redundancy_group?: string
+  description?: string
+}
+
+export type ImpactLevel = "outage" | "reduced_redundancy"
+
+/** GET /api/devices/<id>/impact/ and /api/device-dependencies/impact/. */
+export interface DependencyImpact {
+  root: { id: string; name: string }[]
+  devices: {
+    id: string
+    name: string
+    level: ImpactLevel
+    depth: number
+    via: { id: string; name: string }[]
+    site: { id: string; name: string } | null
+    rack: { id: string; name: string } | null
+  }[]
+  counts: Record<ImpactLevel, number>
+  truncated: boolean
+  impacts: { object_type: string; object_id: string; level: string }[]
+}
+
+export interface DependencyTreeNode {
+  /** The device id, or `hidden-N` for a device the caller may not view. */
+  id: string
+  name: string
+  hidden: boolean
+  site: { id: string; name: string } | null
+  role: { id: string; name: string; color: string } | null
+  status: StatusMini | null
+  /** Worst live check status of the device's addresses. */
+  check: string | null
+}
+
+export interface DependencyTreeEdge {
+  id: string
+  upstream: string
+  downstream: string
+  kind: DependencyKind
+  medium: DependencyMediumRef | null
+  redundancy_group: string
+  description: string
+}
+
+/** One proposal of POST /api/device-dependencies/suggest/. */
+export interface DependencyProposal {
+  /** `<upstream id>:<downstream id>`. */
+  key: string
+  upstream: DependencyEnd
+  downstream: DependencyEnd
+  /** Hops from the core to the downstream. */
+  distance: number
+  /** How the direction was read: one hop closer to the core, or an uplink
+   * port on one side of two devices at one distance. */
+  direction: "distance" | "uplink"
+  evidence: "cable" | "lldp"
+  medium_guess: string
+  medium: DependencyMediumRef | null
+  redundancy_group: string
+  ports: { downstream: string; upstream: string; evidence: "cable" | "lldp" }[]
+}
+
+export interface DependencySuggestion {
+  core: DependencyEnd
+  max_depth: number
+  /** Devices the walk reached, the core included. */
+  reached: number
+  skipped_existing: number
+  truncated: boolean
+  proposals: DependencyProposal[]
+}
+
+/** POST /api/device-dependencies/suggest/confirm/ - one result per row. */
+export interface DependencyConfirmResult {
+  created: number
+  results: (
+    | { index: number; ok: true; id: string }
+    | { index: number; ok: false; errors: Record<string, unknown> }
+  )[]
+}
+
+/** GET /api/devices/<id>/dependencies/. */
+export interface DependencyTree {
+  root: DependencyTreeNode
+  nodes: DependencyTreeNode[]
+  edges: DependencyTreeEdge[]
+  depth: number
+  truncated: { up: boolean; down: boolean }
+  /** The root-cause hold (#450); null with root-cause alerting off. */
+  hold_seconds?: number | null
+  /** Upstreams whose fastest check runs less often than the hold. */
+  slow_upstreams?: { id: string; name: string; interval_seconds: number }[]
+}
+
+// ─── 3D model packs (/api/model-packs/) ─────────────────────────────────────
+
+export type ModelPackStatus =
+  | "checking"
+  | "checked"
+  | "refused"
+  | "installing"
+  | "installed"
+  | "failed"
+  | "replaced"
+
+/** One finding of the pack checker. */
+export interface ModelPackFinding {
+  level: "error" | "warning"
+  path: string
+  message: string
+}
+
+/** One type's row of the pack checker's table. */
+export interface ModelPackPart {
+  kind:
+    | "device-type"
+    | "module-type"
+    | "accessory-type"
+    | "rack-kit"
+    | "rack-type"
+    | "port-part"
+  path: string
+  part: string
+  triangles: number | null
+  far_triangles: number | null
+  bytes: number | null
+  far_bytes: number | null
+  bays: number
+  ports: number
+  leds: number
+  errors: number
+  warnings: number
+}
+
+/** A type the dry run or the install matched or created. */
+export interface ModelPackType {
+  kind:
+    | "device-type"
+    | "module-type"
+    | "accessory-type"
+    | "rack-kit"
+    | "rack-type"
+    | "port-part"
+  path: string
+  name: string
+  action: "matched" | "created" | "error"
+  /** Set once installed. */
+  id: string
+  notes: string[]
+  /** Device and module types: what the import changed on the type. */
+  changes?: { added: number; updated: number; removed: number; kept: number }
+}
+
+export interface ModelPackImport {
+  created: number
+  matched: number
+  errors: number
+  types: ModelPackType[]
+  unused_models: string[]
+}
+
+/** A pack a pack needs (pack.yaml `requires`) and where it stands. */
+export interface ModelPackNeed {
+  id: string
+  state: "installed" | "bundle" | "missing"
+  /** The installed version, if any. */
+  installed: string | null
+  /** Missing: the zip to get. */
+  zip?: string
+  /** Missing, and the pack catalog offers it: "Install with it". */
+  available?: {
+    url: string
+    name: string
+    version: string
+    sha256: string
+    size: number | null
+  }
+}
+
+export interface ModelPackCheck {
+  ok: boolean
+  errors: number
+  warnings: number
+  pack: Record<string, string | string[]>
+  parts: ModelPackPart[]
+  findings: ModelPackFinding[]
+}
+
+/** One pack of a bundle in its check. */
+export interface ModelPackSection {
+  id: string
+  name: string
+  version: string
+  license: string
+  author: string
+  description: string
+  requires: string[]
+  files: { path: string; size: number }[]
+  check: ModelPackCheck
+  import: ModelPackImport | null
+  installed: { id: string; version: string; sha256: string } | null
+  needs: ModelPackNeed[]
+  installable: boolean
+  status: "ready" | "errors" | "installed" | "update"
+}
+
+/** What the install did with one pack of a bundle, or a required pack. */
+export interface ModelPackOutcome {
+  id: string
+  name: string
+  version: string
+  status: "installed" | "skipped" | "failed" | "refused"
+  reason: string
+  via?: "requires"
+  /** The pack's record, once installed. */
+  record?: string
+  superseded?: string[]
+  created?: number
+  matched?: number
+  errors?: number
+}
+
+export interface ModelPack {
+  id: string
+  kind: "pack" | "bundle"
+  slug: string
+  name: string
+  version: string
+  license: string
+  author: string
+  source: "upload" | "url"
+  source_url: string
+  filename: string
+  sha256: string
+  size: number
+  status: ModelPackStatus
+  progress: {
+    phase?: string
+    done?: number
+    total?: number
+    /** A bundle: the pack at work. */
+    pack?: string
+    index?: number
+    count?: number
+  }
+  error: string
+  replace_photos: boolean
+  /** Update from pack: the YAML replaced what was changed here. */
+  overwrite: boolean
+  /** Installs by itself once the check finds nothing to review. */
+  auto_install: boolean
+  requires: string[]
+  /** The bundle a pack was installed from. */
+  bundle: {
+    id: string | null
+    slug: string
+    name: string
+    version: string
+  } | null
+  types: number
+  installable: boolean
+  check_errors: number
+  check_warnings: number
+  created_at: string
+  created_by: string | null
+  installed_at: string | null
+  installed_by: string | null
+}
+
+export interface ModelPackDetail extends ModelPack {
+  report: {
+    refusals?: string[]
+    check?: ModelPackCheck
+    import?: ModelPackImport
+    installed?: { id: string; version: string; sha256?: string } | null
+    needs?: ModelPackNeed[]
+    catalog_error?: string
+    /** A bundle: bundle.yaml, its own problems and a section per pack. */
+    bundle?: {
+      id?: string
+      name?: string
+      description?: string
+      version?: string
+      packs: { id: string; name: string; version: string }[]
+    }
+    problems?: { level: "error" | "warning"; message: string }[]
+    packs?: ModelPackSection[]
+    /** An auto install: where it stands, and why it waits for review. */
+    auto?: {
+      state: "review" | "waiting" | "installing" | ModelPackStatus
+      reasons?: string[]
+    }
+  }
+  result: Partial<ModelPackImport> & {
+    packs?: ModelPackOutcome[]
+    requires?: ModelPackOutcome[]
+  }
+  files: { path: string; size: number }[]
+  /** The packs this one requires, as they stand now. */
+  needs: ModelPackNeed[]
+  history: {
+    id: string
+    version: string
+    status: ModelPackStatus
+    installed_at: string | null
+    installed_by: string | null
+  }[]
+}
+
+/** A pack or bundle in the public device library, as this tenant stands
+ * with it (GET /api/model-packs/library/). */
+export type LibraryPackStatus =
+  "not_installed" | "installed" | "update_available"
+
+export interface LibraryPack {
+  id: string
+  kind: "pack" | "bundle"
+  name: string
+  description: string
+  version: string
+  license: string
+  author: string
+  requires: string[]
+  includes: string[]
+  counts: Record<string, number>
+  types: number
+  size: number | null
+  installed_version: string | null
+  status: LibraryPackStatus
+}
+
+/** One type in the library, slimmed to what the Devices table shows. */
+export interface LibraryDevice {
+  id: string
+  kind: string
+  vendor: string
+  model: string
+  part_number: string
+  family: string
+  category: string
+  packs: string[]
+}
+
+export type ModelPackLibrary =
+  | { offline: true; detail: string; can_install: boolean }
+  | {
+      offline: false
+      can_install: boolean
+      generated: string
+      fetched_at: string
+      packs: LibraryPack[]
+      devices: LibraryDevice[]
+    }
+
+export interface ModelPackLimits {
+  max_bytes: number
+  source_url: string
+  catalog_url: string
+  allowed_hosts: string[]
+  downloads: boolean
+  can_install: boolean
+}
+
+/** First-time setup (GET /api/setup/, core/setup.py). */
+export type SetupStep =
+  | "welcome"
+  | "connectivity"
+  | "use"
+  | "site"
+  | "library"
+  | "integrations"
+  | "done"
+
+export interface SetupState {
+  /** Why the wizard opens by itself for this user, or null. */
+  auto_open: "deployment" | "tenant" | null
+  /** The steps this user may edit, in order. */
+  steps: SetupStep[]
+  deployment: {
+    completed_at: string | null
+    online: boolean
+    auto_update_enabled: boolean
+  } | null
+  tenant: {
+    dismissed: boolean
+    has_sites: boolean
+    interests: string[]
+    netbox_import: boolean
+  } | null
+  interest_choices: { id: string; label: string }[]
+}
+
+/** Getting started (GET /api/setup/checklist/, core/setup_checklist.py). */
+export interface ChecklistItem {
+  id: string
+  title: string
+  detail: string
+  to: string
+  docs: string
+  done: boolean
+}
+
+export interface Checklist {
+  items: ChecklistItem[]
+  done: number
+  total: number
+  dismissed: boolean
 }

@@ -1,4 +1,4 @@
-import { Suspense } from "react"
+import { Suspense, useEffect, useState } from "react"
 import type { ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { GripVertical, Plus, X } from "lucide-react"
@@ -25,6 +25,7 @@ import {
   DEFAULT_GRID_LAYOUT,
   baseWidgetId,
   metaFor,
+  payloadKeys,
 } from "@/components/dashboard/catalog"
 import type { WidgetFit, WidgetId } from "@/components/dashboard/catalog"
 import { ROW_HEIGHT, fromRglLayout, toRglLayout } from "@/lib/dashboard-layout"
@@ -37,6 +38,26 @@ import type { DashItem } from "@/lib/dashboard-layout"
 // Layout items may be instances ("floorplan#2"); the catalog is keyed on the
 // base id.
 export const metaForItem = (id: string) => metaFor(baseWidgetId(id))
+
+/**
+ * The `include` list for a board's payload: the keys its widgets read
+ * (`payloadKeys`). It only grows - adding a widget whose data is missing
+ * asks again, removing one does not - and is undefined until `ids` is known
+ * (null), so the payload is not fetched for a layout still loading.
+ */
+export function useIncludeKeys(ids: string[] | null): string | undefined {
+  const [keys, setKeys] = useState<string[] | undefined>(undefined)
+  const want = ids === null ? null : payloadKeys(ids).join(",")
+  useEffect(() => {
+    if (want === null) return
+    setKeys((cur) => {
+      const next = want ? want.split(",") : []
+      if (cur && next.every((k) => cur.includes(k))) return cur
+      return [...new Set([...(cur ?? []), ...next])].sort()
+    })
+  }, [want])
+  return keys?.join(",")
+}
 
 export const builtinLayout = (): DashItem[] =>
   DEFAULT_GRID_LAYOUT.map(({ id, x, y, w, h }) => ({ id, x, y, w, h }))
@@ -179,8 +200,8 @@ export function DashboardGrid({
             return (
               <div key={it.id}>
                 <WidgetTile
-                  title={w.title}
-                  description={w.description}
+                  title={w.titleOf?.(it.config) ?? w.title}
+                  description={w.hideDescription ? "" : w.description}
                   fit={w.fit ?? "scroll"}
                   editing={editing}
                   interacting={interacting}
@@ -241,9 +262,11 @@ function WidgetTile({
       <div className="mb-2 flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="truncate text-sm font-medium">{title}</div>
-          <div className="truncate text-[11px] text-muted-foreground">
-            {description}
-          </div>
+          {description && (
+            <div className="truncate text-[11px] text-muted-foreground">
+              {description}
+            </div>
+          )}
         </div>
         {editing && (
           <div className="flex shrink-0 items-center gap-0.5">
@@ -292,6 +315,8 @@ export function StatBand({ d }: { d: DashboardData }) {
     value: number | string
     to?: string
     tone?: "ok" | "warn" | "bad"
+    /** A muted note after the number ("+3 explained"). */
+    note?: string
   }[] = [
     { label: "Sites", value: d.counts.sites ?? 0, to: "/sites" },
     { label: "Prefixes", value: d.counts.prefixes ?? 0, to: "/prefixes" },
@@ -316,6 +341,8 @@ export function StatBand({ d }: { d: DashboardData }) {
       value: alerts,
       to: "/alerts",
       tone: alerts > 0 ? "bad" : undefined,
+      // Explained by a down upstream (#450): counted apart.
+      note: d.alerts_explained ? `+${d.alerts_explained} explained` : undefined,
     },
   ]
   const tone = {
@@ -333,6 +360,11 @@ export function StatBand({ d }: { d: DashboardData }) {
               className={`num mt-1 text-2xl font-semibold tracking-tight tabular-nums ${c.tone ? tone[c.tone] : ""}`}
             >
               {typeof c.value === "number" ? c.value.toLocaleString() : c.value}
+              {c.note && (
+                <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                  {c.note}
+                </span>
+              )}
             </div>
           </>
         )

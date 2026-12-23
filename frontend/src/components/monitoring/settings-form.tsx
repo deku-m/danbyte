@@ -1,17 +1,18 @@
-import { useEffect, useState, type ReactNode } from "react"
+import { useEffect, useId, useState, type ReactNode } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type {
   AvailabilityFrame,
   MonitoringSettings,
-  Paginated,
   VRFOption,
 } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { FormText } from "@/components/forms/text"
+import { FormCombobox } from "@/components/forms/combobox"
 import { FormSelect } from "@/components/forms/select"
 import { FRAME_LABEL } from "@/components/monitoring/sla-status"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -24,8 +25,10 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { DevicePicker } from "@/components/device-picker"
+import { Loading } from "@/components/loading"
 import { InfoTip } from "@/components/ui/info-tip"
 import { cardAnchor } from "@/components/settings/settings-card"
+import { HostDiscoverySettings } from "@/components/discovery/host-discovery-settings"
 import { INTERVALS } from "./check-fields"
 import { apiErrorToast } from "@/lib/api-toast"
 import { cn } from "@/lib/utils"
@@ -46,6 +49,7 @@ interface IpStatus {
   name: string
   color: string
   text_color: string
+  available_to: string[]
 }
 
 export function MonitoringSettingsForm() {
@@ -56,12 +60,12 @@ export function MonitoringSettingsForm() {
   })
   const vrfsQ = useQuery({
     queryKey: ["vrfs-picker"],
-    queryFn: () => api<Paginated<VRFOption>>("/api/vrfs/?picker=1"),
+    queryFn: () => apiAll<VRFOption>("/api/vrfs/?picker=1"),
     staleTime: 5 * 60_000,
   })
   const statusesQ = useQuery({
     queryKey: ["statuses-all"],
-    queryFn: () => api<Paginated<IpStatus>>("/api/statuses/"),
+    queryFn: () => apiAll<IpStatus>("/api/statuses/"),
     staleTime: 5 * 60_000,
   })
 
@@ -69,6 +73,13 @@ export function MonitoringSettingsForm() {
   useEffect(() => {
     if (settingsQ.data) setDraft(settingsQ.data)
   }, [settingsQ.data])
+  // IP statuses only, plus any already ticked so it can still be unticked.
+  const ipStatuses = (statusesQ.data?.results ?? []).filter(
+    (s) =>
+      s.available_to.includes("ipaddress") ||
+      draft?.skip_ip_statuses.includes(s.id) ||
+      draft?.flap_exclude_ip_statuses.includes(s.id)
+  )
 
   const save = useMutation({
     mutationFn: (body: Partial<MonitoringSettings>) =>
@@ -92,8 +103,7 @@ export function MonitoringSettingsForm() {
     onError: (err) => apiErrorToast(err),
   })
 
-  if (!draft)
-    return <p className="text-sm text-muted-foreground">Loading settings…</p>
+  if (!draft) return <Loading />
 
   const vrfOptions = vrfsQ.data?.results ?? []
 
@@ -155,6 +165,9 @@ export function MonitoringSettingsForm() {
           ),
           group_notifications: draft.group_notifications,
           group_threshold: Number(draft.group_threshold),
+          root_cause_enabled: draft.root_cause_enabled,
+          root_cause_hold_seconds: Number(draft.root_cause_hold_seconds),
+          root_cause_hold_mode: draft.root_cause_hold_mode,
           discovery_enabled: draft.discovery_enabled,
           discovery_min_prefix_length: Number(
             draft.discovery_min_prefix_length
@@ -172,6 +185,7 @@ export function MonitoringSettingsForm() {
           mac_uplink_threshold: Number(draft.mac_uplink_threshold),
           mac_uplink_lldp: draft.mac_uplink_lldp,
           mac_retention_days: Number(draft.mac_retention_days),
+          snmp_poll_interval_minutes: Number(draft.snmp_poll_interval_minutes),
         })
       }}
     >
@@ -215,7 +229,8 @@ export function MonitoringSettingsForm() {
               onChange={(v) => set("stale_after_days", v)}
             />
             <NumberField
-              label="Outpost offline after N minutes"
+              label="Outpost offline after"
+              unit="minutes"
               hint="No contact this long → offline alert (0 = 3× its poll interval)"
               value={draft.engine_offline_after_minutes}
               onChange={(v) => set("engine_offline_after_minutes", v)}
@@ -245,7 +260,7 @@ export function MonitoringSettingsForm() {
           }
         >
           <div className="flex flex-wrap gap-x-5 gap-y-1.5">
-            {(statusesQ.data?.results ?? []).map((s) => (
+            {ipStatuses.map((s) => (
               <label key={s.id} className="flex items-center gap-2 text-[13px]">
                 <Checkbox
                   checked={draft.skip_ip_statuses.includes(s.id)}
@@ -254,7 +269,7 @@ export function MonitoringSettingsForm() {
                 <span>{s.name}</span>
               </label>
             ))}
-            {statusesQ.data && statusesQ.data.results.length === 0 && (
+            {statusesQ.data && ipStatuses.length === 0 && (
               <span className="text-[13px] text-muted-foreground">
                 No IP statuses defined yet.
               </span>
@@ -311,7 +326,7 @@ export function MonitoringSettingsForm() {
               </span>
             </span>
           </label>
-          <FormSelect
+          <FormCombobox
             label="Default VRF for discovered IPs"
             hint="When neither the interface nor a binding names one"
             value={draft.snmp_default_vrf?.id ?? null}
@@ -328,6 +343,8 @@ export function MonitoringSettingsForm() {
             }
             noneLabel="None"
             options={vrfOptions.map((o) => ({ value: o.id, label: o.name }))}
+            searchPlaceholder="Search VRFs…"
+            emptyText="No VRFs."
           />
           <label className="flex items-start gap-2">
             <Checkbox
@@ -388,6 +405,15 @@ export function MonitoringSettingsForm() {
               value={draft.mac_retention_days}
               onChange={(v) => set("mac_retention_days", v)}
             />
+            <FormSelect
+              label="Poll devices every"
+              info="Polls every device the core polls, MAC table and interface counters included. Devices an Outpost polls are left to it."
+              value={String(draft.snmp_poll_interval_minutes)}
+              onChange={(v: string | null) =>
+                set("snmp_poll_interval_minutes", Number(v ?? 0))
+              }
+              options={SNMP_POLL_OPTIONS}
+            />
           </div>
         </Section>
 
@@ -428,19 +454,11 @@ export function MonitoringSettingsForm() {
                   Clear the DNS name when the lookup returns nothing
                 </span>
               </label>
-              <FormText
+              <ListText
                 label="Nameservers"
                 info="IP addresses, comma separated, asked in this order. They are queried directly, so this machine does not need DNS configured itself - which is the point on a split-horizon network where the host resolves the wrong view. Leave empty to use the host's own resolver. Note that PTR lookups always run here, never on an Outpost."
-                value={(draft.dns_resolvers ?? []).join(", ")}
-                onChange={(v) =>
-                  set(
-                    "dns_resolvers",
-                    v
-                      .split(",")
-                      .map((x) => x.trim())
-                      .filter(Boolean)
-                  )
-                }
+                value={draft.dns_resolvers ?? []}
+                onChange={(v) => set("dns_resolvers", v)}
                 placeholder="10.0.0.45, 10.0.0.46"
               />
             </div>
@@ -470,6 +488,43 @@ export function MonitoringSettingsForm() {
                 hint="New alerts in a batch before grouping"
                 value={draft.group_threshold}
                 onChange={(v) => set("group_threshold", v)}
+              />
+            </div>
+          )}
+
+          {/* Root cause (#450) */}
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id="root-cause-enabled"
+              checked={draft.root_cause_enabled}
+              onCheckedChange={(v) => set("root_cause_enabled", !!v)}
+            />
+            <Label
+              htmlFor="root-cause-enabled"
+              className="text-sm font-medium whitespace-nowrap"
+            >
+              Root-cause alerting
+            </Label>
+            <InfoTip>
+              A device whose upstream is down is explained by it: its alerts
+              stay on the Alerts page but are not sent, and one root-cause
+              message goes out instead, with one more on recovery. Does nothing
+              until device dependencies exist.
+            </InfoTip>
+          </div>
+          {draft.root_cause_enabled && (
+            <div className="ml-6 grid max-w-sm grid-cols-2 gap-3">
+              <NumberField
+                label="Hold"
+                unit="s"
+                min={0}
+                info="How long an alert of a device with upstreams waits for its upstreams' checks before it is sent. 0 sends at once."
+                value={draft.root_cause_hold_seconds}
+                onChange={(v) => set("root_cause_hold_seconds", v)}
+              />
+              <HoldModeSelect
+                value={draft.root_cause_hold_mode}
+                onChange={(v) => set("root_cause_hold_mode", v)}
               />
             </div>
           )}
@@ -614,7 +669,7 @@ export function MonitoringSettingsForm() {
                 tab.)
               </p>
               <div className="flex flex-wrap gap-x-5 gap-y-1.5">
-                {(statusesQ.data?.results ?? []).map((s) => (
+                {ipStatuses.map((s) => (
                   <label
                     key={s.id}
                     className="flex items-center gap-2 text-[13px]"
@@ -626,7 +681,7 @@ export function MonitoringSettingsForm() {
                     <span>{s.name}</span>
                   </label>
                 ))}
-                {statusesQ.data && statusesQ.data.results.length === 0 && (
+                {statusesQ.data && ipStatuses.length === 0 && (
                   <span className="text-[13px] text-muted-foreground">
                     No IP statuses defined yet.
                   </span>
@@ -637,8 +692,8 @@ export function MonitoringSettingsForm() {
         </Section>
 
         <Section
-          title="Discovery & cleanup"
-          hint="Opt-in subnet lifecycle. Turn on discovery per prefix from its Monitoring tab; these are the deployment-wide switches."
+          title="Address discovery"
+          hint="The ping sweep that finds live addresses in prefixes and records them, and the cleanup of discovered ones. Turn it on per prefix from its Monitoring tab."
         >
           <label className="flex items-start gap-2">
             <Checkbox
@@ -719,6 +774,17 @@ export function MonitoringSettingsForm() {
           )}
         </Section>
 
+        {/* Beside the sweep on purpose: both are "discovery", and an
+            operator looking for one should find the other. Host discovery
+            saves as it changes and holds no <form>, so it can sit in this
+            one. */}
+        <Section
+          title="Host discovery"
+          hint="Package inventory and service scans of devices and VMs, run by discovery profiles. Saved as you change it."
+        >
+          <HostDiscoverySettings />
+        </Section>
+
         <Section
           title="Switch-link suggestions"
           hint="SNMP drift proposes which access port each known IP hangs off, joining an ARP table with each switch's MAC table."
@@ -768,25 +834,30 @@ export function MonitoringSettingsForm() {
             </div>
           )}
           <DevicePicker
-            label="Add ARP source"
+            label="Add ARP sources"
             value={null}
             excludeIds={draft.arp_source_devices ?? []}
-            onPickLabel={(id, label) => {
-              // The picker hands the display name over with the id, so the
-              // chip shows the real device immediately - dashed until Save.
+            onPickMany={(items) => {
+              // The picker hands the display names over with the ids, so the
+              // chips show the real devices immediately - dashed until Save.
               // One atomic update (see the remove handler / issue #127).
-              if (!id || (draft.arp_source_devices ?? []).includes(id)) return
-              setDraft(
-                (cur) =>
-                  cur && {
-                    ...cur,
-                    arp_source_devices: [...(cur.arp_source_devices ?? []), id],
-                    arp_source_devices_detail: [
-                      ...(cur.arp_source_devices_detail ?? []),
-                      { id, name: label },
-                    ],
-                  }
-              )
+              setDraft((cur) => {
+                if (!cur) return cur
+                const have = new Set(cur.arp_source_devices ?? [])
+                const fresh = items.filter((o) => !have.has(o.id))
+                if (!fresh.length) return cur
+                return {
+                  ...cur,
+                  arp_source_devices: [
+                    ...(cur.arp_source_devices ?? []),
+                    ...fresh.map((o) => o.id),
+                  ],
+                  arp_source_devices_detail: [
+                    ...(cur.arp_source_devices_detail ?? []),
+                    ...fresh.map((o) => ({ id: o.id, name: o.label })),
+                  ],
+                }
+              })
             }}
             onChange={() => {}}
           />
@@ -821,6 +892,52 @@ export function MonitoringSettingsForm() {
 /** One titled group. A card rather than a border-t divider, so the groups can
  * flow into a masonry grid and use the page width instead of stacking in one
  * narrow column. */
+const parseList = (text: string) =>
+  text
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean)
+
+/**
+ * A comma-separated list typed as free text. The text is kept as typed -
+ * rebuilding it from the parsed list on every keystroke would swallow the
+ * comma the moment it is typed - and only follows `value` when that changes
+ * to something the text does not already say (a load, a reset).
+ */
+function ListText({
+  label,
+  info,
+  value,
+  onChange,
+  placeholder,
+}: {
+  label: string
+  info?: ReactNode
+  value: readonly string[]
+  onChange: (v: string[]) => void
+  placeholder?: string
+}) {
+  const [text, setText] = useState(value.join(", "))
+  const joined = value.join(",")
+  useEffect(() => {
+    setText((t) => (parseList(t).join(",") === joined ? t : value.join(", ")))
+    // `joined` stands for `value`: a new array with the same items is no change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [joined])
+  return (
+    <FormText
+      label={label}
+      info={info}
+      value={text}
+      onChange={(v) => {
+        setText(v)
+        onChange(parseList(v))
+      }}
+      placeholder={placeholder}
+    />
+  )
+}
+
 function Section({
   title,
   hint,
@@ -845,6 +962,15 @@ function Section({
   )
 }
 
+/** "Poll devices every" - the scheduled SNMP poll intervals the server
+ * accepts. */
+export const SNMP_POLL_OPTIONS = [
+  { value: "0", label: "Off" },
+  { value: "15", label: "15 minutes" },
+  { value: "30", label: "30 minutes" },
+  { value: "60", label: "1 hour" },
+]
+
 function NumberField({
   label,
   hint,
@@ -864,8 +990,13 @@ function NumberField({
   value: number
   onChange: (v: number) => void
 }) {
+  // The label names the input (#461).
+  const id = useId()
+  const hintId = hint ? `${id}-hint` : undefined
   const input = (
     <Input
+      id={id}
+      aria-describedby={hintId}
       type="number"
       min={min}
       value={value}
@@ -875,10 +1006,14 @@ function NumberField({
   )
   return (
     <div className="space-y-1">
-      <Label className="flex items-center gap-1 text-xs whitespace-nowrap">
-        {label}
+      {/* The (i) sits beside the label, not in it: inside, it would be read
+          out as part of the input's name. */}
+      <span className="flex items-center gap-1">
+        <Label htmlFor={id} className="text-xs whitespace-nowrap">
+          {label}
+        </Label>
         {info && <InfoTip>{info}</InfoTip>}
-      </Label>
+      </span>
       {unit ? (
         <div className="flex items-center gap-2">
           {input}
@@ -887,7 +1022,58 @@ function NumberField({
       ) : (
         input
       )}
-      {hint && <p className="text-[10px] text-muted-foreground">{hint}</p>}
+      {hint && (
+        <p id={hintId} className="text-[10px] text-muted-foreground">
+          {hint}
+        </p>
+      )}
+    </div>
+  )
+}
+
+/** When a root-cause hold applies (#450). */
+function HoldModeSelect({
+  value,
+  onChange,
+}: {
+  value: MonitoringSettings["root_cause_hold_mode"]
+  onChange: (v: MonitoringSettings["root_cause_hold_mode"]) => void
+}) {
+  const id = useId()
+  return (
+    <div className="space-y-1">
+      <span className="flex items-center gap-1">
+        <Label
+          id={`${id}-label`}
+          htmlFor={id}
+          className="text-xs whitespace-nowrap"
+        >
+          Hold when
+        </Label>
+        <InfoTip>
+          Smart holds only while an upstream is failing or has not been
+          confirmed up within the hold, and asks for that upstream to be checked
+          again. Always holds every alert of a device with upstreams.
+        </InfoTip>
+      </span>
+      <Select
+        value={value}
+        onValueChange={(v) =>
+          onChange(v as MonitoringSettings["root_cause_hold_mode"])
+        }
+      >
+        <SelectTrigger
+          id={id}
+          aria-labelledby={`${id}-label ${id}`}
+          className="h-8 text-sm"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="smart">Upstream unconfirmed</SelectItem>
+          <SelectItem value="always">Always</SelectItem>
+        </SelectContent>
+      </Select>
     </div>
   )
 }
@@ -910,11 +1096,21 @@ function CadenceSelect({
   onChange: (v: number) => void
 }) {
   const known = options.some((o) => o.value === String(value))
+  // The label names the select (#461).
+  const id = useId()
+  const hintId = hint ? `${id}-hint` : undefined
   return (
     <div className="space-y-1">
-      <Label className="text-xs">{label}</Label>
+      <Label id={`${id}-label`} htmlFor={id} className="text-xs">
+        {label}
+      </Label>
       <Select value={String(value)} onValueChange={(v) => onChange(Number(v))}>
-        <SelectTrigger className="h-8 text-sm">
+        <SelectTrigger
+          id={id}
+          aria-labelledby={`${id}-label ${id}`}
+          aria-describedby={hintId}
+          className="h-8 text-sm"
+        >
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -930,7 +1126,11 @@ function CadenceSelect({
           ))}
         </SelectContent>
       </Select>
-      {hint && <p className="text-[10px] text-muted-foreground">{hint}</p>}
+      {hint && (
+        <p id={hintId} className="text-[10px] text-muted-foreground">
+          {hint}
+        </p>
+      )}
     </div>
   )
 }

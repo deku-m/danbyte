@@ -4,10 +4,11 @@ import { toast } from "sonner"
 import { Eye, KeyRound, Pencil, Plus, Trash2 } from "lucide-react"
 
 import { api } from "@/lib/api"
-import type { Paginated } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { apiErrorToast } from "@/lib/api-toast"
 import { useMe } from "@/lib/use-me"
 import { Button } from "@/components/ui/button"
+import { IconTip } from "@/components/icon-tip"
 import { Badge } from "@/components/ui/badge"
 import {
   Dialog,
@@ -38,7 +39,14 @@ import {
 interface DeviceCredential {
   id: string
   name: string
-  kind: "ssh_password" | "ssh_key" | "https_login"
+  kind:
+    | "ssh_password"
+    | "ssh_key"
+    | "https_login"
+    | "windows_login"
+    | "proxmox"
+    | "vmware"
+    | "winrm_cert"
   username: string
   port: number | null
   secret_managed: boolean
@@ -51,6 +59,10 @@ const KINDS = [
   { value: "ssh_password", label: "SSH password" },
   { value: "ssh_key", label: "SSH key" },
   { value: "https_login", label: "HTTPS login" },
+  { value: "windows_login", label: "Windows login" },
+  { value: "proxmox", label: "Proxmox API token" },
+  { value: "vmware", label: "VMware login" },
+  { value: "winrm_cert", label: "WinRM certificate" },
 ]
 const KIND_LABEL: Record<string, string> = Object.fromEntries(
   KINDS.map((k) => [k.value, k.label])
@@ -60,7 +72,14 @@ const KIND_LABEL: Record<string, string> = Object.fromEntries(
  * the configured secret manager (managed) or an external path the operator keeps
  * themselves. Secrets are never shown in the list; the Reveal action (gated on
  * the reveal verb) fetches one on demand. */
-export function DeviceCredentialsCard({ deviceId }: { deviceId: string }) {
+export function DeviceCredentialsCard({
+  deviceId,
+  hostField = "device",
+}: {
+  /** The host's id: a device's, or a VM's with `hostField="virtual_machine"`. */
+  deviceId: string
+  hostField?: "device" | "virtual_machine"
+}) {
   const { canDo } = useMe()
   const canView = canDo("devicecredential", "view")
   const canAdd = canDo("devicecredential", "add")
@@ -75,8 +94,8 @@ export function DeviceCredentialsCard({ deviceId }: { deviceId: string }) {
   const q = useQuery({
     queryKey: ["device-credentials", deviceId],
     queryFn: () =>
-      api<Paginated<DeviceCredential>>(
-        `/api/monitoring/device-credentials/?device=${deviceId}`
+      apiAll<DeviceCredential>(
+        `/api/monitoring/device-credentials/?${hostField}=${deviceId}`
       ),
     enabled: canView,
   })
@@ -125,28 +144,30 @@ export function DeviceCredentialsCard({ deviceId }: { deviceId: string }) {
                 </div>
               </div>
               <div className="ml-auto flex items-center gap-1">
-                {canReveal && c.secret_set && (
-                  <RevealButton id={c.id} />
-                )}
+                {canReveal && c.secret_set && <RevealButton id={c.id} />}
                 {canChange && (
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="h-8 w-8"
-                    onClick={() => setEditing(c)}
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </Button>
+                  <IconTip label="Edit">
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="h-8 w-8"
+                      onClick={() => setEditing(c)}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </Button>
+                  </IconTip>
                 )}
                 {canDelete && (
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    className="h-8 w-8 text-destructive hover:text-destructive"
-                    onClick={() => setDeleting(c)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+                  <IconTip label="Delete">
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="h-8 w-8 text-destructive hover:text-destructive"
+                      onClick={() => setDeleting(c)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </IconTip>
                 )}
               </div>
             </li>
@@ -157,6 +178,7 @@ export function DeviceCredentialsCard({ deviceId }: { deviceId: string }) {
       {(adding || editing) && (
         <CredentialForm
           deviceId={deviceId}
+          hostField={hostField}
           credential={editing}
           onClose={() => {
             setAdding(false)
@@ -164,10 +186,7 @@ export function DeviceCredentialsCard({ deviceId }: { deviceId: string }) {
           }}
         />
       )}
-      <DeleteDialog
-        credential={deleting}
-        onClose={() => setDeleting(null)}
-      />
+      <DeleteDialog credential={deleting} onClose={() => setDeleting(null)} />
     </div>
   )
 }
@@ -194,7 +213,10 @@ function RevealButton({ id }: { id: string }) {
       >
         <Eye className="h-3.5 w-3.5" />
       </Button>
-      <AlertDialog open={value != null} onOpenChange={(o) => !o && setValue(null)}>
+      <AlertDialog
+        open={value != null}
+        onOpenChange={(o) => !o && setValue(null)}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Revealed secret</AlertDialogTitle>
@@ -202,7 +224,10 @@ function RevealButton({ id }: { id: string }) {
               This disclosure is recorded in the change log.
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <pre className="max-h-64 overflow-auto rounded-md border border-border bg-muted/40 p-3 text-xs">
+          <pre
+            tabIndex={0}
+            className="max-h-64 overflow-auto rounded-md border border-border bg-muted/40 p-3 text-xs"
+          >
             {value ? JSON.stringify(value, null, 2) : ""}
           </pre>
           <AlertDialogFooter>
@@ -218,10 +243,12 @@ function RevealButton({ id }: { id: string }) {
 
 function CredentialForm({
   deviceId,
+  hostField,
   credential,
   onClose,
 }: {
   deviceId: string
+  hostField: "device" | "virtual_machine"
   credential: DeviceCredential | null
   onClose: () => void
 }) {
@@ -243,6 +270,7 @@ function CredentialForm({
   const [password, setPassword] = useState("")
   const [privateKey, setPrivateKey] = useState("")
   const [passphrase, setPassphrase] = useState("")
+  const [certificate, setCertificate] = useState("")
   const [provider, setProvider] = useState<"local" | "vault">("local")
   const [path, setPath] = useState("")
 
@@ -255,6 +283,7 @@ function CredentialForm({
     setPassword("")
     setPrivateKey("")
     setPassphrase("")
+    setCertificate("")
     setProvider((credential?.secret_provider as "local" | "vault") || "local")
     setPath(credential?.secret_path ?? "")
     reset()
@@ -263,7 +292,7 @@ function CredentialForm({
   const mutation = useMutation({
     mutationFn: () => {
       const payload: Record<string, unknown> = {
-        device: deviceId,
+        [hostField]: deviceId,
         name: name.trim(),
         kind,
         username: username.trim(),
@@ -273,9 +302,11 @@ function CredentialForm({
       if (managed) {
         // Only send the fields relevant to the kind; blanks on edit keep the
         // stored secret untouched.
-        if (kind === "ssh_key") {
+        if (kind === "ssh_key" || kind === "winrm_cert") {
           if (privateKey) payload.private_key = privateKey
           if (passphrase) payload.passphrase = passphrase
+          if (kind === "winrm_cert" && certificate)
+            payload.certificate = certificate
         } else if (password) {
           payload.password = password
         }
@@ -338,11 +369,14 @@ function CredentialForm({
             <FormSelect
               label="Kind"
               value={kind}
-              onChange={(v) => setKind((v as DeviceCredential["kind"]) ?? "ssh_password")}
+              onChange={(v) =>
+                setKind((v as DeviceCredential["kind"]) ?? "ssh_password")
+              }
               options={KINDS}
             />
             <FormText
               label="Username"
+              required={kind === "ssh_key" || kind === "ssh_password"}
               value={username}
               onChange={setUsername}
               placeholder="netadmin"
@@ -371,14 +405,30 @@ function CredentialForm({
           )}
 
           {managed ? (
-            kind === "ssh_key" ? (
+            kind === "ssh_key" || kind === "winrm_cert" ? (
               <>
+                {kind === "winrm_cert" && (
+                  <FormTextarea
+                    label="Client certificate"
+                    value={certificate}
+                    onChange={setCertificate}
+                    rows={4}
+                    placeholder="-----BEGIN CERTIFICATE-----"
+                    hint={secretHint}
+                    error={fieldErrors.certificate}
+                    info="For WinRM over HTTPS. The certificate must be mapped to a local account on the host; discovery reads only."
+                  />
+                )}
                 <FormTextarea
                   label="Private key"
                   value={privateKey}
                   onChange={setPrivateKey}
                   rows={5}
-                  placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                  placeholder={
+                    kind === "winrm_cert"
+                      ? "-----BEGIN PRIVATE KEY-----"
+                      : "-----BEGIN OPENSSH PRIVATE KEY-----"
+                  }
                   hint={secretHint}
                   error={fieldErrors.private_key}
                 />
@@ -406,27 +456,29 @@ function CredentialForm({
                 Advanced - reference a secret that already exists in your store.
                 Most people should leave the box above checked instead.
               </p>
-            <FormRow>
-              <FormSelect
-                label="Store"
-                value={provider}
-                onChange={(v) => setProvider((v as "local" | "vault") ?? "local")}
-                options={[
-                  { value: "local", label: "Local" },
-                  { value: "vault", label: "Vault" },
-                ]}
-                disabled={!canExternal}
-              />
-              <FormText
-                label="Path"
-                mono
-                value={path}
-                onChange={setPath}
-                placeholder="kv/data/team/ssh"
-                disabled={!canExternal}
-                error={fieldErrors.secret_path}
-              />
-            </FormRow>
+              <FormRow>
+                <FormSelect
+                  label="Store"
+                  value={provider}
+                  onChange={(v) =>
+                    setProvider((v as "local" | "vault") ?? "local")
+                  }
+                  options={[
+                    { value: "local", label: "Local" },
+                    { value: "vault", label: "Vault" },
+                  ]}
+                  disabled={!canExternal}
+                />
+                <FormText
+                  label="Path"
+                  mono
+                  value={path}
+                  onChange={setPath}
+                  placeholder="kv/data/team/ssh"
+                  disabled={!canExternal}
+                  error={fieldErrors.secret_path}
+                />
+              </FormRow>
             </div>
           )}
 
@@ -462,13 +514,16 @@ function DeleteDialog({
     onError: (e) => apiErrorToast(e, "Couldn't delete the credential"),
   })
   return (
-    <AlertDialog open={credential != null} onOpenChange={(o) => !o && onClose()}>
+    <AlertDialog
+      open={credential != null}
+      onOpenChange={(o) => !o && onClose()}
+    >
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Delete {credential?.name}?</AlertDialogTitle>
           <AlertDialogDescription>
-            This removes the reference. A managed secret is also deleted from the
-            store; an external one is left in place.
+            This removes the reference. A managed secret is also deleted from
+            the store; an external one is left in place.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -478,7 +533,7 @@ function DeleteDialog({
               e.preventDefault()
               del.mutate()
             }}
-            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            className="text-destructive-foreground bg-destructive hover:bg-destructive/90"
           >
             {del.isPending ? "Deleting…" : "Delete"}
           </AlertDialogAction>

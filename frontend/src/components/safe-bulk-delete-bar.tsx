@@ -4,6 +4,7 @@ import { Trash2, X } from "lucide-react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
+import type { PrtgDeleteResult } from "@/lib/api"
 import { apiErrorToast } from "@/lib/api-toast"
 import {
   BatchFailure,
@@ -27,8 +28,10 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
+import { FormCheckbox } from "@/components/forms"
 import { Loading } from "@/components/loading"
 import { PendingLabel } from "@/components/pending-label"
+import { prtgDeleteToast } from "@/components/prtg/delete-toast"
 
 /** What a `bulk-delete` endpoint built on the backend's SafeBulkDeleteMixin
  * answers - for a dry run as for the real thing. */
@@ -39,7 +42,37 @@ export interface SafeBulkDeleteResult {
   impact: { label: string; count: number }[]
   /** What the rows let go of but keep, such as a stack's member devices. */
   released?: { label: string; count: number }[]
+  /** Rows that go but are worth naming first, grouped by `label` - a power
+   * feed still cabled to a device. */
+  notes?: SafeBulkDeleteNote[]
   dry_run: boolean
+  /** Devices and VMs, on a dry run the caller may write PRTG for: what the
+   * rows have in PRTG. */
+  prtg?: PrtgDeleteSummary
+  /** Devices and VMs: what the delete did in PRTG. */
+  prtg_results?: PrtgDeleteResult[]
+}
+
+export interface PrtgDeleteSummary {
+  linked: number
+  created: number
+  other: number
+  default_remove: boolean
+}
+
+export interface SafeBulkDeleteNote {
+  id: string
+  name: string
+  label: string
+  detail: string
+}
+
+/** A choice the delete can take, sent as `{[key]: true}` with the dry run
+ * and the delete - a power panel's "delete its feeds too". Offered once the
+ * preview keeps a row. */
+export interface SafeBulkDeleteOption {
+  key: string
+  label: string
 }
 
 export interface SafeBulkDeleteBarProps<T extends { id: string }> {
@@ -55,6 +88,10 @@ export interface SafeBulkDeleteBarProps<T extends { id: string }> {
   actions?: React.ReactNode
   /** Offer Delete (default true). */
   canDelete?: boolean
+  option?: SafeBulkDeleteOption
+  /** Offer "Also remove from PRTG" when the rows are linked there
+   * (devices and VMs). */
+  prtg?: boolean
 }
 
 const plural = (n: number, [one, many]: [string, string]) =>
@@ -71,8 +108,31 @@ export function mergeDeleteAnswers(
     skipped: answers.flatMap((a) => a.skipped),
     impact: sumCounts(answers.map((a) => a.impact)),
     released: sumCounts(answers.map((a) => a.released ?? [])),
+    notes: answers.flatMap((a) => a.notes ?? []),
     dry_run: answers.every((a) => a.dry_run),
+    ...(answers.some((a) => a.prtg)
+      ? {
+          prtg: {
+            linked: sumOf(answers, (a) => a.prtg?.linked ?? 0),
+            created: sumOf(answers, (a) => a.prtg?.created ?? 0),
+            other: sumOf(answers, (a) => a.prtg?.other ?? 0),
+            default_remove: answers.some((a) => a.prtg?.default_remove),
+          },
+        }
+      : {}),
+    ...(answers.some((a) => a.prtg_results)
+      ? { prtg_results: answers.flatMap((a) => a.prtg_results ?? []) }
+      : {}),
   }
+}
+
+/** Notes under their label, labels in the order they first come. */
+export function groupNotes(
+  notes: SafeBulkDeleteNote[]
+): [string, SafeBulkDeleteNote[]][] {
+  const out = new Map<string, SafeBulkDeleteNote[]>()
+  for (const n of notes) out.set(n.label, [...(out.get(n.label) ?? []), n])
+  return [...out]
 }
 
 /**
@@ -92,6 +152,8 @@ export function SafeBulkDeleteBar<T extends { id: string }>({
   onCleared,
   actions,
   canDelete = true,
+  option,
+  prtg,
 }: SafeBulkDeleteBarProps<T>) {
   const [open, setOpen] = useState(false)
   if (selected.length === 0) return null
@@ -131,6 +193,8 @@ export function SafeBulkDeleteBar<T extends { id: string }>({
           endpoint={endpoint}
           noun={noun}
           invalidate={invalidate}
+          option={option}
+          prtg={prtg}
           onClose={() => setOpen(false)}
           onDone={onCleared}
         />
@@ -139,11 +203,15 @@ export function SafeBulkDeleteBar<T extends { id: string }>({
   )
 }
 
-function SafeBulkDeleteDialog({
+/** The confirmation itself, for a bar of its own that offers Delete
+ * beside other actions. */
+export function SafeBulkDeleteDialog({
   ids,
   endpoint,
   noun,
   invalidate,
+  option,
+  prtg,
   onClose,
   onDone,
 }: {
@@ -151,24 +219,39 @@ function SafeBulkDeleteDialog({
   endpoint: string
   noun: [string, string]
   invalidate: string[][]
+  option?: SafeBulkDeleteOption
+  prtg?: boolean
   onClose: () => void
   onDone: () => void
 }) {
   const qc = useQueryClient()
   const url = `${endpoint}bulk-delete/`
   const [progress, setProgress] = useState<BatchProgress | null>(null)
-  const send = (part: string[], dryRun: boolean) =>
+  // The option is offered once a preview keeps a row, and stays offered.
+  const [offered, setOffered] = useState(false)
+  const [optionOn, setOptionOn] = useState(false)
+  // Null until the first preview says what the rows have in PRTG.
+  const [prtgOn, setPrtgOn] = useState<boolean | null>(null)
+  const send = (part: string[], dryRun: boolean, on: boolean) =>
     api<SafeBulkDeleteResult>(url, {
       method: "POST",
-      body: JSON.stringify(
-        dryRun ? { ids: part, dry_run: true } : { ids: part }
-      ),
+      body: JSON.stringify({
+        ids: part,
+        ...(dryRun ? { dry_run: true } : {}),
+        ...(option && on ? { [option.key]: true } : {}),
+        ...(prtg && !dryRun && prtgOn ? { prtg: "remove" } : {}),
+      }),
     })
   const preview = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (on: boolean) =>
       mergeDeleteAnswers(
-        await askInBatches(ids, IDS_PER_CALL, (part) => send(part, true))
+        await askInBatches(ids, IDS_PER_CALL, (part) => send(part, true, on))
       ),
+    onSuccess: (res) => {
+      if (res.skipped.length > 0) setOffered(true)
+      if (prtgOn === null && res.prtg?.linked)
+        setPrtgOn(res.prtg.default_remove)
+    },
     onError: (err) => {
       apiErrorToast(err)
       onClose()
@@ -180,7 +263,7 @@ function SafeBulkDeleteDialog({
         await runBatches(
           ids,
           IDS_PER_CALL,
-          (part) => send(part, false),
+          (part) => send(part, false, optionOn),
           setProgress
         )
       ),
@@ -190,6 +273,7 @@ function SafeBulkDeleteDialog({
         `Deleted ${plural(res.deleted, noun)}.` +
           (skipped ? ` ${skipped} still in use, kept.` : "")
       )
+      prtgDeleteToast(res.prtg_results)
       onClose()
       onDone()
     },
@@ -213,8 +297,8 @@ function SafeBulkDeleteDialog({
   })
   const { mutate: ask } = preview
   useEffect(() => {
-    ask()
-  }, [ask])
+    ask(optionOn)
+  }, [ask, optionOn])
 
   const p = preview.data
   const free = p?.deleted ?? 0
@@ -274,6 +358,42 @@ function SafeBulkDeleteDialog({
                   ))}
                 </ul>
               </div>
+            )}
+            {groupNotes(p.notes ?? []).map(([label, notes]) => (
+              <div key={label}>
+                <p className="mb-1 text-muted-foreground">{label}</p>
+                <ul className="max-h-40 overflow-y-auto rounded-md bg-muted/40 px-3 py-2 text-foreground">
+                  {notes.map((n) => (
+                    <li key={n.id}>
+                      <span className="font-medium">{n.name}</span>{" "}
+                      <span className="text-muted-foreground">{n.detail}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
+        )}
+        {option && (offered || optionOn) && (
+          <FormCheckbox
+            label={option.label}
+            checked={optionOn}
+            onChange={setOptionOn}
+            disabled={preview.isPending || run.isPending}
+          />
+        )}
+        {prtg && !!p?.prtg?.linked && (
+          <div className="space-y-1 text-xs">
+            <FormCheckbox
+              label="Also remove from PRTG"
+              checked={!!prtgOn}
+              onChange={setPrtgOn}
+              disabled={run.isPending}
+            />
+            {prtgOn && p.prtg.other > 0 && (
+              <p className="pl-6 text-muted-foreground">
+                {p.prtg.other} not created by Danbyte: paused instead.
+              </p>
             )}
           </div>
         )}

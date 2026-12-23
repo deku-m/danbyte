@@ -6,22 +6,16 @@ import { toast } from "sonner"
 import {
   api,
   type BulkUpdateFields,
-  type Paginated,
   type SiteOption,
   type StatusOption,
   type TagOption,
-  type VLANOption,
   type VRFOption,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import { VlanPicker } from "@/components/vlan-picker"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { Combobox } from "@/components/ui/combobox"
 import { TagMultiSelect } from "@/components/cells/tag-multi-select"
 import { EditPageShell } from "@/components/edit-page-shell"
 import { apiErrorToast } from "@/lib/api-toast"
@@ -35,6 +29,8 @@ export const Route = createFileRoute("/prefixes/bulk-edit")({
 
 const KEEP = "__keep__"
 const NONE = "__none__"
+/** VLAN: set to the one picked below (no change until one is). */
+const SET = "__set__"
 
 function BulkEditPrefixesPage() {
   const { ids: idsCsv } = Route.useSearch()
@@ -46,33 +42,29 @@ function BulkEditPrefixesPage() {
   const [vrfId, setVrfId] = useState<string>(KEEP)
   const [siteId, setSiteId] = useState<string>(KEEP)
   const [vlanId, setVlanId] = useState<string>(KEEP)
+  const [vlanPick, setVlanPick] = useState<string | null>(null)
+  const [autoGateway, setAutoGateway] = useState<string>(KEEP)
   const [addTags, setAddTags] = useState<number[]>([])
   const [removeTags, setRemoveTags] = useState<number[]>([])
 
   const statuses = useQuery({
     queryKey: ["prefix-statuses-picker"],
-    queryFn: () =>
-      api<Paginated<StatusOption>>("/api/statuses/?available_to=prefix"),
+    queryFn: () => apiAll<StatusOption>("/api/statuses/?available_to=prefix"),
     staleTime: 10 * 60_000,
   })
   const vrfs = useQuery({
     queryKey: ["vrfs-picker"],
-    queryFn: () => api<Paginated<VRFOption>>("/api/vrfs/"),
+    queryFn: () => apiAll<VRFOption>("/api/vrfs/"),
     staleTime: 10 * 60_000,
   })
   const sites = useQuery({
     queryKey: ["sites-picker"],
-    queryFn: () => api<Paginated<SiteOption>>("/api/sites/"),
-    staleTime: 10 * 60_000,
-  })
-  const vlans = useQuery({
-    queryKey: ["vlans-picker"],
-    queryFn: () => api<Paginated<VLANOption>>("/api/vlans/"),
+    queryFn: () => apiAll<SiteOption>("/api/sites/"),
     staleTime: 10 * 60_000,
   })
   const tags = useQuery({
     queryKey: ["tags-picker"],
-    queryFn: () => api<Paginated<TagOption>>("/api/tags/"),
+    queryFn: () => apiAll<TagOption>("/api/tags/"),
     staleTime: 10 * 60_000,
   })
 
@@ -85,7 +77,9 @@ function BulkEditPrefixesPage() {
         fields.status_id = statusId === NONE ? null : statusId
       if (vrfId !== KEEP) fields.vrf_id = vrfId === NONE ? null : vrfId
       if (siteId !== KEEP) fields.site_id = siteId === NONE ? null : siteId
-      if (vlanId !== KEEP) fields.vlan_id = vlanId === NONE ? null : vlanId
+      if (vlanId !== KEEP && vlanId !== SET)
+        fields.vlan_id = vlanId === NONE ? null : vlanId
+      if (autoGateway !== KEEP) fields.auto_gateway = autoGateway === "on"
       if (addTags.length) fields.add_tag_ids = addTags
       if (removeTags.length) fields.remove_tag_ids = removeTags
       if (Object.keys(fields).length === 0) {
@@ -140,72 +134,100 @@ function BulkEditPrefixesPage() {
         className="grid gap-4"
       >
         <Field label="Status">
-          <Select value={statusId} onValueChange={setStatusId}>
-            <SelectTrigger className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={KEEP}>(keep)</SelectItem>
-              <SelectItem value={NONE}>- none -</SelectItem>
-              {statuses.data?.results.map((s) => (
-                <SelectItem key={s.id} value={s.id}>
-                  {s.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          <Combobox
+            value={statusId}
+            onChange={(v) => setStatusId(v ?? KEEP)}
+            options={[
+              { value: KEEP, label: "(keep)" },
+              { value: NONE, label: "- none -" },
+              ...(statuses.data?.results ?? []).map((s) => ({
+                value: s.id,
+                label: s.name,
+                color: s.color,
+                badge: true,
+              })),
+            ]}
+            searchPlaceholder="Search statuses…"
+            emptyText="No matches."
+          />
         </Field>
 
         <div className="grid grid-cols-2 gap-3">
           <Field label="VRF">
-            <Select value={vrfId} onValueChange={setVrfId}>
-              <SelectTrigger className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={KEEP}>(keep)</SelectItem>
-                <SelectItem value={NONE}>Global</SelectItem>
-                {vrfs.data?.results.map((v) => (
-                  <SelectItem key={v.id} value={v.id}>
-                    {v.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <Combobox
+              value={vrfId}
+              onChange={(v) => setVrfId(v ?? KEEP)}
+              options={[
+                { value: KEEP, label: "(keep)" },
+                { value: NONE, label: "Global" },
+                ...(vrfs.data?.results ?? []).map((v) => ({
+                  value: v.id,
+                  label: v.name,
+                  color: v.color,
+                  badge: true,
+                })),
+              ]}
+              searchPlaceholder="Search VRFs…"
+              emptyText="No matches."
+            />
           </Field>
           <Field label="Site">
-            <Select value={siteId} onValueChange={setSiteId}>
-              <SelectTrigger className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={KEEP}>(keep)</SelectItem>
-                <SelectItem value={NONE}>No site</SelectItem>
-                {sites.data?.results.map((s) => (
-                  <SelectItem key={s.id} value={s.id}>
-                    {s.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <Combobox
+              value={siteId}
+              onChange={(v) => setSiteId(v ?? KEEP)}
+              options={[
+                { value: KEEP, label: "(keep)" },
+                { value: NONE, label: "No site" },
+                ...(sites.data?.results ?? []).map((s) => ({
+                  value: s.id,
+                  label: s.name,
+                })),
+              ]}
+              searchPlaceholder="Search sites…"
+              emptyText="No matches."
+            />
           </Field>
         </div>
 
         <Field label="VLAN">
-          <Select value={vlanId} onValueChange={setVlanId}>
-            <SelectTrigger className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value={KEEP}>(keep)</SelectItem>
-              <SelectItem value={NONE}>No VLAN</SelectItem>
-              {vlans.data?.results.map((v) => (
-                <SelectItem key={v.id} value={v.id}>
-                  {v.vlan_id} · {v.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          <Combobox
+            value={vlanId === KEEP || vlanId === NONE ? vlanId : SET}
+            onChange={(v) =>
+              setVlanId(v === SET ? (vlanPick ?? SET) : (v ?? KEEP))
+            }
+            options={[
+              { value: KEEP, label: "(keep)" },
+              { value: NONE, label: "No VLAN" },
+              { value: SET, label: "Set VLAN" },
+            ]}
+            searchPlaceholder="Search…"
+            emptyText="No matches."
+          />
+        </Field>
+        {vlanId !== KEEP && vlanId !== NONE && (
+          // The tenant's VLANs, searched on the server (#534).
+          <VlanPicker
+            label="Set to"
+            value={vlanPick}
+            onChange={(v) => {
+              setVlanPick(v)
+              setVlanId(v ?? SET)
+            }}
+          />
+        )}
+
+        <Field label="Automatic gateway">
+          <Combobox
+            value={autoGateway}
+            onChange={(v) => setAutoGateway(v ?? KEEP)}
+            options={[
+              { value: KEEP, label: "(keep)" },
+              { value: "on", label: "On" },
+              { value: "off", label: "Off" },
+            ]}
+            searchPlaceholder="Search…"
+            emptyText="No matches."
+          />
         </Field>
 
         <Field label="Add tags">

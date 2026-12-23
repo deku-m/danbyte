@@ -4,21 +4,22 @@ import { useQuery } from "@tanstack/react-query"
 import type { ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api } from "@/lib/api"
-import type { ContactGroup, Paginated } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import type { ContactGroup } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/data-table"
 import { ListPageShell } from "@/components/list-page-shell"
 import { buildContactGroupColumns } from "@/components/columns/contact-group-columns"
 import { ContactGroupDeleteDialog } from "@/components/contact-group-delete-dialog"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/contact-groups/")({
   component: ListPage,
 })
 
 function ListPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<ContactGroup | null>(null)
   const { canDo, humanIds } = useMe()
   const canAdd = canDo("contactgroup", "add")
@@ -28,7 +29,7 @@ function ListPage() {
   const query = useQuery({
     queryKey: ["contact-groups", q],
     queryFn: () =>
-      api<Paginated<ContactGroup>>(
+      apiAll<ContactGroup>(
         `/api/contact-groups/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -57,14 +58,16 @@ function ListPage() {
         onChange: setQ,
         placeholder: "Filter…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/contact-groups/new">Add group</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="contactgroup" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/contact-groups/new">Add group</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

@@ -17,7 +17,7 @@ The hard-isolation scope. Lives in `core.models`.
 | `slug` | slug | required | URL-safe; unique within `org` |
 | `color` | char(7) | `""` | Optional `#xxxxxx` - shown as a sidebar dot |
 | `description` | text | `""` | |
-| `is_active` | bool | `True` | Inactive tenants are hidden from the switcher |
+| `is_active` | bool | `True` | Inactive tenants are hidden from the switcher; their API and Outpost tokens are refused and their scheduled syncs skipped |
 | `created_at` / `updated_at` | timestamp | auto | |
 
 ## Constraints
@@ -38,7 +38,11 @@ own ancestor. Deleting a group nulls its children's `parent` and its tenants'
 `group`; it never deletes tenants.
 
 Manage groups on the **Tenants** page, where each tenant can be dropped into a
-group on its form. NetBox `tenantgroup` hierarchies import losslessly.
+group on its form. A blank slug is made from the name; a name that gives none
+(Cyrillic, Greek, CJK) gets `group`, `group-2`, … A slug already used in the
+organisation is refused with a `slug` field error. NetBox `tenantgroup` hierarchies import losslessly.
+Every member can read the tree; adding, editing or deleting a group needs
+the matching right on **Tenant groups** (`tenantgroup`).
 
 ## Deleting a tenant
 

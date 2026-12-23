@@ -75,21 +75,71 @@ def applicable_permissions(user, tenant):
     key = (user.pk, tenant.pk if tenant is not None else None)
     if cache is not None and key in cache:
         return list(cache[key])
-    qs = (
+    out = _applying_in(_user_permissions(user), tenant)
+    if cache is not None:
+        cache[key] = tuple(out)
+    return out
+
+
+def _user_permissions(user) -> list:
+    """Every enabled ObjectPermission assigned to ``user`` or a group of
+    theirs, with its tenant and site scope prefetched."""
+    from .models import ObjectPermission
+
+    return list(
         ObjectPermission.objects.filter(enabled=True)
         .filter(Q(users=user) | Q(groups__in=user.groups.all()))
         .prefetch_related("tenants", "sites")
         .distinct()
     )
+
+
+def _applying_in(perms, tenant) -> list:
+    """The ``perms`` that apply in ``tenant``: unscoped, or naming it."""
     out = []
-    for perm in qs:
+    for perm in perms:
         scoped = perm.tenants.all()
         if scoped and (tenant is None or tenant.pk not in {t.pk for t in scoped}):
             continue
         out.append(perm)
-    if cache is not None:
-        cache[key] = tuple(out)
     return out
+
+
+def prime_permissions(user, tenants) -> None:
+    """Memoise :func:`applicable_permissions` for each of ``tenants`` from one
+    read of the user's grants, so a page that checks access per tenant (the
+    Tenants list's counts) costs the same for one tenant as for ten. A no-op
+    outside a request."""
+    cache = _request_cache.get()
+    if cache is None or not getattr(user, "is_authenticated", False):
+        return
+    perms = None
+    for tenant in tenants:
+        key = (user.pk, tenant.pk if tenant is not None else None)
+        if key in cache:
+            continue
+        if perms is None:
+            perms = _user_permissions(user)
+        cache[key] = tuple(_applying_in(perms, tenant))
+
+
+def _reaches(perm, slug: str, action: str) -> bool:
+    """Whether ``perm``'s scope lets it grant ``action`` on ``slug`` at all.
+
+    A site limit is what keeps its holder to those sites, so it never writes
+    the types in SITE_LIMIT_READ_ONLY - otherwise a one-site grant on ``*``
+    would rename or delete the tenant itself, cascading through every other
+    site. A tenant limit likewise never writes organisation-wide types.
+    """
+    if action == "view":
+        return True
+    from .site_paths import ORG_WIDE_WRITES, SITE_LIMIT_READ_ONLY
+
+    if slug in SITE_LIMIT_READ_ONLY and perm.sites.all():
+        return False
+    if action in ORG_WIDE_WRITES.get(slug, ()) and perm.tenants.all():
+        return False
+    return True
 
 
 def effective_actions(user, tenant) -> dict[str, set[str]]:
@@ -115,8 +165,14 @@ def effective_actions(user, tenant) -> dict[str, set[str]]:
         slugs = {t for t in types if t in known}
         if "*" in types:
             slugs.update(wildcard_slugs)
+        limited = bool(perm.sites.all() or perm.tenants.all())
         for slug in slugs:
-            out.setdefault(slug, set()).update(acts)
+            if limited:
+                granted = {a for a in acts if _reaches(perm, slug, a)}
+            else:
+                granted = acts
+            if granted:
+                out.setdefault(slug, set()).update(granted)
     return out
 
 
@@ -124,6 +180,15 @@ def has_action(user, tenant, slug: str, action: str) -> bool:
     if _is_super(user):
         return True
     return action in effective_actions(user, tenant).get(slug, set())
+
+
+def has_unscoped_action(user, tenant, slug: str, action: str) -> bool:
+    """Whether a grant of ``(slug, action)`` reaches the user without a site
+    limit - for tenant-wide settings a site-limited editor must not change,
+    whether or not ``slug`` itself is scoped by site."""
+    if _is_super(user):
+        return True
+    return any(not perm.sites.all() for perm in _granting_perms(user, tenant, slug, action))
 
 
 def constraints_for(user, tenant, slug: str, action: str):
@@ -144,6 +209,8 @@ def constraints_for(user, tenant, slug: str, action: str):
         if not grant_covers(perm.object_types, slug):
             continue
         if action not in (perm.actions or []):
+            continue
+        if not _reaches(perm, slug, action):
             continue
         granted = True
         c = perm.constraints
@@ -167,6 +234,8 @@ def _granting_perms(user, tenant, slug: str, action: str):
         if not grant_covers(perm.object_types, slug):
             continue
         if action not in (perm.actions or []):
+            continue
+        if not _reaches(perm, slug, action):
             continue
         out.append(perm)
     return out
@@ -345,16 +414,15 @@ def editable_sites(user, tenant):
     """
     if _is_super(user):
         return None
-    from .site_paths import SITE_PATHS
+    from .site_paths import site_role_types
 
     ids: set = set()
     granted = False
-    for slug in SITE_PATHS:
-        # "site" scopes itself; "sitesettings" is the settings-admin surface -
-        # holding it must not make someone an infrastructure editor (with the
-        # delegation and create-defaulting powers that implies).
-        if slug in ("site", "sitesettings"):
-            continue
+    # The types a site role manages: not "site" (scopes itself), not
+    # "sitesettings" (the settings-admin surface) and not the integration
+    # records - holding one of those must not make someone an infrastructure
+    # editor, with the delegation and create-defaulting powers that implies.
+    for slug in site_role_types():
         scope = site_scope(user, tenant, slug, "change")
         if scope is None:
             return None  # an unscoped change grant → any site
@@ -362,6 +430,61 @@ def editable_sites(user, tenant):
             granted = True
             ids |= scope
     return ids if granted else set()
+
+
+class ViewableRows:
+    """Which rows of each type ``user`` may view, memoised for one serializer
+    or one export (#413). A row that shows another row's name asks here
+    before naming it. ``prime`` answers a page's ids in one query per type;
+    ``may_view`` falls back to one query for an id that was not primed.
+    Built on :func:`row_filter`, so it is the scope the type's own list
+    enforces. An unregistered type is never hidden."""
+
+    def __init__(self, user, tenant):
+        self.user = user
+        self.tenant = tenant
+        self._filters: dict = {}
+        self._seen: dict[str, dict] = {}
+
+    def _filter(self, slug):
+        if slug not in self._filters:
+            from .object_types import is_registered
+
+            if _is_super(self.user) or not is_registered(slug):
+                self._filters[slug] = True
+            else:
+                self._filters[slug] = row_filter(self.user, self.tenant, slug, "view")
+        return self._filters[slug]
+
+    def sees_every(self, slug: str) -> bool:
+        """Whether every row of ``slug`` is visible: nothing to hide."""
+        return self._filter(slug) is True
+
+    def prime(self, slug: str, pks) -> None:
+        f = self._filter(slug)
+        seen = self._seen.setdefault(slug, {})
+        todo = {pk for pk in pks if pk is not None and pk not in seen}
+        if not todo:
+            return
+        if f is True or f is None:
+            seen.update(dict.fromkeys(todo, f is True))
+            return
+        from .object_types import model_for
+
+        model = model_for(slug)
+        try:
+            ok = set(model._default_manager.filter(f, pk__in=todo).values_list("pk", flat=True))
+        except FieldError:
+            log.warning("RBAC: bad constraint evaluating %s visibility", slug)
+            ok = set()
+        for pk in todo:
+            seen[pk] = pk in ok
+
+    def may_view(self, slug: str, pk) -> bool:
+        if pk is None:
+            return True
+        self.prime(slug, [pk])
+        return self._seen[slug][pk]
 
 
 def object_matches_constraints(obj, cons) -> bool:

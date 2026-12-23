@@ -4,10 +4,11 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Paginated, type VLANGroup } from "@/lib/api"
+import { type VLANGroup } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { siteColumn } from "@/components/cells/site-cell"
 import { ListPageShell } from "@/components/list-page-shell"
 import { numidColumn } from "@/components/cells/numid"
@@ -15,6 +16,7 @@ import { timeAgoColumn } from "@/components/cells/time-ago"
 import { VlanGroupDeleteDialog } from "@/components/vlan-group-delete-dialog"
 import { RowActions } from "@/components/row-actions"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/vlan-groups/")({
   component: VlanGroupsPage,
@@ -25,13 +27,13 @@ function VlanGroupsPage() {
   const canAdd = canDo("vlangroup", "add")
   const canEdit = canDo("vlangroup", "change")
   const canDelete = canDo("vlangroup", "delete")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<VLANGroup | null>(null)
 
   const query = useQuery({
     queryKey: ["vlan-groups", q],
     queryFn: () =>
-      api<Paginated<VLANGroup>>(
+      apiAll<VLANGroup>(
         `/api/vlan-groups/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -50,7 +52,7 @@ function VlanGroupsPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -62,14 +64,16 @@ function VlanGroupsPage() {
         filters: { snapshot, restore, activeCount },
       }}
       search={{ value: q, onChange: setQ, placeholder: "Filter…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/vlan-groups/new">Add group</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="vlangroup" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/vlan-groups/new">Add group</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

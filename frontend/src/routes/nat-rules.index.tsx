@@ -3,8 +3,8 @@ import { useQuery } from "@tanstack/react-query"
 import { useCallback, useMemo, useState } from "react"
 import type { ColumnDef } from "@tanstack/react-table"
 
-import { api } from "@/lib/api"
-import type { NATRule, Paginated } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import type { NATRule } from "@/lib/api"
 import { DataTable } from "@/components/data-table"
 import { buildNATRuleColumns } from "@/components/columns/nat-rule-columns"
 import {
@@ -13,13 +13,14 @@ import {
 } from "@/components/nat-rule-dialogs"
 import { ListPageShell } from "@/components/list-page-shell"
 import { Button } from "@/components/ui/button"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/nat-rules/")({ component: NATRulesPage })
 
 function NATRulesPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<NATRule | null>(null)
   const [adding, setAdding] = useState(false)
   const { canDo, humanIds } = useMe()
@@ -29,7 +30,7 @@ function NATRulesPage() {
   const query = useQuery({
     queryKey: ["nat-rules-list", q],
     queryFn: () =>
-      api<Paginated<NATRule>>(
+      apiAll<NATRule>(
         `/api/nat-rules/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -54,7 +55,7 @@ function NATRulesPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, allRows)
+  } = useUrlTableFilters(columns, allRows)
 
   return (
     <ListPageShell
@@ -70,7 +71,7 @@ function NATRulesPage() {
         onChange: setQ,
         placeholder: "Filter by name, address, port…",
       }}
-      actions={
+      add={
         canAdd && (
           <Button size="sm" onClick={() => setAdding(true)}>
             Add NAT rule

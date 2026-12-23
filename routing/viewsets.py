@@ -3,35 +3,42 @@ bulk edit, planned changes, CSV import/export and the assistant see the
 types with no extra wiring."""
 from __future__ import annotations
 
-from django.db import transaction
+import dataclasses
+import json
+import uuid
+
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Count, Q
+from django.http import HttpResponse
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
-from api.bulk_delete import bulk_ids
+from api.bulk_edit import BulkEditMixin, BulkEditSpec
 from api.cf_search import cf_text_q
+from api.filters import apply_tag_filter
 from api.natural import natural
 from api.views import _get_active_tenant
 from api.viewsets import (
     NATURAL_NAME,
     CloneableMixin,
-    FieldWriteAllowList,
     SecretPSKViewSetMixin,
     StandardPagination,
     TenantScopedViewSet,
 )
-from audit.bulk import log_bulk_delete
+from auth_api.drf import restrict_for_view
 from auth_api.site_paths import SITE_PATHS, site_in_q
 from core.tags import TAGS
 
 from .models import (
+    ROA,
     VTEP,
     ASPathList,
     ASPathListRule,
     BFDProfile,
     BGPAddressFamily,
     BGPInstance,
+    BGPNeighborAF,
     BGPPeerGroup,
     BGPSession,
     Community,
@@ -40,20 +47,24 @@ from .models import (
     EIGRPInstance,
     EIGRPInterface,
     EthernetSegment,
+    EthernetSegmentMember,
     ISISInstance,
     ISISInterface,
     LDPInstance,
     OSPFArea,
     OSPFInstance,
     OSPFInterface,
+    PolicyRule,
     PrefixList,
     PrefixListRule,
     Redistribution,
     RoutingKeychain,
     RoutingPolicy,
     RoutingPolicyRule,
+    RPKICache,
     StaticRoute,
     VTEPMembership,
+    normalize_address,
 )
 from .serializers import (
     ASPathListMiniSerializer,
@@ -63,6 +74,7 @@ from .serializers import (
     BFDProfileSerializer,
     BGPAddressFamilySerializer,
     BGPInstanceSerializer,
+    BGPNeighborAFSerializer,
     BGPPeerGroupMiniSerializer,
     BGPPeerGroupSerializer,
     BGPSessionSerializer,
@@ -73,6 +85,7 @@ from .serializers import (
     CommunitySerializer,
     EIGRPInstanceSerializer,
     EIGRPInterfaceSerializer,
+    EthernetSegmentMemberSerializer,
     EthernetSegmentSerializer,
     ISISInstanceSerializer,
     ISISInterfaceSerializer,
@@ -81,42 +94,40 @@ from .serializers import (
     OSPFAreaSerializer,
     OSPFInstanceSerializer,
     OSPFInterfaceSerializer,
+    PolicyRuleSerializer,
     PrefixListMiniSerializer,
     PrefixListRuleSerializer,
     PrefixListSerializer,
     RedistributionSerializer,
+    ROASerializer,
     RoutingKeychainMiniSerializer,
     RoutingKeychainSerializer,
     RoutingPolicyMiniSerializer,
     RoutingPolicyRuleSerializer,
     RoutingPolicySerializer,
+    RPKICacheMiniSerializer,
+    RPKICacheSerializer,
     StaticRouteSerializer,
     VTEPMembershipSerializer,
     VTEPSerializer,
 )
 
-
-class _BulkDeleteMixin:
-    rbac_action_map = {"bulk_delete": "delete"}
-
-    @action(detail=False, methods=["post"], url_path="bulk-delete")
-    def bulk_delete(self, request):
-        ids = bulk_ids(request)
-        with transaction.atomic():
-            qs = self.get_queryset().filter(pk__in=ids)
-            rows = list(qs)
-            _, by_model = qs.delete()
-            deleted = by_model.get(qs.model._meta.label, 0)
-            log_bulk_delete(rows)
-        return Response({"deleted": deleted})
+# Status, description and tags on every list, plus the per-type fields the
+# bulk edit offers (#314). The instances share the routinginstance statuses.
+_INSTANCE_BULK = BulkEditSpec(
+    fields=("status_id", "description"), status_model="routinginstance"
+)
 
 
-class _CatalogViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, TenantScopedViewSet):
+class _CatalogViewSet(BulkEditMixin, CloneableMixin, TenantScopedViewSet):
     """A named tenant-wide list: search on name/description, ``?picker=1``
-    mini rows, rule count annotated for the list page."""
+    mini rows, rule count annotated for the list page. A bulk delete keeps
+    a row that sessions, instances or policy rules still reference."""
 
     mini_serializer_class = None
     editable_str_fields = ("description",)
+    bulk_edit = BulkEditSpec(fields=("description",))
+    bulk_keep_referenced = True
     pagination_class = StandardPagination
 
     def get_serializer_class(self):
@@ -210,8 +221,111 @@ class RoutingKeychainViewSet(SecretPSKViewSetMixin, _CatalogViewSet):
     clone_fields = ("algorithm", "description")
     rbac_action_map = {
         **SecretPSKViewSetMixin.rbac_action_map,
-        **_BulkDeleteMixin.rbac_action_map,
+        **BulkEditMixin.rbac_action_map,
     }
+
+
+# ─── RPKI ────────────────────────────────────────────────────────────────────
+
+class RPKICacheViewSet(SecretPSKViewSetMixin, _CatalogViewSet):
+    """RPKI caches. An SSH cache's private key is write-only and lives in the
+    secret store; the mixin moves it and reveals it under audit."""
+
+    psk_object_label = "RPKI cache"
+    psk_field = "ssh_private_key"
+    queryset = RPKICache.objects.all().order_by("preference", NATURAL_NAME)
+    serializer_class = RPKICacheSerializer
+    mini_serializer_class = RPKICacheMiniSerializer
+    clone_fields = ("address", "port", "transport", "preference", "ssh_username",
+                    "ssh_host_key", "description")
+    rbac_action_map = {
+        **SecretPSKViewSetMixin.rbac_action_map,
+        **BulkEditMixin.rbac_action_map,
+    }
+
+    def _search(self, qs, s):
+        return super()._search(qs, s) | qs.filter(address__icontains=s)
+
+    def get_queryset(self):
+        return super().get_queryset().annotate(
+            bgp_instance_count_annotated=Count("bgp_instances", distinct=True)
+        )
+
+
+def slurm_document(roas) -> dict:
+    """RFC 8416 SLURM: the ROAs as locally added prefix assertions, no
+    filters. Sorted so the same set gives the same file."""
+    assertions = []
+    for r in sorted(roas, key=lambda r: (":" in r.prefix, r.prefix, r.max_length,
+                                         r.origin_asn.asn)):
+        row = {"prefix": r.prefix, "maxPrefixLength": r.max_length, "asn": r.origin_asn.asn}
+        if r.description:
+            row["comment"] = r.description
+        assertions.append(row)
+    return {
+        "slurmVersion": 1,
+        "validationOutputFilters": {"prefixFilters": [], "bgpsecFilters": []},
+        "locallyAddedAssertions": {
+            "prefixAssertions": assertions,
+            "bgpsecAssertions": [],
+        },
+    }
+
+
+class ROAViewSet(BulkEditMixin, CloneableMixin, TenantScopedViewSet):
+    """Locally kept ROAs. Filter with ``?aggregate=``, ``?origin_asn=``,
+    ``?family=4|6`` and ``?tag=<slug>``; ``slurm/`` returns the same
+    selection as an RFC 8416 SLURM file."""
+
+    queryset = ROA.objects.all()
+    serializer_class = ROASerializer
+    pagination_class = StandardPagination
+    editable_str_fields = ("description",)
+    bulk_edit = BulkEditSpec(fields=("description",))
+    clone_fields = ("max_length", "origin_asn", "aggregate", "description")
+
+    def get_queryset(self):
+        qs = (
+            super().get_queryset()
+            .select_related("origin_asn", "aggregate")
+            .prefetch_related(TAGS)
+        )
+        if not self.request:
+            return qs
+        p = self.request.query_params
+        s = p.get("search", "").strip()
+        if s:
+            q = (Q(prefix__icontains=s) | Q(description__icontains=s)
+                 | cf_text_q(qs.model, s))
+            digits = s.upper().removeprefix("AS")
+            if digits.isdigit():
+                q |= Q(origin_asn__asn=int(digits))
+            qs = qs.filter(q)
+        for key, field in (("aggregate", "aggregate_id"), ("origin_asn", "origin_asn_id")):
+            v = p.get(key)
+            if v:
+                try:
+                    uuid.UUID(v)
+                except ValueError as exc:
+                    raise ValidationError({key: "Not a valid id."}) from exc
+                qs = qs.filter(**{field: v})
+        fam = p.get("family")
+        if fam == "4":
+            qs = qs.exclude(prefix__contains=":")
+        elif fam == "6":
+            qs = qs.filter(prefix__contains=":")
+        return apply_tag_filter(qs, self.request)
+
+    @action(detail=False, methods=["get"], url_path="slurm")
+    def slurm(self, request):
+        """The tenant's ROAs - or those of ``?aggregate=`` / ``?tag=`` - as a
+        SLURM file download. Needs ``roa.view``, like the list."""
+        doc = slurm_document(self.filter_queryset(self.get_queryset()))
+        resp = HttpResponse(
+            json.dumps(doc, indent=2) + "\n", content_type="application/json"
+        )
+        resp["Content-Disposition"] = 'attachment; filename="danbyte-slurm.json"'
+        return resp
 
 
 # ─── Rule rows ───────────────────────────────────────────────────────────────
@@ -233,7 +347,7 @@ class _RuleViewSet(TenantScopedViewSet):
             pid = self.request.query_params.get(self.parent)
             if pid:
                 qs = qs.filter(**{f"{self.parent}_id": pid})
-        return qs
+        return restrict_for_view(self, qs)
 
     def _check(self, serializer):
         tenant = self._tenant_or_403()
@@ -288,7 +402,7 @@ class RoutingPolicyRuleViewSet(_RuleViewSet):
 
 # ─── Static routes ───────────────────────────────────────────────────────────
 
-class StaticRouteViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, TenantScopedViewSet):
+class StaticRouteViewSet(BulkEditMixin, CloneableMixin, TenantScopedViewSet):
     """Static routes per device or VM. Filter with ``?device=``,
     ``?virtual_machine=``, ``?vrf=``
     (``global`` for the global table), ``?kind=``, ``?status=``,
@@ -296,13 +410,26 @@ class StaticRouteViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, 
 
     editable_str_fields = ("description",)
     editable_bool_fields = ("bfd",)
-    editable_int_fields = ("distance", "metric", "tag")
+    editable_int_fields = ("distance", "metric", "tag", "table")
+    bulk_edit = BulkEditSpec(
+        fields=("status_id", "description", "vrf_id", "next_hop", "distance")
+    )
     queryset = StaticRoute.objects.all()
     serializer_class = StaticRouteSerializer
     pagination_class = StandardPagination
     clone_fields = ("device", "virtual_machine", "vrf", "kind", "next_hop",
                     "next_hop_interface", "next_hop_vm_interface",
-                    "next_hop_vrf", "distance", "metric", "tag", "bfd", "status")
+                    "next_hop_vrf", "table", "distance", "metric", "tag", "bfd", "status")
+
+    def normalize_bulk_updates(self, updates):
+        # Written as the box prints it, as a PATCH writes it; a bad address
+        # is left for the per-row check to refuse by name.
+        if updates.get("next_hop"):
+            try:
+                updates = {**updates, "next_hop": normalize_address(updates["next_hop"])}
+            except DjangoValidationError:
+                pass
+        return updates
 
     def get_queryset(self):
         qs = (
@@ -343,17 +470,72 @@ class StaticRouteViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, 
             qs = qs.filter(vrf__isnull=True)
         elif vrf:
             qs = qs.filter(vrf_id=vrf)
+        if p.get("table"):
+            qs = qs.filter(table=p["table"])
+        return qs.distinct()
+
+
+# ─── Policy routing ──────────────────────────────────────────────────────────
+
+class PolicyRuleViewSet(BulkEditMixin, CloneableMixin, TenantScopedViewSet):
+    """``ip rule`` rows per device or VM. Filter with ``?device=``,
+    ``?virtual_machine=``, ``?family=``, ``?action=``, ``?table=``, ``?vrf=``,
+    ``?status=``, ``?site=``."""
+
+    editable_str_fields = ("description",)
+    editable_bool_fields = ("invert",)
+    editable_int_fields = ("priority", "table", "fwmark")
+    bulk_edit = BulkEditSpec(fields=("status_id", "description"), status_model="staticroute")
+    queryset = PolicyRule.objects.all()
+    serializer_class = PolicyRuleSerializer
+    pagination_class = StandardPagination
+    clone_fields = ("device", "virtual_machine", "family", "action", "table", "vrf",
+                    "from_prefix", "to_prefix", "iif", "oif", "vm_iif", "vm_oif",
+                    "fwmark", "invert", "status")
+
+    def get_queryset(self):
+        qs = (
+            super().get_queryset()
+            .select_related("device__site", "virtual_machine__site", "vrf",
+                            "iif__device", "oif__device", "vm_iif__vm", "vm_oif__vm",
+                            "status")
+            .prefetch_related(TAGS)
+        )
+        if not self.request:
+            return qs
+        p = self.request.query_params
+        s = p.get("search", "").strip()
+        if s:
+            q = (Q(from_prefix__icontains=s) | Q(to_prefix__icontains=s)
+                 | Q(description__icontains=s) | Q(device__name__icontains=s)
+                 | Q(virtual_machine__name__icontains=s) | cf_text_q(qs.model, s))
+            if s.isdigit():
+                q |= Q(priority=int(s)) | Q(table=int(s))
+            qs = qs.filter(q)
+        for key, field in (
+            ("device", "device_id"), ("virtual_machine", "virtual_machine_id"),
+            ("family", "family"), ("action", "action"), ("table", "table"),
+            ("status", "status_id"),
+        ):
+            v = p.get(key)
+            if v:
+                qs = qs.filter(**{field: v})
+        if p.get("vrf"):
+            qs = qs.filter(vrf_id=p["vrf"])
+        if p.get("site"):
+            qs = qs.filter(site_in_q(SITE_PATHS["policyrule"], [p["site"]]))
         return qs.distinct()
 
 
 # ─── BGP ─────────────────────────────────────────────────────────────────────
 
-class BGPInstanceViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, TenantScopedViewSet):
+class BGPInstanceViewSet(BulkEditMixin, CloneableMixin, TenantScopedViewSet):
     """``router bgp`` per device and table. Filter with ``?device=``,
     ``?vrf=`` (``global``), ``?asn=``, ``?site=``, ``?status=``."""
 
     editable_str_fields = ("description", "router_id", "cluster_id")
     editable_bool_fields = ("bfd", "graceful_restart")
+    bulk_edit = _INSTANCE_BULK
     queryset = BGPInstance.objects.all()
     serializer_class = BGPInstanceSerializer
     pagination_class = StandardPagination
@@ -369,8 +551,12 @@ class BGPInstanceViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, 
                 TAGS, "address_families__import_policy",
                 "address_families__export_policy",
                 "address_families__redistributions__policy",
+                "rpki_caches",
             )
             .annotate(session_count_annotated=Count("sessions", distinct=True))
+            # A GROUP BY query ignores Meta.ordering: page in a stable order
+            # (#488), VM-hosted instances after the devices, id last.
+            .order_by("device__name", "virtual_machine__name", "vrf__name", "pk")
         )
         if not self.request:
             return qs
@@ -434,7 +620,7 @@ class RedistributionViewSet(TenantScopedViewSet):
                 v = self.request.query_params.get(key)
                 if v:
                     qs = qs.filter(**{f"{key}_id": v})
-        return qs
+        return restrict_for_view(self, qs)
 
     def _check(self, serializer):
         tenant = self._tenant_or_403()
@@ -450,6 +636,58 @@ class RedistributionViewSet(TenantScopedViewSet):
         owner = parent.instance.tenant_id if hasattr(parent, "instance") else parent.tenant_id
         if owner != tenant.id:
             raise ValidationError({"detail": "Pick a parent in the current tenant."})
+
+    def perform_create(self, serializer):
+        self._check(serializer)
+        serializer.save()
+
+    def perform_update(self, serializer):
+        self._check(serializer)
+        serializer.save()
+
+
+_AF_PREFETCH = (
+    "afs__import_policy", "afs__export_policy", "afs__prefix_list_in",
+    "afs__prefix_list_out", "afs__default_originate_policy",
+)
+
+
+class BGPNeighborAFViewSet(TenantScopedViewSet):
+    """Address-family rows of sessions and peer groups. Filter with
+    ``?session=``, ``?peer_group=``, ``?afi_safi=``."""
+
+    tenant_field = None
+    queryset = BGPNeighborAF.objects.select_related(
+        "session__instance__device", "session__instance__virtual_machine",
+        "session__peer_group", "peer_group", "import_policy", "export_policy",
+        "prefix_list_in", "prefix_list_out", "default_originate_policy",
+    ).order_by("afi_safi")
+    serializer_class = BGPNeighborAFSerializer
+    pagination_class = StandardPagination
+
+    def get_queryset(self):
+        tenant = _get_active_tenant(self.request)
+        if tenant is None:
+            return self.queryset.none()
+        qs = self.queryset.filter(Q(session__tenant=tenant) | Q(peer_group__tenant=tenant))
+        if self.request:
+            for key in ("session", "peer_group"):
+                v = self.request.query_params.get(key)
+                if v:
+                    qs = qs.filter(**{f"{key}_id": v})
+            afi = self.request.query_params.get("afi_safi")
+            if afi:
+                qs = qs.filter(afi_safi=afi)
+        return restrict_for_view(self, qs)
+
+    def _check(self, serializer):
+        tenant = self._tenant_or_403()
+        vd = serializer.validated_data
+        inst = serializer.instance
+        parent = (vd.get("session") or vd.get("peer_group")
+                  or (inst.parent if inst is not None else None))
+        if parent is None or parent.tenant_id != tenant.id:
+            raise ValidationError({"session_id": "Pick a neighbour in the current tenant."})
 
     def perform_create(self, serializer):
         self._check(serializer)
@@ -476,6 +714,7 @@ class BGPPeerGroupViewSet(_CatalogViewSet):
         qs = (
             super().get_queryset()
             .select_related("local_asn", "import_policy", "export_policy", "keychain")
+            .prefetch_related(*_AF_PREFETCH)
             .annotate(session_count_annotated=Count("sessions", distinct=True))
         )
         if self.request:
@@ -485,17 +724,21 @@ class BGPPeerGroupViewSet(_CatalogViewSet):
         return qs
 
 
-class BGPSessionViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, TenantScopedViewSet):
+class BGPSessionViewSet(BulkEditMixin, CloneableMixin, TenantScopedViewSet):
     """Neighbours. Filter with ``?instance=``, ``?device=``, ``?site=``,
     ``?asn=`` (the local instance's), ``?remote_asn=``, ``?peer_group=``,
     ``?peer_device=``, ``?status=``, ``?af=``."""
 
     editable_str_fields = ("description", "name")
     editable_int_fields = ("remote_asn", "keepalive", "hold_time", "ebgp_multihop")
+    bulk_edit = BulkEditSpec(fields=(
+        "status_id", "description", "peer_group_id", "bfd_profile_id", "keychain_id",
+        "import_policy_id", "export_policy_id",
+    ))
     queryset = BGPSession.objects.all()
     serializer_class = BGPSessionSerializer
     pagination_class = StandardPagination
-    rbac_action_map = {**_BulkDeleteMixin.rbac_action_map, "create_peer": "add"}
+    rbac_action_map = {**BulkEditMixin.rbac_action_map, "create_peer": "add"}
     clone_fields = ("instance", "peer_group", "remote_asn", "remote_asn_mode",
                     "local_asn", "local_address", "address_families",
                     "import_policy", "export_policy", "bfd", "ebgp_multihop",
@@ -517,7 +760,7 @@ class BGPSessionViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, T
                 "peer_session__instance__virtual_machine",
                 "import_policy", "export_policy", "keychain", "status",
             )
-            .prefetch_related(TAGS)
+            .prefetch_related(TAGS, *_AF_PREFETCH)
         )
         if not self.request:
             return qs
@@ -574,9 +817,6 @@ class BGPSessionViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, T
             raise ValidationError({"peer_device_id": "Set the peer device first."})
         if not s.local_address_id:
             raise ValidationError({"local_address_id": "Set this side's local address first."})
-        far_inst = BGPInstance.objects.filter(device_id=s.peer_device_id, vrf_id=s.instance.vrf_id).first()
-        if far_inst is None:
-            raise ValidationError({"peer_device_id": "The peer device has no BGP instance in this table."})
         far_ip = s.remote_address_obj
         if far_ip is None and s.remote_address:
             far_ip = IPAddress.objects.filter(
@@ -585,6 +825,22 @@ class BGPSessionViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, T
             ).first()
         if far_ip is None:
             raise ValidationError({"remote_address": "The far address is not on the peer device in IPAM."})
+        # The far instance is in this table as a rule. Across a VRF-lite
+        # handoff it is in the table the far address's interface routes in
+        # (global without a VRF) - the one the mirror's local address passes.
+        tables = [s.instance.vrf_id]
+        if far_ip.assigned_interface_id and far_ip.assigned_interface.device_id == s.peer_device_id:
+            tables.append(far_ip.assigned_interface.vrf_id)
+        tables.append(far_ip.vrf_id)
+        far_inst = None
+        for vrf_id in dict.fromkeys(tables):
+            far_inst = BGPInstance.objects.filter(
+                device_id=s.peer_device_id, vrf_id=vrf_id
+            ).first()
+            if far_inst is not None:
+                break
+        if far_inst is None:
+            raise ValidationError({"peer_device_id": "The peer device has no BGP instance in this table."})
         eff = s.effective()
         with transaction.atomic():
             mirror = BGPSession(
@@ -633,12 +889,15 @@ class OSPFAreaViewSet(_CatalogViewSet):
         )
 
 
-class _IGPInstanceViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, TenantScopedViewSet):
+class _IGPInstanceViewSet(BulkEditMixin, CloneableMixin, TenantScopedViewSet):
     """Filter with ``?device=``, ``?virtual_machine=``, ``?vrf=`` (``global``),
     ``?site=``, ``?status=``."""
 
     editable_str_fields = ("description",)
     editable_bool_fields = ("bfd",)
+    bulk_edit = dataclasses.replace(
+        _INSTANCE_BULK, fields=("status_id", "description", "vrf_id")
+    )
     pagination_class = StandardPagination
     text_search_fields: tuple = ()
 
@@ -648,6 +907,9 @@ class _IGPInstanceViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin,
             .select_related("device__site", "virtual_machine__site", "vrf", "status")
             .prefetch_related(TAGS, "redistributions__policy")
             .annotate(interface_count_annotated=Count("interfaces", distinct=True))
+            # A GROUP BY query ignores Meta.ordering: page in a stable order
+            # (#488) - the model's own, with the VM and id as tie-breakers.
+            .order_by(*_stable_order(self.queryset.model))
         )
         if not self.request:
             return qs
@@ -676,6 +938,17 @@ class _IGPInstanceViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin,
         return qs.distinct()
 
 
+def _stable_order(model) -> list[str]:
+    """``Meta.ordering`` with the VM name after the device name, and the pk
+    last, so equal keys never swap places between pages."""
+    out = []
+    for f in model._meta.ordering:
+        out.append(f)
+        if f == "device__name":
+            out.append("virtual_machine__name")
+    return [*out, "pk"]
+
+
 class OSPFInstanceViewSet(_IGPInstanceViewSet):
     queryset = OSPFInstance.objects.all().prefetch_related(
         "interfaces__interface__device", "interfaces__vm_interface__vm", "interfaces__area",
@@ -698,7 +971,7 @@ class ISISInstanceViewSet(_IGPInstanceViewSet):
     editable_str_fields = ("description", "process", "net")
     clone_fields = ("vrf", "process", "level", "metric_style", "bfd",
                     "authentication", "keychain", "status",
-                    "lsp_gen_interval", "spf_interval", "lsp_mtu",
+                    "lsp_gen_interval", "spf_interval", "lsp_mtu", "overload_on_startup",
                     "spf_init_delay", "spf_short_delay", "spf_long_delay",
                     "spf_holddown", "spf_time_to_learn", "log_adjacency_changes",
                     "default_originate_ipv4", "default_originate_ipv6")
@@ -728,6 +1001,8 @@ class OSPFInterfaceViewSet(_RuleViewSet):
 class ISISInterfaceViewSet(_RuleViewSet):
     """Interfaces enrolled in an IS-IS instance. Filter with ``?instance=``,
     ``?interface=``."""
+    # Unambiguous id aliases (core.query_params).
+    query_param_aliases = {"interface_id": "interface"}
 
     parent = "instance"
     queryset = ISISInterface.objects.select_related(
@@ -760,6 +1035,8 @@ class EIGRPInstanceViewSet(_IGPInstanceViewSet):
 class EIGRPInterfaceViewSet(_RuleViewSet):
     """Interfaces enrolled in an EIGRP instance. Filter with ``?instance=``,
     ``?interface=``."""
+    # Unambiguous id aliases (core.query_params).
+    query_param_aliases = {"interface_id": "interface"}
 
     parent = "instance"
     queryset = EIGRPInterface.objects.select_related(
@@ -779,12 +1056,13 @@ class EIGRPInterfaceViewSet(_RuleViewSet):
 
 # ─── Overlay: VTEPs ──────────────────────────────────────────────────────────
 
-class VTEPViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, TenantScopedViewSet):
+class VTEPViewSet(BulkEditMixin, CloneableMixin, TenantScopedViewSet):
     """One per device. Filter with ``?device=``, ``?site=``, ``?l2vpn=``
     (VTEPs carrying that overlay), ``?status=``."""
 
     editable_str_fields = ("description", "anycast_gateway_mac")
     editable_bool_fields = ("arp_suppression",)
+    bulk_edit = BulkEditSpec(fields=("status_id", "description"))
     queryset = VTEP.objects.all()
     serializer_class = VTEPSerializer
     pagination_class = StandardPagination
@@ -797,6 +1075,7 @@ class VTEPViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, TenantS
                             "anycast_ip", "status")
             .prefetch_related(
                 TAGS, "memberships__l2vpn__vrf", "memberships__vlan",
+                "memberships__interface__device",
                 "memberships__l2vpn__terminations__vlan",
             )
         )
@@ -824,7 +1103,7 @@ class VTEPMembershipViewSet(_RuleViewSet):
 
     parent = "vtep"
     queryset = VTEPMembership.objects.select_related(
-        "vtep__device", "l2vpn__vrf", "vlan"
+        "vtep__device", "l2vpn__vrf", "vlan", "interface__device"
     ).prefetch_related("l2vpn__terminations__vlan")
     serializer_class = VTEPMembershipSerializer
 
@@ -842,6 +1121,8 @@ class VTEPMembershipViewSet(_RuleViewSet):
 class EthernetSegmentViewSet(_CatalogViewSet):
     """Filter with ``?device=`` (segments with a port on that device) and
     ``?interface=``."""
+    # Unambiguous id aliases (core.query_params).
+    query_param_aliases = {"device_id": "device", "interface_id": "interface"}
 
     queryset = EthernetSegment.objects.all().order_by(NATURAL_NAME)
     serializer_class = EthernetSegmentSerializer
@@ -853,7 +1134,9 @@ class EthernetSegmentViewSet(_CatalogViewSet):
         )
 
     def get_queryset(self):
-        qs = super().get_queryset().prefetch_related("interfaces__device")
+        qs = super().get_queryset().prefetch_related(
+            "interfaces__device", "members__interface__device"
+        )
         if not self.request:
             return qs
         p = self.request.query_params
@@ -866,11 +1149,33 @@ class EthernetSegmentViewSet(_CatalogViewSet):
         return qs.distinct()
 
 
-class LDPInstanceViewSet(_BulkDeleteMixin, FieldWriteAllowList, CloneableMixin, TenantScopedViewSet):
+class EthernetSegmentMemberViewSet(_RuleViewSet):
+    """One port in a segment and its own DF preference. Filter with
+    ``?segment=``, ``?device=``, ``?interface=``."""
+
+    parent = "segment"
+    queryset = EthernetSegmentMember.objects.select_related(
+        "segment", "interface__device"
+    ).order_by("segment__name", "interface__device__name", "interface__name")
+    serializer_class = EthernetSegmentMemberSerializer
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.request:
+            p = self.request.query_params
+            if p.get("device"):
+                qs = qs.filter(interface__device_id=p["device"])
+            if p.get("interface"):
+                qs = qs.filter(interface_id=p["interface"])
+        return qs
+
+
+class LDPInstanceViewSet(BulkEditMixin, CloneableMixin, TenantScopedViewSet):
     """One per device. Filter with ``?device=``, ``?site=``, ``?status=``."""
 
     editable_str_fields = ("description", "router_id", "transport_address")
     editable_bool_fields = ("bfd",)
+    bulk_edit = _INSTANCE_BULK
     queryset = LDPInstance.objects.all().order_by("device__name")
     serializer_class = LDPInstanceSerializer
     pagination_class = StandardPagination

@@ -1,16 +1,32 @@
 import { nodeText, usePageTitle } from "@/lib/page-title"
 import { type ReactNode } from "react"
-import { Link, type LinkProps } from "@tanstack/react-router"
-import { ChevronLeft, ChevronRight, Pin } from "lucide-react"
+import {
+  Link,
+  useNavigate,
+  useSearch,
+  type LinkProps,
+} from "@tanstack/react-router"
+import { CalendarClock, ChevronLeft, ChevronRight, Pin } from "lucide-react"
 
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent } from "@/components/ui/tabs"
 import { SegmentedTabs } from "@/components/segmented-tabs"
-import { DetailActions } from "@/components/detail-actions"
+import { useDetailIO } from "@/components/detail-actions"
+import { ExportMenu, MoreMenu } from "@/components/action-ribbon"
+import {
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from "@/components/ui/dropdown-menu"
 import { useRegisterPresence } from "@/lib/presence-context"
-import { PlanFromObject } from "@/components/planning/plan-from-object"
+import { usePlanFromObject } from "@/components/planning/plan-from-object"
 import { PlannedChangeBadge } from "@/components/planning/planned-change-badge"
+import {
+  ObjectOverdueWarning,
+  ObjectTasksPanel,
+  useCanViewTasks,
+  useObjectTasks,
+} from "@/components/planning/object-tasks"
 import { objectForPath } from "@/lib/object-routes"
 import { useRouterState } from "@tanstack/react-router"
 import { useDefaultTabPref } from "@/lib/use-url-tab"
@@ -23,16 +39,17 @@ import {
 // ─── The canonical detail-page chrome ────────────────────────────────────
 //
 // Every `/thing/<id>` page shares the same shell: a breadcrumb header bar
-// (back link + name + Import/Export/Share + page actions), an optional hero
+// (back link + name + the action ribbon), an optional hero
 // strip (title + stats), and a SegmentedTabs strip over scrollable panes.
 // DetailShell owns all of it so the ~40 detail routes can't drift on header
-// height, tab-strip styling, pane padding, presence, or forget DetailActions.
+// height, tab-strip styling, pane padding, presence, or button order.
 //
 //   <DetailShell
 //     backTo="/vlans" backLabel="VLANs"
 //     title={<span className="font-mono">{v.vlan_id} · {v.name}</span>}
 //     presence={{ type: "vlan", id: v.id }}
-//     actions={<>{canEdit && <EditLink/>}{canDelete && <DeleteButton/>}</>}
+//     edit={canEdit && <EditButton to="/vlans/$id/edit" params={{ id }} />}
+//     remove={canDelete && <DeleteButton onClick={() => setDeleting(v)} />}
 //     hero={
 //       <DetailHero
 //         title={`VLAN ${v.vlan_id}`} mono
@@ -73,6 +90,64 @@ function PlannedForRoute() {
   )
 }
 
+/** The tab value DetailShell adds on object pages. */
+export const TASKS_TAB = "tasks"
+
+/** Insert the Tasks tab before Journal / Change log, which always stay
+ * last, or at the end on a page that has neither. */
+export function withTasksTab(
+  tabs: DetailTabItem[],
+  count: number | undefined
+): DetailTabItem[] {
+  if (tabs.some((t) => t.value === TASKS_TAB)) return tabs
+  const item: DetailTabItem = { value: TASKS_TAB, label: "Tasks", count }
+  const at = tabs.findIndex(
+    (t) => t.value === "journal" || t.value === "history"
+  )
+  return at === -1
+    ? [...tabs, item]
+    : [...tabs.slice(0, at), item, ...tabs.slice(at)]
+}
+
+/** Route-derived planning for an object page: the Tasks tab (open-task count
+ * on the tab) and the assignee-only overdue warning. Owns `?tab=tasks` itself,
+ * so a page's own tab allow-list never has to learn about it - any other tab
+ * click goes to the page's handler, which rewrites `?tab=` as usual. */
+function useObjectPlanning(
+  tabs: DetailTabItem[],
+  tab: string,
+  onTabChange: (v: string) => void
+) {
+  const pathname = useRouterState({ select: (s) => s.location.pathname })
+  const search = useSearch({ strict: false })
+  const navigate = useNavigate()
+  const target = objectForPath(pathname)
+  const canView = useCanViewTasks()
+  const open = useObjectTasks(target?.objectType ?? "", target?.id ?? "", {
+    open: true,
+    enabled: canView && !!target,
+  })
+  if (!canView || !target) {
+    return { target: null, tabs, tab, onTabChange }
+  }
+  const count = open.data?.count
+  return {
+    target,
+    tabs: withTasksTab(tabs, count ? count : undefined),
+    tab: search.tab === TASKS_TAB ? TASKS_TAB : tab,
+    onTabChange: (v: string) => {
+      if (v !== TASKS_TAB) return onTabChange(v)
+      void navigate({
+        to: ".",
+        search: (prev: Record<string, unknown>) => ({
+          ...prev,
+          tab: TASKS_TAB,
+        }),
+      })
+    },
+  }
+}
+
 export function DetailShell({
   backTo,
   backParams,
@@ -81,7 +156,12 @@ export function DetailShell({
   crumbs,
   title,
   presence,
+  add,
+  edit,
   actions,
+  exports,
+  more,
+  remove,
   hero,
   tabs,
   tab,
@@ -102,9 +182,22 @@ export function DetailShell({
   title: ReactNode
   /** Registers "viewing" presence - every detail page should pass this. */
   presence?: { type: string; id: string }
-  /** Page-specific action buttons (Edit/Delete/…). Import/Export/Share is
-   * added automatically via DetailActions (route-derived). */
+  /** The action ribbon (#507), laid out in this order - see
+   * `components/action-ribbon.tsx`. Creation buttons (Add IP, Add device):
+   * solid primary, first. */
+  add?: ReactNode
+  /** `<EditButton/>`, right after Add. */
+  edit?: ReactNode
+  /** The page's everyday buttons (Connect, Topology, Show on floor plan). */
   actions?: ReactNode
+  /** Menu items for the Export menu: spec sheet, PDF report, print label.
+   * The route's Import / Export joins them on its own. */
+  exports?: ReactNode
+  /** Menu items for the More menu: Clone, Sync from type, Move. Plan a
+   * change joins them on its own. */
+  more?: ReactNode
+  /** `<DeleteButton/>` - always last. */
+  remove?: ReactNode
   /** The title/stat strip under the header - page-specific. */
   hero?: ReactNode
   tabs: DetailTabItem[]
@@ -114,6 +207,9 @@ export function DetailShell({
   children: ReactNode
 }) {
   usePageTitle(nodeText(title))
+  const io = useDetailIO()
+  const plan = usePlanFromObject()
+  const planning = useObjectPlanning(tabs, tab, onTabChange)
   // Safe when presence is omitted - the hook no-ops on an undefined id.
   useRegisterPresence(presence?.type ?? "", presence?.id, "viewing")
 
@@ -142,36 +238,79 @@ export function DetailShell({
         </nav>
         <div className="flex min-w-[min(100%,18rem)] flex-1 flex-wrap items-center justify-end gap-1.5">
           <PlannedForRoute />
-          <DetailActions />
-          {/* Route-derived like DetailActions: renders only on a detail page
-              whose type can be planned. */}
-          <PlanFromObject />
           {actions}
+          {(exports || io.available) && (
+            <ExportMenu>
+              {exports}
+              {exports && io.available && <DropdownMenuSeparator />}
+              {io.items}
+            </ExportMenu>
+          )}
+          {/* Plan a change is route-derived: it joins the menu on a detail
+              page whose type can be planned, and its picker hangs off the
+              menu's button. */}
+          {(more || plan.available) &&
+            plan.popover(
+              <span className="inline-flex">
+                <MoreMenu>
+                  {more}
+                  {more && plan.available && <DropdownMenuSeparator />}
+                  {plan.available && (
+                    <DropdownMenuItem onSelect={plan.start}>
+                      <CalendarClock className="h-3.5 w-3.5" /> Plan a change
+                    </DropdownMenuItem>
+                  )}
+                </MoreMenu>
+              </span>
+            )}
+          {add}
+          {edit}
+          {remove}
+          {io.dialog}
         </div>
       </header>
 
       {hero}
 
+      {planning.target && (
+        <ObjectOverdueWarning
+          objectType={planning.target.objectType}
+          objectId={planning.target.id}
+        />
+      )}
+
       {/* gap-0 kills the Tabs primitive's default gap-2 - it added an 8px dead
           zone between the tab strip and every pane (glaring on bare panes that
           draw their own sub-bar flush under the strip). */}
       <Tabs
-        value={tab}
-        onValueChange={onTabChange}
+        value={planning.tab}
+        onValueChange={planning.onTabChange}
         className="flex min-h-0 min-w-0 flex-1 flex-col gap-0"
       >
         {/* The tabs wrap rather than scroll, so a narrow window still shows
             Journal and Change log instead of hiding them past the edge. */}
         <div className="flex min-h-10 min-w-0 shrink-0 items-center gap-2 border-b border-border px-4 py-1 lg:px-6">
           <SegmentedTabs
-            value={tab}
-            onValueChange={onTabChange}
-            items={tabs}
+            value={planning.tab}
+            onValueChange={planning.onTabChange}
+            items={planning.tabs}
             wrap
           />
-          <DefaultTabPin current={tab} />
+          {/* Tasks is the shell's tab, outside a page's own allow-list, so
+              it can't be a page's pinned default. */}
+          {planning.tab !== TASKS_TAB && (
+            <DefaultTabPin current={planning.tab} />
+          )}
         </div>
         {children}
+        {planning.target && (
+          <DetailTab value={TASKS_TAB}>
+            <ObjectTasksPanel
+              objectType={planning.target.objectType}
+              objectId={planning.target.id}
+            />
+          </DetailTab>
+        )}
       </Tabs>
     </div>
   )
@@ -248,8 +387,11 @@ export function DetailHero({
   description,
   stats,
   statCols = 2,
+  image,
   children,
 }: {
+  /** A small picture before the title: the hardware's generated 3D view. */
+  image?: string | null
   /** The object's identity. Rendered as the page's `<h1>`. */
   title: ReactNode
   /** Mono face for the title - identifiers, not names. */
@@ -273,6 +415,15 @@ export function DetailHero({
 }) {
   return (
     <section className="flex shrink-0 flex-wrap items-start gap-x-10 gap-y-3 border-b border-border px-6 py-4">
+      {image && (
+        // The hardware's 3D view, rendered from its model: a picture of
+        // what the page is about, not a fact (no stat rail).
+        <img
+          src={image}
+          alt=""
+          className="-mr-6 h-14 w-auto max-w-40 shrink-0 object-contain"
+        />
+      )}
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-3">
           <h1

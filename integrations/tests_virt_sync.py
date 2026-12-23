@@ -103,6 +103,8 @@ def fake_get(source, path):
         return NODE_NET_PVE1
     if path == "nodes/pve2/network":
         return []
+    if path.startswith("cluster/sdn/"):
+        return []  # no SDN configured
     raise AssertionError(f"unexpected path {path}")
 
 
@@ -1020,6 +1022,10 @@ VC_DETAIL = {
     "vm-100": {
         "name": "web01", "power_state": "POWERED_ON",
         "guest_OS": "RHEL_8_64",
+        # The detail's identity is the VM's, not the guest's: no OS name
+        # here, as a real vCenter 8.0.3 answers.
+        "identity": {"bios_uuid": "4211aaaa", "instance_uuid": "5011bbbb",
+                     "name": "web01"},
         "cpu": {"count": 4}, "memory": {"size_MiB": 8192},
         "disks": {"2000": {"capacity": 40 * 1024**3}},
         "nics": {"4000": {"label": "Network adapter 1",
@@ -1054,6 +1060,11 @@ VC_GUEST_NET = {
 
 class FakeVCenter:
     """Stand-in for VCenterClient - routes REST paths to the fixtures above."""
+
+    #: ``/guest/identity`` bodies by MoRef. Empty by default, so every VM
+    #: answers as if VMware Tools were not running and the platform comes
+    #: from the guest_OS enum.
+    identities: dict = {}
 
     def __init__(self, source):
         self.source = source
@@ -1098,6 +1109,12 @@ class FakeVCenter:
         if path.endswith("/guest/networking/interfaces"):
             moref = path.split("/")[2]  # vcenter/vm/<moref>/guest/...
             return VC_GUEST_NET.get(moref, [])
+        if path.endswith("/guest/identity"):
+            moref = path.split("/")[2]
+            if moref not in self.identities:
+                # What vCenter 7.0U2+/8 answers while Tools is not running.
+                raise VirtAPIError(f"vCenter API returned 503 for {path}.")
+            return self.identities[moref]
         if path.startswith("vcenter/vm/"):
             return VC_DETAIL.get(path.split("/")[-1], {})
         raise AssertionError(f"unexpected path {path}")
@@ -1188,6 +1205,21 @@ class VCenterSyncTests(TestCase):
         self.assertEqual(ip.assigned_vm_interface, iface)
         vm.refresh_from_db()
         self.assertEqual(vm.primary_ip, ip)
+
+    def test_a_nic_is_matched_by_mac_before_name(self):
+        """An adapter whose MAC is on an interface the operator named
+        differently is that interface - not a second one with the same MAC."""
+        ctype = ClusterType.objects.create(tenant=self.tenant, name="Mine", slug="mine")
+        cluster = Cluster.objects.create(tenant=self.tenant, name="ops", type=ctype)
+        vm = VirtualMachine.objects.create(tenant=self.tenant, name="web01",
+                                           cluster=cluster)
+        eth0 = VMInterface.objects.create(vm=vm, name="eth0",
+                                          mac_address="00-50-56-AA-BB-CC")
+        self.sync()
+        self.sync()
+        self.assertEqual(list(VMInterface.objects.filter(vm=vm)), [eth0])
+        ip = IPAddress.objects.get(ip_address="10.77.0.40")
+        self.assertEqual(ip.assigned_vm_interface, eth0)
 
     def test_moref_becomes_integer_vmid(self):
         self.sync()
@@ -1890,8 +1922,13 @@ class SitePlacementSyncTests(TestCase):
         self.assertNotEqual(vm.site_id, lab.id)
 
     def test_folders_are_not_walked_without_a_folder_rule(self):
-        """The tree walk is a call per folder - it must not run for nothing."""
+        """The tree walk is a call per folder - it must not run for nothing.
+
+        Folder groups are the other reader, so they are switched off here.
+        """
         self.Site.objects.create(tenant=self.tenant, name="Lab")
+        self.source.sync_vm_groups = False
+        self.source.save(update_fields=["sync_vm_groups"])
         seen = []
         real = FakeVCenter.get
 
@@ -2308,6 +2345,51 @@ class HostHardwareTests(TestCase):
         dev.refresh_from_db()
         self.assertEqual(dev.device_type_id, mine.id)
         self.assertEqual(dev.serial_number, "MINE-1")
+
+    def test_host_version_fills_the_software_version(self):
+        """#395: the bare ESXi version, stamped as integration-filled, and it
+        follows the host on the next upgrade."""
+        from api.models import Device
+
+        self.sync([{**self.HW, "version": "8.0.3"}])
+        dev = Device.objects.get(name="esxi-lab-01")
+        self.assertEqual(dev.software_version, "8.0.3")
+        self.assertIsNotNone(dev.software_version_seen_at)
+        self.assertEqual(dev.software_version_source, "virtualization")
+
+        self.sync([{**self.HW, "version": "8.0.4"}])
+        dev.refresh_from_db()
+        self.assertEqual(dev.software_version, "8.0.4")
+        self.assertEqual(dev.software_version_source, "virtualization")
+
+    def test_a_manual_source_wins_over_the_sync(self):
+        """#451: a value marked manual stays, even with seen_at left set."""
+        from api.models import Device
+
+        self.sync([{**self.HW, "version": "8.0.3"}])
+        dev = Device.objects.get(name="esxi-lab-01")
+        dev.software_version = "8.0.2"
+        dev.software_version_source = "manual"
+        dev.save(update_fields=["software_version", "software_version_source"])
+
+        self.sync([{**self.HW, "version": "8.0.4"}])
+        dev.refresh_from_db()
+        self.assertEqual(dev.software_version, "8.0.2")
+        self.assertEqual(dev.software_version_source, "manual")
+
+    def test_a_typed_software_version_is_never_overwritten(self):
+        from api.models import Device
+
+        self.sync([{**self.HW, "version": ""}])
+        dev = Device.objects.get(name="esxi-lab-01")
+        self.assertEqual(dev.software_version, "")
+        dev.software_version = "8.0.2"
+        dev.save(update_fields=["software_version"])
+
+        self.sync([{**self.HW, "version": "8.0.3"}])
+        dev.refresh_from_db()
+        self.assertEqual(dev.software_version, "8.0.2")
+        self.assertIsNone(dev.software_version_seen_at)
 
     def test_a_blank_serial_is_not_written(self):
         """Nested ESXi reports no service tag - that must stay empty."""

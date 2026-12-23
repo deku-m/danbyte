@@ -5,7 +5,8 @@ import { useCallback, useMemo, useState } from "react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
-import type { FloorTileType, Paginated } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import type { FloorTileType } from "@/lib/api"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -25,6 +26,7 @@ import { timeAgoColumn } from "@/components/cells/time-ago"
 import { RowActions } from "@/components/row-actions"
 import { useMe } from "@/lib/use-me"
 import { apiErrorToast } from "@/lib/api-toast"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/floor-tile-types/")({
   component: FloorTileTypesPage,
@@ -35,13 +37,13 @@ function FloorTileTypesPage() {
   const canAdd = canDo("floortiletype", "add")
   const canEdit = canDo("floortiletype", "change")
   const canDelete = canDo("floortiletype", "delete")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<FloorTileType | null>(null)
 
   const query = useQuery({
     queryKey: ["floor-tile-types", q],
     queryFn: () =>
-      api<Paginated<FloorTileType>>(
+      apiAll<FloorTileType>(
         `/api/floor-tile-types/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -63,14 +65,12 @@ function FloorTileTypesPage() {
         onChange: setQ,
         placeholder: "Filter by name…",
       }}
-      actions={
-        <>
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/floor-tile-types/new">Add tile type</Link>
-            </Button>
-          )}
-        </>
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/floor-tile-types/new">Add tile type</Link>
+          </Button>
+        )
       }
       query={query}
     >

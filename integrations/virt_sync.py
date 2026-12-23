@@ -18,6 +18,21 @@ Prefix exists - sync never invents address space).
 Adoption rules mirror the DHCP/DNS engines: rows the operator already has are
 adopted and blank-filled, never overwritten; only VMs the sync created are
 removed again when their guest disappears.
+
+An **intended** VM (``VirtualMachine.intended``) is one Danbyte holds the
+intent for. Every rule below defaults to the behaviour above when the flag is
+off; with it on:
+
+* it is adopted by VMID (Proxmox) before the name match;
+* when the guest it is linked to has gone and a new guest matches it by VMID
+  or name (a rebuild), the stale tracking row is dropped and the new guest
+  linked;
+* spec and NIC differences are always queued as drift, in auto mode too and
+  even for a VM the sync created - never applied;
+* blank fields are still blank-filled;
+* it is never deleted or proposed for removal, and its NICs and disks are
+  never pruned. Its tracking row stays, flagged missing, so the VM page can
+  say it is not running anywhere.
 """
 from __future__ import annotations
 
@@ -41,6 +56,14 @@ logger = logging.getLogger("danbyte.virt_sync")
 
 _MAC_RE = re.compile(r"\b([0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5})\b")
 _NET_KEY = re.compile(r"^net(\d+)$")
+#: The NIC models VMInterface.model holds, as Proxmox spells them.
+_NIC_MODELS = frozenset({"virtio", "e1000", "e1000e", "vmxnet3", "rtl8139"})
+
+
+def _intended(vm) -> bool:
+    """Whether Danbyte holds the intent for ``vm`` - see the intended-VM rules
+    in the module docstring."""
+    return bool(vm is not None and getattr(vm, "intended", False))
 
 
 def _parse_net(value: str) -> dict:
@@ -49,14 +72,19 @@ def _parse_net(value: str) -> dict:
     QEMU: ``virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr0,tag=10``
     LXC:  ``name=eth0,bridge=vmbr0,hwaddr=AA:…,ip=dhcp``
     """
-    out = {"mac": "", "name": "", "bridge": "", "tag": None, "mtu": None}
+    out = {"mac": "", "name": "", "bridge": "", "tag": None, "mtu": None,
+           "model": "", "firewall": None}
     m = _MAC_RE.search(value or "")
     if m:
         out["mac"] = m.group(1).lower()
     for part in (value or "").split(","):
         k, _, v = part.partition("=")
         k, v = k.strip(), v.strip()
-        if k == "name":
+        if k in _NIC_MODELS:
+            out["model"] = k  # QEMU states the model as the key of its MAC
+        elif k == "firewall" and v in ("0", "1"):
+            out["firewall"] = v == "1"
+        elif k == "name":
             out["name"] = v
         elif k == "bridge":
             out["bridge"] = v
@@ -90,6 +118,7 @@ def _sync_disks(guest, cfg: dict) -> int:
 
     if guest.vm is None or not cfg:
         return 0
+    keep = _intended(guest.vm)
     seen, n = set(), 0
     for key, value in cfg.items():
         key = str(key)
@@ -105,9 +134,10 @@ def _sync_disks(guest, cfg: dict) -> int:
         n += 1
         _upsert_disk(guest.vm, key, name=key, size_gb=_disk_size_gb(val),
                      storage=storage, controller=km.group(1))
-    VirtualDisk.objects.filter(
-        vm=guest.vm, created_disk=True
-    ).exclude(key__in=seen).delete()
+    if not keep:  # an intended VM's disks are its intent: never pruned
+        VirtualDisk.objects.filter(
+            vm=guest.vm, created_disk=True
+        ).exclude(key__in=seen).delete()
     return n
 
 
@@ -128,11 +158,13 @@ def _upsert_disk(vm, key, *, name="", size_gb=None, storage="",
         )
         return
     changed = []
+    # On an intended VM every disk is intent: blank-filled, never rewritten.
+    follow = disk.created_disk and not _intended(vm)
     for f, v in (("name", name), ("size_gb", size_gb), ("storage", storage),
                  ("controller", controller), ("disk_format", disk_format)):
         if v in (None, ""):
             continue
-        if disk.created_disk or getattr(disk, f) in (None, ""):
+        if follow or getattr(disk, f) in (None, ""):
             if getattr(disk, f) != v:
                 setattr(disk, f, v)
                 changed.append(f)
@@ -182,6 +214,7 @@ def _apply_tags(vm, names, colors: dict | None = None) -> None:
     from django.utils.text import slugify
 
     from core.models import Tag
+    from core.tags import find_visible_tag
 
     want = [n.strip() for n in names if n and n.strip()]
     if not want:
@@ -192,12 +225,17 @@ def _apply_tags(vm, names, colors: dict | None = None) -> None:
         color = colors.get(name, "")
         tag = have.get(name)
         if tag is None:
+            # A tag of that name the tenant already sees (its own or a
+            # global one, case ignored) is reused, never doubled.
+            tag = find_visible_tag(name, vm.tenant)
+        if tag is None:
             tag, _ = Tag.objects.get_or_create(
                 tenant=vm.tenant, slug=slugify(name)[:100] or name[:100],
                 defaults={"name": name, "color": color},
             )
+        if tag.pk not in {t.pk for t in have.values()}:
             vm.tags.add(tag)
-        if color and not tag.color:
+        if color and not tag.color and tag.tenant_id is not None:
             tag.color = color
             tag.save(update_fields=["color"])
 
@@ -235,10 +273,10 @@ def _network_group(source, cluster):
 
 
 def _link_network(source, cluster, guest, iface_name, bridge, tag, name, now,
-                  kind=None):
+                  kind=None, mac=""):
     """Shared: upsert VirtualSwitch(bridge) + VirtNetwork(→VLAN) and blank-fill
     the VM interface's VLAN. Returns 1 if a network row was touched."""
-    from api.models import VLAN, VMInterface, VirtualSwitch
+    from api.models import VLAN, VirtualSwitch
     from api.vlan_scope import resolve_vid
 
     from .models import VirtNetwork
@@ -343,8 +381,8 @@ def _link_network(source, cluster, guest, iface_name, bridge, tag, name, now,
     # The direct NIC-to-network statement. The VM page renders from this, not
     # from a shared VLAN - vCenter never supplies a VLAN on the NIC, so the
     # VLAN inference left every vCenter VM looking unmapped (#46).
-    if iface_name:
-        iface = VMInterface.objects.filter(vm=guest.vm, name=iface_name).first()
+    if iface_name or mac:
+        iface = _find_vm_iface(guest.vm, iface_name, mac)
         if iface is not None:
             from .models import VirtNetworkLink
 
@@ -372,8 +410,9 @@ def _link_network(source, cluster, guest, iface_name, bridge, tag, name, now,
     return 1
 
 
-def _sync_networks_proxmox(source, cluster, guest, cfg, now) -> int:
-    """Proxmox NIC bridges/tags → VirtualSwitch + VirtNetwork(→VLAN)."""
+def _sync_networks_proxmox(source, cluster, guest, cfg, now, sdn=None) -> int:
+    """Proxmox NIC bridges/tags → VirtualSwitch + VirtNetwork(→VLAN). A NIC
+    whose bridge is an SDN VNet links to that VNet's network instead."""
     if guest.vm is None or not cfg:
         return 0
     n = 0
@@ -382,11 +421,46 @@ def _sync_networks_proxmox(source, cluster, guest, cfg, now) -> int:
             continue
         parsed = _parse_net(str(value))
         iface_name = parsed["name"] or str(key)
+        if sdn is not None and parsed["bridge"] in sdn.vnets:
+            n += _link_vnet(sdn, cluster(), guest, iface_name, parsed["bridge"], now,
+                            mac=parsed["mac"])
+            continue
         n += _link_network(
             source, cluster, guest, iface_name,
-            parsed["bridge"], parsed["tag"], "", now,
+            parsed["bridge"], parsed["tag"], "", now, mac=parsed["mac"],
         )
     return n
+
+
+def _link_vnet(sdn, cluster, guest, iface_name, vnet_id, now, mac="") -> int:
+    """Link a VM interface to the SDN VNet its NIC sits on."""
+    from .models import VirtNetworkLink
+
+    vn = sdn.network(cluster, vnet_id)
+    iface = _find_vm_iface(guest.vm, iface_name, mac)
+    if iface is not None:
+        VirtNetworkLink.objects.update_or_create(
+            network=vn, vm_interface=iface, defaults={"last_seen_at": now},
+        )
+    return 1
+
+
+def _sdn_post_pass(source, sdn, cluster_name, *, cluster_for, warnings, counts):
+    """After the guests: every VNet gets its row (an unused one too, for the
+    network plan), then the opt-in cables from VNets."""
+    from .models import VirtGuest
+    from .virt_sdn import cables_from_vnets
+
+    counts["sdn_zones"] = len(sdn.zones)
+    counts["sdn_vnets"] = len(sdn.vnets)
+    # Only once a guest has landed: a review-mode source with nothing
+    # accepted stays inert, as for bridges.
+    if sdn.vnets and VirtGuest.objects.filter(source=source, vm__isnull=False).exists():
+        cluster = cluster_for(cluster_name)
+        for vnet_id in sorted(sdn.vnets):
+            sdn.network(cluster, vnet_id)
+    if source.cables_from_vnets:
+        cables_from_vnets(source, sdn.vnets, sdn.now, warnings, counts)
 
 
 def _sync_proxmox_uplinks(source, cluster_name, nodes) -> int:
@@ -561,6 +635,12 @@ def sync_proxmox(source) -> dict:
         # short enum via the fixed table, LXC's distro names title-cased.
         # Rides the same match-existing-before-minting path as vCenter.
         r["os_name"] = _proxmox_platform_name(cfg.get("ostype"))
+        # Resource pool → VirtualMachineGroup. cluster/resources names the
+        # pool on each guest it holds, so membership costs no request beyond
+        # the list already fetched - walking /pools/{id} would be one per
+        # pool for the same answer.
+        r["group"] = str(r.get("pool") or "").strip()[:200]
+        r["group_kind"] = "pool"
         agent_ifaces = []
         if kind == "qemu" and r.get("status") == "running":
             try:
@@ -582,6 +662,19 @@ def sync_proxmox(source) -> dict:
         opts.get("tag-style") if isinstance(opts, dict) else ""
     )
 
+    # SDN zones and VNets (read-only). A token without SDN.Audit, or a
+    # release without SDN, skips this with a warning; the pass carries on.
+    sdn = None
+    extra_warnings = []
+    if source.sync_networks:
+        from .virt_sdn import SdnState, fetch_sdn
+
+        zones, vnets, sdn_warning = fetch_sdn(source, proxmox_get)
+        if sdn_warning:
+            extra_warnings.append(sdn_warning)
+        else:
+            sdn = SdnState(source, zones, vnets, now)
+
     # Hosts first: the VM pass links each guest to the Device of the same name,
     # and the uplink pass needs those Devices to hang bridge ports off.
     if source.sync_hosts:
@@ -589,9 +682,12 @@ def sync_proxmox(source) -> dict:
     result = _run_pass(source, cluster_name, resources, details, now, counts,
                        _sync_interfaces, _sync_ips,
                        sync_disks_fn=_sync_disks,
-                       sync_nets_fn=_sync_networks_proxmox,
+                       sync_nets_fn=partial(_sync_networks_proxmox, sdn=sdn),
                        sync_meta_fn=partial(_sync_meta_proxmox,
                                             tag_colors=tag_colors),
+                       extra_warnings=extra_warnings,
+                       post_fn=(partial(_sdn_post_pass, source, sdn, cluster_name)
+                                if sdn is not None else None),
                        label="proxmox")
     # Switches exist now - link their bridge uplinks to the node's real NICs.
     if source.sync_networks:
@@ -602,7 +698,7 @@ def sync_proxmox(source) -> dict:
 def _run_pass(source, cluster_name, resources, details, now, counts,
               sync_ifaces, sync_ips, *, sync_disks_fn=None,
               sync_nets_fn=None, sync_meta_fn=None, extra_warnings=None,
-              label) -> dict:
+              post_fn=None, label) -> dict:
     """Reconcile one fetched inventory against Danbyte - hypervisor-agnostic.
 
     ``resources`` is a list of normalised guest dicts (``vmid`` or ``ext_id``,
@@ -653,6 +749,13 @@ def _run_pass(source, cluster_name, resources, details, now, counts,
 
         seen = set()
         fresh_changes: set = set()  # (guest_id, kind) queued this pass
+        # Every guest key this pass reports, known before the loop: a rebuilt
+        # intended VM's new guest may come before or after the old key in the
+        # list, and only a key absent from the whole pass counts as gone.
+        present = {
+            r.get("ext_id") or r.get("vmid") for r in resources
+            if (r.get("ext_id") or r.get("vmid")) not in (None, "")
+        }
         for r in resources:
             # Whichever identity the hypervisor keys its guests by: an
             # integer (Proxmox VMID, vCenter MoRef) or a string urn (Cloud
@@ -713,18 +816,23 @@ def _run_pass(source, cluster_name, resources, details, now, counts,
             if not place.ok and (rules or site_by_name):
                 warnings.append(placement.unplaced_warning(guest_path))
             _reconcile_guest(source, guest_cluster, guest_cluster_name, guest, r,
-                             apply, now, counts, fresh_changes, place, warnings)
+                             apply, now, counts, fresh_changes, place, warnings,
+                             present=present)
             if guest.vm_id:
-                # The hypervisor's own grouping - a vApp, later a pool or a
-                # folder. Blank-fill, or follow when the sync owns the row.
-                if source.sync_vm_groups and r.get("group"):
+                # The hypervisor's own grouping - a vApp, a pool or a folder.
+                # Blank-fill, or follow when the sync owns the row. A backend
+                # that groups at all states `group_kind` even for an ungrouped
+                # guest, so a followed row can leave its group too.
+                if source.sync_vm_groups and r.get("group_kind"):
                     counts["vm_groups"] = counts.get("vm_groups", 0) + _link_group(
-                        source, guest_cluster, guest.vm, r["group"],
-                        kind=r.get("group_kind") or "other",
-                        follow=apply and guest.created_vm,
+                        source, guest_cluster, guest.vm, r.get("group") or "",
+                        kind=r["group_kind"],
+                        follow=apply and guest.created_vm
+                        and not _intended(guest.vm),
                     )
                 d = details.get(key) or {}
-                made, seen_ifaces = sync_ifaces(guest, d.get("ifaces"))
+                made, seen_ifaces = sync_ifaces(guest, d.get("ifaces"),
+                                                 warnings=warnings)
                 counts["interfaces"] += made
                 # An interface Danbyte has but the hypervisor doesn't is either
                 # stale bookkeeping or the operator's - see _reconcile_interfaces.
@@ -747,12 +855,27 @@ def _run_pass(source, cluster_name, resources, details, now, counts,
                 if sync_meta_fn:
                     sync_meta_fn(guest, d.get("meta"))
 
+        if post_fn is not None:
+            post_fn(cluster_for=cluster_for, warnings=warnings, counts=counts)
+
         # Guests gone from the hypervisor.
         grace = timedelta(days=source.auto_prune_after_days)
-        for gone in VirtGuest.objects.filter(source=source).exclude(pk__in=seen):
+        for gone in (
+            VirtGuest.objects.filter(source=source).exclude(pk__in=seen)
+            .select_related("vm")
+        ):
             if gone.missing_since is None:
                 gone.missing_since = now
                 gone.save(update_fields=["missing_since"])
+            if _intended(gone.vm):
+                # Danbyte holds the intent: the VM is never deleted or
+                # proposed for removal, whatever the mode or prune setting.
+                # The tracking row stays, flagged missing, so the VM page can
+                # say it is not running anywhere; a rebuild re-links it.
+                counts["vms_missing_intended"] = (
+                    counts.get("vms_missing_intended", 0) + 1
+                )
+                continue
             if gone.vm_id and gone.created_vm:
                 if now - gone.missing_since < grace:
                     # Not yet. A vCenter that 500s for one poll must not cost
@@ -828,7 +951,7 @@ def _desired_specs(resource: dict) -> dict:
 #: Interface fields the sync can compare, and how to read each side. Only
 #: fields a hypervisor genuinely reports belong here: one that is never stated
 #: would read as "Danbyte disagrees with nothing" on every single interface.
-_IFACE_FIELDS = ("mac_address", "mtu", "vlan_vid")
+_IFACE_FIELDS = ("mac_address", "mtu", "vlan_vid", "model", "bridge", "index")
 
 
 def _iface_value(iface, field):
@@ -872,6 +995,80 @@ def _norm_mac(value) -> str:
     return "".join(c for c in str(value or "").lower() if c.isalnum())
 
 
+def _vm_iface_rows(vm) -> list:
+    """The VM's interfaces, loaded once per guest for :func:`_match_vm_iface`."""
+    from api.models import VMInterface
+
+    return list(VMInterface.objects.filter(vm=vm))
+
+
+def _match_vm_iface(guest, rows, claimed, name, mac, warnings=None):
+    """The VM interface a hypervisor NIC is: same MAC, else same name.
+
+    Returns ``(row, ok)``. ``row`` is None when nothing matches and a new row
+    may be created; ``ok`` is False when the NIC must be skipped because its
+    name belongs to a row another NIC of this pass already matched.
+
+    MAC first, so a NIC an operator named after the device port (``gi1``) is
+    the same row as the hypervisor's ``net0`` - otherwise every pass would add
+    a second NIC with the same MAC. Two rows sharing the MAC is not guessed
+    at: the name decides and the duplicate is reported for the operator to
+    remove; the sync never deletes it.
+    """
+    want = _norm_mac(mac)
+    if want:
+        hits = [r for r in rows
+                if r.pk not in claimed and _norm_mac(r.mac_address) == want]
+        if len(hits) == 1:
+            return hits[0], True
+        if len(hits) > 1 and warnings is not None:
+            names = ", ".join(sorted(r.name for r in hits))
+            dupes = sorted(r.name for r in hits if r.created_interface)
+            note = (f"{guest.vm.name}: MAC {mac} is on more than one interface "
+                    f"({names}); matched by name")
+            if dupes:
+                note += (f". {', '.join(dupes)} was added by a sync and is likely "
+                         "a duplicate to delete")
+            warnings.append(note)
+    for r in rows:
+        if r.name == name:
+            if r.pk in claimed:
+                if warnings is not None:
+                    warnings.append(
+                        f"{guest.vm.name}: NIC {name} skipped - that name is an "
+                        "interface already matched to another NIC by MAC"
+                    )
+                return None, False
+            return r, True
+    return None, True
+
+
+def _find_vm_iface(vm, name, mac=""):
+    """Lookup-only twin of :func:`_match_vm_iface` for the network linkers:
+    the one interface with this MAC, else the one with this name."""
+    from api.models import VMInterface
+
+    want = _norm_mac(mac)
+    if want:
+        hits = [i for i in VMInterface.objects.filter(vm=vm).exclude(mac_address="")
+                if _norm_mac(i.mac_address) == want]
+        if len(hits) == 1:
+            return hits[0]
+    if not name:
+        return None
+    return VMInterface.objects.filter(vm=vm, name=name).first()
+
+
+def _follow_name(guest, iface, name, rows) -> None:
+    """A sync-created NIC on a VM the sync owns follows the hypervisor's name
+    when it was matched by MAC; an intended VM's or operator's name is kept."""
+    if (iface.name == name or not iface.created_interface
+            or _intended(guest.vm) or any(r.name == name for r in rows)):
+        return
+    iface.name = name
+    iface.save(update_fields=["name"])
+
+
 def _reconcile_interfaces(guest, seen, now, fresh_changes, apply=False) -> None:
     """Deal with VM interfaces the hypervisor no longer reports, and with those
     whose fields disagree.
@@ -901,8 +1098,13 @@ def _reconcile_interfaces(guest, seen, now, fresh_changes, apply=False) -> None:
     if not extra:
         _clear_change(guest, "iface_extra")
         return
-    stale = [i for i in extra if i.created_interface]
-    theirs = [i for i in extra if not i.created_interface]
+    if _intended(guest.vm):
+        # Every NIC on an intended VM is intent, even one the sync created:
+        # none is pruned, each missing one is raised.
+        stale, theirs = [], extra
+    else:
+        stale = [i for i in extra if i.created_interface]
+        theirs = [i for i in extra if not i.created_interface]
     if stale:
         VMInterface.objects.filter(pk__in=[i.pk for i in stale]).delete()
     if theirs:
@@ -921,6 +1123,8 @@ def _diff_interfaces(guest, seen, now, fresh_changes, apply) -> None:
     by_name = {
         i.name: i for i in VMInterface.objects.filter(vm=guest.vm).select_related("vlan")
     }
+    # An intended VM's NICs are raised, never rewritten - in mirror mode too.
+    apply = apply and not _intended(guest.vm)
     drifted, applied = {}, []
     for reported in seen:
         iface = by_name.get(reported.get("name"))
@@ -989,8 +1193,43 @@ def _owned_by_another_guest(vm, source, guest) -> bool:
     )
 
 
+def _intended_by_vmid(source, guest, cluster_name):
+    """The intended VM whose VMID is this Proxmox guest's, if exactly one
+    answers (a cluster of the same name breaks a tie)."""
+    from api.models import VirtualMachine
+
+    if source.kind != "proxmox" or guest.vmid is None:
+        return None
+    rows = list(
+        VirtualMachine.objects.filter(
+            tenant=source.tenant, intended=True, vmid=guest.vmid
+        ).select_related("cluster")[:5]
+    )
+    if len(rows) > 1:
+        rows = [v for v in rows if v.cluster.name == cluster_name]
+    return rows[0] if len(rows) == 1 else None
+
+
+def _stale_links(vm, source, guest, present) -> list | None:
+    """The other tracking rows linking ``vm``, when every one of them has
+    gone from its hypervisor - the rebuild case. ``None`` when one is still
+    there. A guest of this source is gone when its key is absent from this
+    pass (``present``); another source's when it is flagged missing."""
+    from .models import VirtGuest
+
+    others = list(VirtGuest.objects.filter(vm=vm).exclude(pk=guest.pk))
+    for other in others:
+        if other.source_id == source.pk:
+            if other.key() in present:
+                return None
+        elif other.missing_since is None:
+            return None
+    return others
+
+
 def _reconcile_guest(source, cluster, cluster_name, guest, resource, apply, now,
-                     counts, fresh_changes, place=None, warnings=None) -> None:
+                     counts, fresh_changes, place=None, warnings=None,
+                     present=frozenset()) -> None:
     """Bring one guest into line with the inventory - applying (auto) or
     queuing a change (review/manual)."""
     from api.models import VirtualMachine
@@ -1001,11 +1240,23 @@ def _reconcile_guest(source, cluster, cluster_name, guest, resource, apply, now,
     os_info = (resource.get("os_kind") or "", resource.get("os_name") or "")
 
     if guest.vm_id is None:
-        # Adopt an operator's existing VM of the same name - a non-destructive
-        # link, so it happens in every mode.
-        adopted = VirtualMachine.objects.filter(
-            tenant=source.tenant, name=name
-        ).first()
+        # Adopt an intended VM by its VMID first, then an operator's existing
+        # VM of the same name - a non-destructive link, so it happens in
+        # every mode.
+        adopted = _intended_by_vmid(source, guest, cluster_name) or (
+            VirtualMachine.objects.filter(tenant=source.tenant, name=name).first()
+        )
+        if _intended(adopted):
+            stale = _stale_links(adopted, source, guest, present)
+            if stale:
+                # A rebuild: the guest it was linked to has gone and this one
+                # answers to its VMID or name. Drop the stale tracking rows
+                # (bookkeeping only - the VM is untouched) and link this one.
+                logger.info("re-linking intended VM %r to guest %s",
+                            adopted.name, guest.key())
+                for row in stale:
+                    row.delete()
+                counts["vms_relinked"] = counts.get("vms_relinked", 0) + 1
         if adopted is not None and _owned_by_another_source(adopted, source):
             # Two hypervisors, two different machines, one name. VM names are
             # unique per tenant, so adopting would merge them into a single row
@@ -1063,11 +1314,22 @@ def _reconcile_guest(source, cluster, cluster_name, guest, resource, apply, now,
     # _diff_interfaces. (They used to raise nothing at all, so a RAM change on
     # the hypervisor was silently invisible on an adopted VM forever.)
     vm = guest.vm
+    intended = _intended(vm)
     diffs = {}
     for field, value in specs.items():
         if value is not None and getattr(vm, field) not in (None, 0) \
                 and getattr(vm, field) != value:
             diffs[field] = {"danbyte": getattr(vm, field), "hypervisor": value}
+    if intended and source.kind == "proxmox" and guest.vmid is not None:
+        if vm.vmid is None:
+            # Blank-fill, unless another VM of the cluster already claims it.
+            if not VirtualMachine.objects.filter(
+                cluster_id=vm.cluster_id, vmid=guest.vmid
+            ).exclude(pk=vm.pk).exists():
+                vm.vmid = guest.vmid
+                vm.save(update_fields=["vmid"])
+        elif vm.vmid != guest.vmid:
+            diffs["vmid"] = {"danbyte": vm.vmid, "hypervisor": guest.vmid}
     # A rename is drift like any other spec. It used to be read only at
     # adoption, so a guest renamed on the hypervisor kept its old name here
     # for good - the vApp it sat in followed the rename and the VM did not.
@@ -1082,7 +1344,8 @@ def _reconcile_guest(source, cluster, cluster_name, guest, resource, apply, now,
         else:
             diffs["name"] = {"danbyte": vm.name, "hypervisor": name}
     if diffs:
-        if apply and guest.created_vm:
+        # Danbyte holds an intended VM's intent: its drift is always raised.
+        if apply and guest.created_vm and not intended:
             for field, pair in diffs.items():
                 setattr(vm, field, pair["hypervisor"])
             vm.save(update_fields=list(diffs))
@@ -1189,6 +1452,14 @@ def _blank_fill(vm, specs, source, guest, place=None, os_info=None) -> None:
         name = _platform_name(*(os_info or ("", "")))
         plat = _platform_for(source.tenant, name) if name else None
         if plat is not None:
+            vm.platform = plat
+            changed.append("platform")
+    elif source.sync_platforms and _platform_from_enum(vm.platform, os_info):
+        # An earlier pass could only read the hypervisor's enum and named the
+        # platform after it; now that VMware Tools reports a better name, move
+        # to that. A platform the operator picked never matches the enum name.
+        plat = _platform_for(source.tenant, _platform_name(*os_info))
+        if plat is not None and plat.pk != vm.platform_id:
             vm.platform = plat
             changed.append("platform")
     _apply_placement(vm, place, changed)
@@ -1311,7 +1582,17 @@ def _link_group(source, cluster, vm, name: str, *, kind: str = "other",
     """
     from api.models import VirtualMachineGroup
 
-    if vm is None or not name:
+    if vm is None:
+        return 0
+    if not name:
+        # Out of every group on the hypervisor - a guest taken out of its
+        # pool, or moved to the root VM folder. Only a row the sync follows
+        # lets go, and only of a group of this backend's kind: a hand-made
+        # group is "other", and is never the sync's to clear.
+        if follow and vm.group_id is not None and vm.group.kind == kind:
+            vm.group = None
+            vm.save(update_fields=["group"])
+            return 1
         return 0
     c = cluster()
     group, made = VirtualMachineGroup.objects.get_or_create(
@@ -1399,7 +1680,12 @@ def _vcenter_placement_maps(client, source, datacenters, hosts) -> dict:
             pass
 
     folders_of_vm: dict = {}
-    paths = _vcenter_folder_paths(client, "folder" in scopes)
+    # Folders feed placement rules and, behind sync_vm_groups, the VM's
+    # group - walked when either wants them.
+    paths = _vcenter_folder_paths(
+        client, "folder" in scopes or source.sync_vm_groups
+    )
+    complete = bool(paths)
     for fid, path in paths.items():
         if not path:
             continue  # a built-in folder, or the root
@@ -1408,9 +1694,14 @@ def _vcenter_placement_maps(client, source, datacenters, hosts) -> dict:
                 # Direct membership only - the ancestor chain is the path.
                 folders_of_vm[v.get("vm")] = path
         except VirtAPIError:
+            complete = False
             continue
+    # Every vCenter has the built-in "vm" folder, so an empty map means the
+    # walk failed or was skipped - not that no VM is in a folder. Group sync
+    # must then leave memberships alone rather than read a gap as
+    # "ungrouped", so it only trusts a walk that read every folder.
     return {"dc_of_vm": dc_of_vm, "dc_of_host": dc_of_host,
-            "folders_of_vm": folders_of_vm}
+            "folders_of_vm": folders_of_vm, "folders_read": complete}
 
 
 def _apply_placement(obj, place, changed: list) -> None:
@@ -1491,6 +1782,22 @@ def _platform_name(guest_os: str, full_name: str = "") -> str:
         parts = parts[:-1]
     words = [w if (w.isupper() and len(w) <= 4) else w.title() for w in parts]
     return " ".join([*words, suffix]).strip()[:128]
+
+
+def _platform_from_enum(platform, os_info) -> bool:
+    """Whether ``platform`` is the name an earlier pass derived from the OS
+    enum alone, while the hypervisor now also reports a full OS name that
+    reads differently - so the sync may replace it with the better one."""
+    if platform is None or not os_info:
+        return False
+    os_kind, full_name = os_info
+    if not os_kind or not (full_name or "").strip():
+        return False
+    from_enum = _platform_name(os_kind)
+    if not from_enum or _platform_key(from_enum) == _platform_key(full_name):
+        return False
+    key = _platform_key(from_enum)
+    return _platform_key(platform.name) == key or _platform_key(platform.slug) == key
 
 
 def _platform_key(name: str) -> str:
@@ -1585,6 +1892,12 @@ def _apply_host_hardware(dev, hw, source) -> list:
             )
         dev.platform = plat
         changed.append("platform")
+
+    # The running version (#395). A value an integration filled before
+    # follows the host; one a person typed or imported is theirs (#451).
+    from api.software_versions import record
+
+    changed += record(dev, hw.get("version"), "virtualization")
     return changed
 
 
@@ -1678,7 +1991,7 @@ def _hypervisor_role(source):
     )
 
 
-def _sync_interfaces(guest, cfg: dict) -> tuple[int, list]:
+def _sync_interfaces(guest, cfg: dict, warnings=None) -> tuple[int, list]:
     """Proxmox NICs → VMInterface. Returns (count, names the hypervisor has)."""
     from api.models import VMInterface
 
@@ -1690,24 +2003,58 @@ def _sync_interfaces(guest, cfg: dict) -> tuple[int, list]:
     # "Not stated" is already the rule everything downstream follows, so this
     # one line turns off the blank-fill AND the drift row - rather than
     # leaving MTU showing as a disagreement nobody may accept.
+    # What the hypervisor said, kept on the tracking row for the network
+    # plan and cables from VNets: the wire, where the VM interface is intent.
+    from .virt_sdn import guest_nics
+
+    nics = guest_nics(cfg)
+    if guest.nics != nics:
+        guest.nics = nics
+        guest.save(update_fields=["nics"])
     keep_mtu = guest.source.sync_vm_interface_mtu
+    # The build fields (slot, model, bridge) are kept for an intended VM,
+    # whose page and rebuild read them; other VMs behave as before.
+    build = _intended(guest.vm)
+    rows = _vm_iface_rows(guest.vm)
+    claimed: set = set()
     for key, value in (cfg or {}).items():
-        if not _NET_KEY.match(str(key)):
+        km = _NET_KEY.match(str(key))
+        if not km:
             continue
         parsed = _parse_net(str(value))
         mtu = parsed["mtu"] if keep_mtu else None
         name = parsed["name"] or key  # LXC names its NIC; QEMU keeps netX
+        iface, ok = _match_vm_iface(guest, rows, claimed, name, parsed["mac"],
+                                    warnings)
+        if not ok:
+            continue
+        if iface is not None:
+            claimed.add(iface.pk)
+            _follow_name(guest, iface, name, rows)
         # Report what the hypervisor actually said, so _reconcile_interfaces can
         # diff it. Absent keys mean "not reported" and are never treated as
         # disagreement - see _iface_drift.
-        seen.append({"name": name, "mac_address": parsed["mac"],
-                     "mtu": mtu, "vlan_vid": parsed["tag"]})
-        iface = VMInterface.objects.filter(vm=guest.vm, name=name).first()
+        seen.append({"name": iface.name if iface else name,
+                     "mac_address": parsed["mac"],
+                     "mtu": mtu, "vlan_vid": parsed["tag"],
+                     "model": parsed["model"], "bridge": parsed["bridge"],
+                     "index": int(km.group(1))})
+        slot = int(km.group(1))
+        if build and VMInterface.objects.filter(vm=guest.vm, index=slot).exclude(
+            pk=iface.pk if iface else None
+        ).exists():
+            slot = None  # another NIC holds that slot in the intent: drift, not a clash
         if iface is None:
+            extra = {}
+            if build:
+                extra = {"model": parsed["model"], "bridge": parsed["bridge"],
+                         "index": slot}
             iface = VMInterface.objects.create(
                 vm=guest.vm, name=name, mac_address=parsed["mac"],
-                mtu=mtu, created_interface=True,
+                mtu=mtu, created_interface=True, **extra,
             )
+            rows.append(iface)
+            claimed.add(iface.pk)
             logger.info("created interface %s/%s (%s)", guest.vm.name, name,
                         parsed["mac"] or "no mac")
         else:
@@ -1718,6 +2065,12 @@ def _sync_interfaces(guest, cfg: dict) -> tuple[int, list]:
             if mtu and iface.mtu is None:
                 iface.mtu = mtu
                 fill.append("mtu")
+            if build:
+                for field, val in (("model", parsed["model"]),
+                                   ("bridge", parsed["bridge"]), ("index", slot)):
+                    if val not in (None, "") and getattr(iface, field) in (None, ""):
+                        setattr(iface, field, val)
+                        fill.append(field)
             if fill:
                 iface.save(update_fields=fill)
         n += 1
@@ -1808,7 +2161,7 @@ def _attach_ips(source, guest, entries, *, prefixes=None, warnings=None,
     source_placement = vrf_placement.Placement.from_policy(source)
 
     by_mac = {
-        (i.mac_address or "").lower(): i
+        _norm_mac(i.mac_address): i
         for i in VMInterface.objects.filter(vm=guest.vm)
         if i.mac_address
     }
@@ -1827,7 +2180,7 @@ def _attach_ips(source, guest, entries, *, prefixes=None, warnings=None,
     first_v4 = None
     for entry in entries:
         mac = (entry.get("mac") or "").lower()
-        iface = by_mac.get(mac)
+        iface = by_mac.get(_norm_mac(mac)) if mac else None
         if iface is not None and iface.sync_ignore_ips:
             # Operator said this NIC's guest IPs are noise (Docker bridge).
             continue
@@ -1901,16 +2254,21 @@ def _attach_ips(source, guest, entries, *, prefixes=None, warnings=None,
 
 _MOREF_RE = re.compile(r"(\d+)")
 
-def _vc_full_name(info: dict) -> str:
+def _vc_full_name(identity) -> str:
     """VMware Tools' own OS label, when it reports one.
 
-    The field is sometimes a plain string and sometimes a localisable message
-    object, so both shapes are handled rather than assuming one.
+    ``identity`` is the ``GET /api/vcenter/vm/{vm}/guest/identity`` body. The
+    VM detail (``/api/vcenter/vm/{vm}``) carries no OS name at all - reading
+    it from there is why this was always empty and every platform came from
+    the guest_OS enum. ``full_name`` is sometimes a plain string and
+    sometimes a localisable message object, so both shapes are handled.
     """
-    fn = ((info or {}).get("identity") or {}).get("full_name")
+    if not isinstance(identity, dict):
+        return ""
+    fn = identity.get("full_name")
     if isinstance(fn, dict):
-        return (fn.get("default_message") or "").strip()
-    return (fn or "").strip()
+        fn = fn.get("default_message")
+    return fn.strip() if isinstance(fn, str) else ""
 
 
 _VC_POWER = {"POWERED_ON": "running", "POWERED_OFF": "stopped",
@@ -1926,8 +2284,18 @@ def _moref_id(moref: str):
 
 def _vcenter_resource(summary: dict, info: dict, vmid: int, node: str,
                       cluster: str = "", datacenter: str = "",
-                      folders=None) -> dict:
-    """Normalise a vCenter VM into the shared resource shape ``_run_pass`` wants."""
+                      folders=None, *, identity=None,
+                      folders_known: bool = False) -> dict:
+    """Normalise a vCenter VM into the shared resource shape ``_run_pass`` wants.
+
+    ``identity`` is the ``/guest/identity`` body - VMware Tools' view of the
+    guest, and the only place its OS name lives. ``folders_known`` says the
+    folder walk read every folder, so a VM with no folder really has none.
+    """
+    folders = list(folders or [])
+    # The VM folder → VirtualMachineGroup, named by its whole path so two
+    # "Linux" folders under different parents stay two groups.
+    group = " / ".join(folders)[:200]
     mem_mib = (info.get("memory") or {}).get("size_MiB") \
         or summary.get("memory_size_MiB") or 0
     cpu = (info.get("cpu") or {}).get("count") or summary.get("cpu_count") or 0
@@ -1945,12 +2313,15 @@ def _vcenter_resource(summary: dict, info: dict, vmid: int, node: str,
         # "" when the guest is on a standalone host - _run_pass falls back to
         # the pass-level cluster name.
         "cluster": cluster,
-        # Guest OS, for the optional Platform mapping.
+        # Guest OS, for the optional Platform mapping: Tools' own name when
+        # it reports one, else the configured guest_OS enum.
         "os_kind": info.get("guest_OS") or "",
-        "os_name": _vc_full_name(info),
+        "os_name": _vc_full_name(identity),
         # Placement inputs; empty for Proxmox, which has neither concept.
         "datacenter": datacenter,
-        "folders": list(folders or []),
+        "folders": folders,
+        "group": group,
+        "group_kind": "folder" if (group or folders_known) else "",
         "status": _VC_POWER.get(power, power.lower()),
         "maxcpu": cpu,
         "maxmem": int(mem_mib) * 1024 * 1024,
@@ -2122,6 +2493,7 @@ def sync_vcenter(source) -> dict:
 
         resources: list = []
         details: dict = {}
+        no_tools_name = 0  # powered-on VMs without a Tools OS name
         for v in vms:
             moref = v.get("vm")
             vmid = _moref_id(moref)
@@ -2132,26 +2504,52 @@ def sync_vcenter(source) -> dict:
             except VirtAPIError as exc:
                 logger.warning("vcenter vm %s fetch failed: %s", moref, exc)
                 info = {}
+            guest_nets = []
+            identity = None
+            if v.get("power_state") == "POWERED_ON":
+                try:
+                    guest_nets = client.get(
+                        f"vcenter/vm/{moref}/guest/networking/interfaces"
+                    ) or []
+                    tools_up = True
+                except VirtAPIError:
+                    # VMware Tools absent/starting - IPs stay unknown, and
+                    # the identity call below would fail the same way.
+                    tools_up = False
+                if tools_up:
+                    try:
+                        identity = client.get(
+                            f"vcenter/vm/{moref}/guest/identity"
+                        )
+                    except VirtAPIError:
+                        # 503/404 while Tools is not running: no Tools name,
+                        # so the platform falls back to the guest_OS enum.
+                        identity = None
+                if not _vc_full_name(identity):
+                    no_tools_name += 1
             resources.append(
                 _vcenter_resource(
                     v, info, vmid, host_of.get(moref, ""),
                     cluster_of.get(moref, ""),
                     maps["dc_of_vm"].get(moref, ""),
                     maps["folders_of_vm"].get(moref) or [],
+                    identity=identity,
+                    folders_known=maps["folders_read"],
                 )
             )
             nics = info.get("nics") or {}
-            guest_nets = []
-            if v.get("power_state") == "POWERED_ON":
-                try:
-                    guest_nets = client.get(
-                        f"vcenter/vm/{moref}/guest/networking/interfaces"
-                    ) or []
-                except VirtAPIError:
-                    pass  # VMware Tools absent/starting - IPs stay unknown
             details[vmid] = {"ifaces": nics, "ips": guest_nets,
                              "disks": info.get("disks"), "nets": nics,
                              "meta": {"notes": info.get("notes")}}
+        if no_tools_name:
+            # Not a warning: a VM without Tools is normal. Logged so a
+            # platform read off the enum can be traced back to why.
+            logger.info(
+                "vcenter: %d powered-on VM(s) reported no VMware Tools OS "
+                "name; their platform falls back to the guest OS setting",
+                no_tools_name,
+            )
+        counts["vms_no_tools_identity"] = no_tools_name
 
         return _run_pass(source, cluster_name, resources, details, now, counts,
                          _sync_vcenter_interfaces,
@@ -2188,9 +2586,10 @@ def _sync_vcenter_disks(guest, disks) -> int:
         n += 1
         _upsert_disk(guest.vm, key, name=d.get("label") or key, size_gb=size_gb,
                      storage=storage, controller=(d.get("type") or "").lower())
-    VirtualDisk.objects.filter(
-        vm=guest.vm, created_disk=True
-    ).exclude(key__in=seen).delete()
+    if not _intended(guest.vm):
+        VirtualDisk.objects.filter(
+            vm=guest.vm, created_disk=True
+        ).exclude(key__in=seen).delete()
     return n
 
 
@@ -2234,11 +2633,12 @@ def _sync_networks_vcenter(source, cluster, guest, nics, now,
             source, cluster, guest, iface_name, network,
             int(tag) if isinstance(tag, int) else None, network, now,
             kind=(net_kinds or {}).get(network),
+            mac=nic.get("mac_address") or "",
         )
     return n
 
 
-def _sync_vcenter_interfaces(guest, nics) -> tuple[int, list]:
+def _sync_vcenter_interfaces(guest, nics, warnings=None) -> tuple[int, list]:
     """vCenter NICs → VMInterface. Returns (count, names the hypervisor has)."""
     from api.models import VMInterface
 
@@ -2246,6 +2646,8 @@ def _sync_vcenter_interfaces(guest, nics) -> tuple[int, list]:
         return 0, []
     n = 0
     seen: list = []
+    rows = _vm_iface_rows(guest.vm)
+    claimed: set = set()
     for key, nic in (nics or {}).items():
         nic = nic or {}
         name = nic.get("label") or f"nic-{key}"
@@ -2254,12 +2656,19 @@ def _sync_vcenter_interfaces(guest, nics) -> tuple[int, list]:
         # stay absent rather than being reported as empty - a field the
         # hypervisor never states must never read as disagreement. The VLAN
         # arrives separately, through the port group in _link_network.
-        seen.append({"name": name, "mac_address": mac})
-        iface = VMInterface.objects.filter(vm=guest.vm, name=name).first()
+        iface, ok = _match_vm_iface(guest, rows, claimed, name, mac, warnings)
+        if not ok:
+            continue
+        if iface is not None:
+            claimed.add(iface.pk)
+            _follow_name(guest, iface, name, rows)
+        seen.append({"name": iface.name if iface else name, "mac_address": mac})
         if iface is None:
-            VMInterface.objects.create(
+            iface = VMInterface.objects.create(
                 vm=guest.vm, name=name, mac_address=mac, created_interface=True
             )
+            rows.append(iface)
+            claimed.add(iface.pk)
             logger.info("created interface %s/%s (%s)", guest.vm.name, name,
                         mac or "no mac")
         elif mac and not iface.mac_address:
@@ -2406,7 +2815,7 @@ def _vcloud_nics(detail: dict) -> list:
     return out
 
 
-def _sync_vcloud_interfaces(guest, nics) -> tuple[int, list]:
+def _sync_vcloud_interfaces(guest, nics, warnings=None) -> tuple[int, list]:
     """Cloud Director NICs → VMInterface. Returns (count, what it reported)."""
     from api.models import VMInterface
 
@@ -2414,17 +2823,26 @@ def _sync_vcloud_interfaces(guest, nics) -> tuple[int, list]:
         return 0, []
     n = 0
     seen: list = []
+    rows = _vm_iface_rows(guest.vm)
+    claimed: set = set()
     for nic in nics:
         name = nic.get("name") or f"nic{nic.get('index', 0)}"
         mac = (nic.get("mac") or "").lower()
         # No MTU and no speed in the payload, so those keys stay absent - a
         # field the hypervisor never states must never read as disagreement.
-        seen.append({"name": name, "mac_address": mac})
-        iface = VMInterface.objects.filter(vm=guest.vm, name=name).first()
+        iface, ok = _match_vm_iface(guest, rows, claimed, name, mac, warnings)
+        if not ok:
+            continue
+        if iface is not None:
+            claimed.add(iface.pk)
+            _follow_name(guest, iface, name, rows)
+        seen.append({"name": iface.name if iface else name, "mac_address": mac})
         if iface is None:
-            VMInterface.objects.create(
+            iface = VMInterface.objects.create(
                 vm=guest.vm, name=name, mac_address=mac, created_interface=True
             )
+            rows.append(iface)
+            claimed.add(iface.pk)
             logger.info("created interface %s/%s (%s)", guest.vm.name, name,
                         mac or "no mac")
         elif mac and not iface.mac_address:
@@ -2461,7 +2879,7 @@ def _sync_networks_vcloud(source, cluster, guest, nics, now) -> int:
             continue
         n += _link_network(
             source, cluster, guest, nic.get("name") or "", network, None,
-            network, now, kind="standard",
+            network, now, kind="standard", mac=nic.get("mac") or "",
         )
     return n
 
@@ -2602,6 +3020,122 @@ def _sync_vcloud_nat(source, resources, details, now, warnings) -> int:
     return made
 
 
+_VCD_UUID = re.compile(
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+)
+
+#: After this many vApp reads in a row fail with none succeeding, stop trying
+#: the batched path for the rest of the pass - an account that cannot read a
+#: vApp should not pay a failed request per vApp before every per-VM fetch.
+_VCD_VAPP_GIVE_UP = 3
+
+
+def _vcloud_container_href(record: dict) -> str:
+    """The vApp (or vApp template) that holds a ``vm`` query record, as an
+    ``/api/...`` path ``get_href`` accepts - or "" when the record does not say.
+
+    The query record's ``container`` is documented as the containing vApp's
+    id; appliances send the href, but a bare urn is accepted too. Only a
+    well-formed uuid is ever turned into a path.
+    """
+    from urllib.parse import urlsplit
+
+    raw = str(record.get("container") or "").strip()
+    if not raw:
+        return ""
+    path = urlsplit(raw).path
+    if path.startswith("/api/"):
+        return raw
+    m = _VCD_UUID.search(raw)
+    if not m:
+        return ""
+    lowered = raw.lower()
+    if "vapptemplate" in lowered:
+        return f"/api/vAppTemplate/vappTemplate-{m.group(1)}"
+    return f"/api/vApp/vapp-{m.group(1)}"
+
+
+def _vcloud_fetch_details(client, wanted: list) -> tuple[dict, dict]:
+    """NICs and description for every VM in ``wanted`` (``[(ext_id, record)]``).
+
+    Cloud Director's query service has no record type for a VM's network
+    cards - ``vm`` carries only the primary NIC's network and address, and
+    API 36.0-38.1 define no NIC query - so a VM's NICs come from a VM
+    representation. A **vApp** representation embeds every child VM in full
+    (``children.vm[]``, each with its ``NetworkConnectionSection``), so the
+    batched path reads each vApp once instead of each VM once. A VM whose
+    record names no container, whose vApp cannot be read, or which its vApp
+    does not list falls back to its own detail fetch.
+
+    Returns ``({ext_id: {"nics", "description"}}, stats)``.
+    """
+    out: dict = {}
+    by_vapp: dict = {}
+    loose: list = []
+    for ext_id, rec in wanted:
+        href = _vcloud_container_href(rec)
+        if href:
+            by_vapp.setdefault(href, []).append((ext_id, rec))
+        else:
+            loose.append((ext_id, rec))
+
+    stats = {"vapps": 0, "batched": 0, "per_vm": 0, "vapp_failures": 0}
+    failed_in_a_row = 0
+    for href, members in by_vapp.items():
+        if stats["vapps"] == 0 and failed_in_a_row >= _VCD_VAPP_GIVE_UP:
+            loose.extend(members)
+            continue
+        try:
+            vapp = client.get_href(href)
+        except VirtAPIError as exc:
+            logger.info("cloud director vApp %s unreadable, falling back to "
+                        "per-VM reads: %s", href, exc)
+            stats["vapp_failures"] += 1
+            failed_in_a_row += 1
+            loose.extend(members)
+            continue
+        failed_in_a_row = 0
+        stats["vapps"] += 1
+        children = ((vapp or {}).get("children") or {}).get("vm") or []
+        if isinstance(children, dict):
+            children = [children]  # a single child can arrive unwrapped
+        listed = {}
+        for child in children:
+            if isinstance(child, dict):
+                cid = _vcloud_ext_id(child)
+                if cid:
+                    listed[cid] = child
+        for ext_id, rec in members:
+            child = listed.get(ext_id)
+            if child is None:
+                loose.append((ext_id, rec))
+                continue
+            out[ext_id] = {
+                "nics": _vcloud_nics(child),
+                "description": child.get("description")
+                if child.get("description") is not None
+                else rec.get("description"),
+            }
+            stats["batched"] += 1
+
+    for ext_id, rec in loose:
+        try:
+            detail = client.get_href(rec.get("href") or "")
+        except VirtAPIError as exc:
+            # One unreadable VM must not cost the whole pass.
+            logger.warning("cloud director vm %r fetch failed: %s",
+                           rec.get("name"), exc)
+            detail = {}
+        out[ext_id] = {
+            "nics": _vcloud_nics(detail),
+            "description": (detail or {}).get("description")
+            if (detail or {}).get("description") is not None
+            else rec.get("description"),
+        }
+        stats["per_vm"] += 1
+    return out, stats
+
+
 def sync_vcloud(source) -> dict:
     from .vcloud_client import VCloudClient, _truthy, format_version
 
@@ -2619,7 +3153,8 @@ def sync_vcloud(source) -> dict:
 
         records = client.query("vm")
         resources: list = []
-        details: dict = {}
+        wanted: list = []
+        seen_ids: set = set()
         templates = 0
         for rec in records:
             if _truthy(rec.get("isVAppTemplate")) and not source.sync_templates:
@@ -2629,7 +3164,7 @@ def sync_vcloud(source) -> dict:
             if not r["ext_id"]:
                 logger.warning("skipping a Cloud Director VM with no usable id")
                 continue
-            if r["ext_id"] in details:
+            if r["ext_id"] in seen_ids:
                 # Two records for one urn cannot both be real. Taking the
                 # second would overwrite the first's detail silently, which
                 # is worse than importing one machine and saying so.
@@ -2638,26 +3173,32 @@ def sync_vcloud(source) -> dict:
                     r["name"],
                 )
                 continue
-            try:
-                detail = client.get_href(rec.get("href") or "")
-            except VirtAPIError as exc:
-                # One unreadable VM must not cost the whole pass.
-                logger.warning("cloud director vm %r fetch failed: %s",
-                               r["name"], exc)
-                detail = {}
-            nics = _vcloud_nics(detail)
+            seen_ids.add(r["ext_id"])
             resources.append(r)
-            details[r["ext_id"]] = {
-                "ifaces": nics, "ips": nics, "nets": nics, "disks": None,
-                "meta": {"notes": (detail or {}).get("description")},
-            }
+            wanted.append((r["ext_id"], rec))
         if templates:
             logger.info("skipped %d vApp template(s)", templates)
-        # One detail request per VM. Fine for the estates this was built
-        # against; say so rather than let a large one look like a hang.
-        if len(resources) > 500:
-            logger.info("Cloud Director: read %d VM detail records",
-                        len(resources))
+
+        fetched, stats = _vcloud_fetch_details(client, wanted)
+        path = (
+            "per-VM" if not stats["batched"]
+            else "per-vApp" if not stats["per_vm"] else "per-vApp + per-VM"
+        )
+        logger.info(
+            "Cloud Director NICs: %s path - %d VM(s) from %d vApp read(s), "
+            "%d per-VM read(s), %d unreadable vApp(s)",
+            path, stats["batched"], stats["vapps"], stats["per_vm"],
+            stats["vapp_failures"],
+        )
+        counts["nic_reads"] = stats["vapps"] + stats["per_vm"]
+        details: dict = {}
+        for r in resources:
+            got = fetched.get(r["ext_id"]) or {}
+            nics = got.get("nics") or []
+            details[r["ext_id"]] = {
+                "ifaces": nics, "ips": nics, "nets": nics, "disks": None,
+                "meta": {"notes": got.get("description")},
+            }
 
         result = _run_pass(
             source, source.name, resources, details, now, counts,
@@ -2706,7 +3247,9 @@ def apply_change(change) -> None:
 
     guest = change.guest
     if change.kind == "removed_guest":
-        if guest.vm_id and guest.created_vm:
+        # An intended VM is never deleted by sync, even through a removal
+        # queued before it was marked intended.
+        if guest.vm_id and guest.created_vm and not _intended(guest.vm):
             guest.vm.delete()
         guest.delete()  # cascades the change row
         return
@@ -2740,6 +3283,11 @@ def apply_change(change) -> None:
                         "not renaming %r to %r: the name is taken",
                         vm.name, wanted,
                     )
+                    continue
+                if field == "vmid" and wanted is not None and VirtualMachine.objects.filter(
+                    cluster_id=vm.cluster_id, vmid=wanted
+                ).exclude(pk=vm.pk).exists():
+                    logger.warning("not setting VMID %s on %r: it is taken", wanted, vm.name)
                     continue
                 setattr(vm, field, wanted)
                 fields.append(field)

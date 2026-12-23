@@ -24,12 +24,14 @@ from collections import defaultdict
 
 from core.tags import tags_of
 
+from .anchor_names import chassis_interface
 from .face_ports import (
     FACE_PORT_KINDS,
     ComponentIndex,
     effective_image_ports,
     render_marker_name,
 )
+from .model_ports import effective_model_ports, model_markers
 
 _TERMINATION_COMPONENTS = (
     "interface", "front_port", "rear_port", "console_port", "console_server_port",
@@ -73,6 +75,39 @@ def far_end(term):
         # "far-end port"; its name is never printed as a label.
         "port_label": getattr(comp, "label", "") or "",
     }
+
+
+def hidden_peer() -> dict:
+    """What a far end the caller may not view reads as: nothing named."""
+    return {"device": "", "port": "", "port_label": "", "hidden": True}
+
+
+def visible_device_ids(user, tenant):
+    """The ids of the devices ``user`` may view in ``tenant``, or None when
+    every device is visible (a superuser, or an unconstrained and unscoped
+    grant). At most one query."""
+    from auth_api import rbac
+
+    from .models import Device
+
+    if tenant is None:
+        return set()
+    qs = Device.objects.filter(tenant=tenant)
+    restricted = rbac.restrict_queryset(qs, user, tenant, "device", "view")
+    if restricted is qs:
+        return None
+    return set(restricted.values_list("pk", flat=True))
+
+
+def scoped_far_end(term, visible):
+    """``far_end(term)`` when its device is in ``visible`` (None = every
+    device), else ``hidden_peer()``."""
+    comp = far_end_component(term)
+    if comp is None:
+        return None
+    if visible is not None and getattr(comp, "device_id", None) not in visible:
+        return hidden_peer()
+    return far_end(term)
 
 
 # Prefetch that lets ``far_end`` read the other end without a query per
@@ -140,6 +175,10 @@ def component_queryset(relation, device_ids):
 
     model = Device._meta.get_field(relation).related_model
     qs = model.objects.filter(device_id__in=device_ids)
+    if relation == "interfaces":
+        # The untagged VLAN rides along for the 3D model's port hover - a
+        # join, not a query.
+        return qs.select_related("vlan").prefetch_related(*CABLED_PREFETCH)
     if relation in _CABLED_RELATIONS:
         return qs.prefetch_related(*CABLED_PREFETCH)
     # A module bay's occupancy is the reverse Module relation; a part carries
@@ -172,12 +211,22 @@ class FacePortLoader:
 
     def __init__(self, devices, rows=None, *, user=None, tenant=None):
         self.devices = list(devices)
+        # Ports placed by a modular model's anchors depend on the modules
+        # installed (api.model_ports.anchored_model_ports): one batch for
+        # every device, unless a caller loaded them already.
+        from .model_3d import installed_parts
+
+        installed_parts(
+            [d for d in self.devices if not hasattr(d, "_installed_parts")],
+            user, tenant,
+        )
         self._rows = dict(rows or {})
         self._user, self._tenant = user, tenant
         needed = {FACE_PORT_KINDS[k][0] for k in _SYNTHETIC_KINDS}
         for device in self.devices:
             layout = effective_image_ports(device) or {}
-            for marker in _markers(layout, "front") + _markers(layout, "rear"):
+            mapped = model_markers(effective_model_ports(device))
+            for marker in _markers(layout, "front") + _markers(layout, "rear") + mapped:
                 kind = marker.get("kind", "interface") if isinstance(marker, dict) else ""
                 if kind in FACE_PORT_KINDS:
                     needed.add(FACE_PORT_KINDS[kind][0])
@@ -219,13 +268,26 @@ class FacePortLoader:
                     yield far
 
     def payload(self, device, peer=far_end) -> dict:
-        """``{"front": [...], "rear": [...]}`` for one device: every marker
-        resolved to the device's real component, then the power components no
-        marker covers as synthetic rear entries. ``peer`` turns a termination
-        into its far end (``PeerScope.far_end`` blanks hidden ones)."""
+        """``{"front": [...], "rear": [...], "model": [...]}`` for one device:
+        every marker resolved to the device's real component, then the power
+        components no marker covers as synthetic rear entries. ``model`` is
+        the ports mapped onto its 3D model (api.model_ports), each entry with
+        the mapping's ``p`` and ``n`` and, on an interface, its untagged
+        VLAN. ``peer`` turns a termination into its far end
+        (``PeerScope.far_end`` blanks hidden ones)."""
         layout = effective_image_ports(device) or {}
         front = self._resolve(device, _markers(layout, "front"), peer)
         rear = self._resolve(device, _markers(layout, "rear"), peer)
+        mapped = model_markers(effective_model_ports(device))
+        model = self._resolve(device, mapped, peer, with_vlan=True)
+        for entry, m in zip(model, mapped, strict=False):
+            entry["p"], entry["n"] = m.get("p"), m.get("n")
+            # The opening's exact size where the model's anchors name it
+            # (api.model_anchors): ``s``/``r`` shares of the longest edge,
+            # ``u`` the width axis.
+            for key in ("s", "u", "r"):
+                if key in m:
+                    entry[key] = m[key]
         # Power components no photo marker covers still have to be clickable
         # and cable-able in the 3D room (a PDU strip has no photo at all, and
         # many rear photos never got their inlets marked). Emit them as
@@ -252,9 +314,9 @@ class FacePortLoader:
                     "status": None, "module": None,
                     "drift": None,
                 })
-        return {"front": front, "rear": rear}
+        return {"front": front, "rear": rear, "model": model}
 
-    def _resolve(self, device, markers, peer) -> list:
+    def _resolve(self, device, markers, peer, with_vlan=False) -> list:
         pos = device.vc_position
         out = []
         for m in markers:
@@ -282,6 +344,14 @@ class FacePortLoader:
             if mapping:
                 relation, term_kind = mapping
                 comp = self._index(relation, device.id).match(name)
+                if comp is None and kind == "interface":
+                    # A marker authored as stack member 1 (a model pack's
+                    # ``Gi1/0/1`` over ``Gi{position}/0/1`` templates), or
+                    # spelled long over short names (``GigabitEthernet1/0/1``
+                    # over ``Gi1/0/1``), names this device's own port
+                    # (api.anchor_names).
+                    comp = self._index(relation, device.id).match(
+                        chassis_interface(device, raw))
                 if comp is not None and kind == "module-bay":
                     # Module bay - reads occupied/empty, never cable-able.
                     # The reverse OneToOne raises (an AttributeError
@@ -337,6 +407,11 @@ class FacePortLoader:
                         "label_hidden": bool(getattr(comp, "hide_label", False)),
                         "label_color": getattr(comp, "label_color", "") or "",
                     })
+                    if with_vlan and kind == "interface":
+                        vlan = comp.vlan if comp.vlan_id else None
+                        entry["vlan"] = {
+                            "vlan_id": vlan.vlan_id, "name": vlan.name,
+                        } if vlan is not None else None
             out.append(entry)
         return out
 
@@ -527,16 +602,19 @@ def faceplate_slot_kinds(doc) -> set[str]:
 def module_interfaces(module) -> list:
     """The interfaces ``module`` contributes to its device, named as they
     land there - ``{module}`` → the bay's position, ``{position}`` → the
-    device's stack position - with their type for cage sizing. Reads the
-    module's device, bay, type and the type's interface templates."""
-    from .models import render_component_name, render_module_name
+    device's stack position - with their type for cage sizing and the
+    ``template`` they come from, which a module faceplate's slots name. Reads
+    the module's device, bay, type and the type's interface templates."""
+    from .models import device_member_token, render_module_component
 
     pos = module.device.vc_position
     bay_pos = module.module_bay.position
+    token = device_member_token(module.device)
     return [
         {
-            "name": render_component_name(render_module_name(t.name, bay_pos), pos),
+            "name": render_module_component(t.name, bay_pos, pos, token),
             "type": t.type,
+            "template": t.name,
         }
         for t in module.module_type.interface_templates.all()
     ]
@@ -558,7 +636,7 @@ class FaceplateParts:
     def __init__(self, devices, user, tenant):
         from auth_api import rbac
 
-        from .models import Device, Module
+        from .models import Device, Module, prime_member_tokens
         from .natural import natural
 
         devices = list(devices)
@@ -572,6 +650,7 @@ class FaceplateParts:
             .order_by(natural("module_bay__name")),
             user, tenant, "module", "view",
         )) if ids else []
+        prime_member_tokens([m.device for m in loaded])
         kinds_of: dict = defaultdict(set)
         for module in loaded:
             self._modules[module.device_id].append({

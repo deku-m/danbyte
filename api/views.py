@@ -19,13 +19,12 @@ from django.db.models.expressions import RawSQL
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
-from django.utils.text import slugify
 from django.views.decorators.http import require_http_methods, require_POST
 
 from api.forms import IPAddressForm, PrefixForm
 from api.form_helpers import initial_from_get, save_and_add_more_redirect
 from api.models import VRF, IPAddress, IPRole, Status, Prefix, Site, VLAN
-from core.models import Organization, Tag, Tenant
+from core.models import Organization, Tenant
 from auth_api.permissions import require_perm
 from auth_api.user_prefs import get_page_size
 
@@ -78,10 +77,12 @@ SORT_FIELDS = {
 def _get_active_tenant(request=None):
     """The current tenant, scoped to what the signed-in user can access.
 
-    Picks the user's session-stored tenant if they still have access; else
-    falls back to the first allowed tenant. Anonymous callers or users
-    without any granted tenants get None - views should handle that with
-    ``api/no_org.html``.
+    A request authenticated by an API token gets exactly the token's tenant,
+    or None when that tenant is no longer allowed - never a fallback. Anything
+    else picks the user's session-stored tenant if they still have access;
+    else falls back to the home tenant, then the first allowed tenant.
+    Anonymous callers or users without any granted tenants get None - views
+    should handle that with ``api/no_org.html``.
 
     Unauthenticated calls (no request, or anonymous user) keep the legacy
     behaviour of returning the first active tenant. Anything signed in is
@@ -112,10 +113,14 @@ def _get_active_tenant(request=None):
     from auth_api.permissions import user_tenants
     allowed = user_tenants(request.user)
     tenant = None
-    # An API token is scoped to a tenant - honour it (runners have no session).
+    # An API token is scoped to exactly one tenant (runners have no session).
+    # If that tenant is no longer allowed the answer is None - never the
+    # session or home tenant, or the token would act in a tenant it was not
+    # issued for (#442). Token auth already refuses such a token; this keeps
+    # the resolver fail-closed for any other path that sets request.auth.
     if tok_tid:
         tenant = allowed.filter(pk=tok_tid).first()
-    if tenant is None:
+    else:
         # Session choice, else the profile's home tenant (site-role
         # provisioning sets it to where the user's grants live, so a
         # multi-tenant user does not land on an arbitrary first tenant), else
@@ -312,7 +317,7 @@ def _space_map_next_row(net, last: int, *, max_v4=None, max_v6=None):
     return {"prefixlen": nxt, "count": count} if count <= SPACE_MAP_DEEP_CELLS else None
 
 
-def _space_map_run_row(net, prefixlen, *, tops, kids, ip_ints, ranges):
+def _space_map_run_row(net, prefixlen, *, tops, kids, ip_ints, ranges, hidden=frozenset()):
     """A row past the +8 window as runs of cells, not cells: thousands of
     them would be megabytes. Each run is ``[first, last, state, dirty,
     ranged, prefix]`` - cell indexes, the state every cell in it shares,
@@ -346,7 +351,7 @@ def _space_map_run_row(net, prefixlen, *, tops, kids, ip_ints, ranges):
             continue  # another small child in the same cell
         if i > at:
             segments.append([at, i - 1, "free", None])
-        segments.append([i, j, state, str(kid)])
+        segments.append([i, j, state, None if kid in hidden else str(kid)])
         at = j + 1
     if at < count:
         segments.append([at, count - 1, "free", None])
@@ -410,7 +415,8 @@ def _space_map_run_row(net, prefixlen, *, tops, kids, ip_ints, ranges):
 
 
 def _build_space_map(
-    net, *, child_nets, tenant, vrf, max_v4=None, max_v6=None, deeper=0
+    net, *, child_nets, tenant, vrf, max_v4=None, max_v6=None, deeper=0,
+    hidden=frozenset(),
 ):
     """Build the space-map row list for ``net``.
 
@@ -438,6 +444,11 @@ def _build_space_map(
     A child equal to ``net`` itself is the context the map is drawn inside
     (the operator zoomed into an existing prefix), not a child: it is skipped,
     so its own free space shows as free.
+
+    ``child_nets`` are every prefix inside ``net`` (prefix_space.
+    prefixes_inside, the free-space rule), so a free cell is really free.
+    ``hidden`` are those the reader may not view: they take their cells but
+    are never named in ``overlap_with`` or a run.
 
     ``max_v4`` / ``max_v6`` are the user's per-family "deepest prefix length to
     show" preference. They can only make the map *shallower* - clamped after the
@@ -593,14 +604,17 @@ def _build_space_map(
                 bisect_right(ip_ints, cell_last) - bisect_left(ip_ints, cell_first)
             )
             used = state != "free"
+            named = [c for c in listed if c not in hidden]
             cells.append({
                 "cidr": str(s),
                 "state": state,
                 "used": used,
                 # The cell is exactly an existing child prefix.
-                "exact": bool(covering) and covering[0].prefixlen == new_prefixlen,
-                "overlap_with": [str(c) for c in listed[:3]],
-                "overlap_count": len(listed),
+                "exact": bool(covering) and covering[0].prefixlen == new_prefixlen
+                and covering[0] not in hidden,
+                # Prefixes the reader may not view take space, unnamed.
+                "overlap_with": [str(c) for c in named[:3]],
+                "overlap_count": len(named),
                 "used_fraction": used_fraction,
                 "used_spans": spans,
                 # "dirty" = free but the address range already holds IPs.
@@ -633,7 +647,7 @@ def _build_space_map(
             break
         rows.append(_space_map_run_row(
             net, nxt["prefixlen"], tops=tops, kids=kids, ip_ints=ip_ints,
-            ranges=ranges,
+            ranges=ranges, hidden=hidden,
         ))
         last = nxt["prefixlen"]
     return rows
@@ -673,18 +687,14 @@ def _subnet_details(prefix) -> list[dict] | None:
         "copy": f"/{net.prefixlen}",
     })
 
-    # First / last usable. /31 and /32 (IPv4) are point-to-point or host
-    # routes - every address is "usable", so show first==network and
-    # last==broadcast directly without the "+1/-1" trim.
-    if net.version == 4 and net.prefixlen <= 30:
-        first_usable = str(net.network_address + 1)
-        last_usable = str(net.broadcast_address - 1)
-    elif net.version == 6 and net.prefixlen <= 126:
-        first_usable = str(net.network_address + 1)
-        last_usable = str(net.broadcast_address - 1)
-    else:
-        first_usable = str(net.network_address)
-        last_usable = str(net.broadcast_address)
+    # First / last usable and the usable count follow the one host rule
+    # (api.models.usable_host_count) that utilisation and next available use:
+    # IPv6 has no broadcast, so its last address is a host (#382).
+    from .models import usable_host_bounds, usable_host_count
+
+    bounds = usable_host_bounds(net)
+    first_usable = str(bounds[0]) if bounds else str(net.network_address)
+    last_usable = str(bounds[1]) if bounds else str(net.broadcast_address)
     rows.append({
         "label": "First usable", "value": first_usable, "mono": True,
         "copy": first_usable,
@@ -703,12 +713,7 @@ def _subnet_details(prefix) -> list[dict] | None:
 
     # Total addresses + usable hosts.
     total = net.num_addresses
-    if net.version == 4 and net.prefixlen <= 30:
-        usable = total - 2
-    elif net.version == 6 and net.prefixlen <= 126:
-        usable = total - 2
-    else:
-        usable = total
+    usable = usable_host_count(net)
     rows.append({
         "label": "Total addresses",
         "value": f"{total:,}", "mono": False, "copy": str(total),
@@ -784,8 +789,9 @@ def _next_available_ips(prefix, *, count: int = 5) -> list[str]:
                     if len(out) >= count:
                         return out
         return out
-    # `.hosts()` skips network + broadcast on /30 or shorter, which is what
-    # operators want here - those addresses aren't normally assignable.
+    # `.hosts()` is the shared host rule (api.models.usable_host_count): it
+    # skips the IPv4 network + broadcast on /30 or shorter and the IPv6
+    # Subnet-Router anycast on /126 or shorter.
     for host in net.hosts():
         addr = str(host)
         if addr not in used:
@@ -991,30 +997,18 @@ def _gateway_address_for(network, policy):
     return None
 
 
-def _set_tags_from_string(obj, raw, *, create_missing=True):
-    """Parse a comma-separated tag string and apply to ``obj``."""
-    names = [n.strip() for n in (raw or "").split(",") if n.strip()]
-    if not names:
-        obj.tags.clear()
-        return
-    tags = []
-    for name in names:
-        t, _ = Tag.objects.get_or_create(
-            name=name, defaults={"slug": slugify(name)}
-        ) if create_missing else (Tag.objects.filter(name=name).first(), False)
-        if t is not None:
-            tags.append(t)
-    obj.tags.set(tags)
-
-
 def _autospawn_gateway(prefix, *, request=None):
     """If the prefix's site has a gateway_policy, create an IPAddress with
     role='gateway' at that address and copy it onto ``prefix.gateway``.
 
     No-op for IPv6 (we don't want to register specific /64 gateways from
-    policy alone) or when policy is 'none'.
+    policy alone), when policy is 'none', for a container (it holds other
+    prefixes, not hosts) and when the prefix has ``auto_gateway`` off
+    (loopback blocks, /31 links).
     """
-    if prefix.site is None:
+    if prefix.site is None or not prefix.auto_gateway:
+        return None
+    if prefix.status_id and prefix.status.slug == "container":
         return None
     policy = prefix.site.gateway_policy
     if policy in (None, "", "none"):

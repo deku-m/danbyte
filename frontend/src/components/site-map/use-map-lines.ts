@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 
 import { api } from "@/lib/api"
-import type { SiteMapCable, SiteMapConnection } from "@/lib/api"
+import type { SiteMapCable, SiteMapConnections } from "@/lib/api"
 
 // The site map page's lines, with their speeds and the links behind them
 // (`?include=capacity`, #246). The dashboard widget and the site and device
@@ -17,11 +17,21 @@ export const MAP_CABLES_KEY = ["site-map-cables", "capacity"] as const
 export const MAP_CONNECTIONS_URL = "/api/site-map/connections/?include=capacity"
 export const MAP_CABLES_URL = "/api/site-map/cables/?include=capacity"
 
-export function useMapConnections() {
+/** With the Dependencies layer on (#450), the same lines plus the
+ * dependency lines (`include=dependencies`), under a key of their own; the
+ * lines already drawn stay up while it loads. */
+export function useMapConnections(dependencies = false) {
   return useQuery({
-    queryKey: MAP_CONNECTIONS_KEY,
+    queryKey: dependencies
+      ? [...MAP_CONNECTIONS_KEY, "dependencies"]
+      : MAP_CONNECTIONS_KEY,
     queryFn: () =>
-      api<{ connections: SiteMapConnection[] }>(MAP_CONNECTIONS_URL),
+      api<SiteMapConnections>(
+        dependencies
+          ? `${MAP_CONNECTIONS_URL},dependencies`
+          : MAP_CONNECTIONS_URL
+      ),
+    placeholderData: (prev) => prev,
   })
 }
 

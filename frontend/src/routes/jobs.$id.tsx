@@ -1,5 +1,4 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
-import { DetailActions } from "@/components/detail-actions"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ChevronLeft, ChevronRight, RotateCw, Trash2 } from "lucide-react"
 import { toast } from "sonner"
@@ -94,7 +93,6 @@ function Body({ job }: { job: JobDetail }) {
           </span>
         </nav>
         <div className="ml-auto flex items-center gap-2">
-          <DetailActions />
           <StateBadge state={job.state} />
           {canRequeue && (
             <Button
@@ -175,7 +173,10 @@ function Body({ job }: { job: JobDetail }) {
 
           {job.args.length > 0 && (
             <Block title="Arguments">
-              <pre className="overflow-x-auto font-mono text-[12px] whitespace-pre-wrap">
+              <pre
+                tabIndex={0}
+                className="overflow-x-auto font-mono text-[12px] whitespace-pre-wrap"
+              >
                 {job.args.map((a, i) => `[${i}] ${a}`).join("\n")}
               </pre>
             </Block>
@@ -183,7 +184,10 @@ function Body({ job }: { job: JobDetail }) {
 
           {Object.keys(job.kwargs).length > 0 && (
             <Block title="Keyword arguments">
-              <pre className="overflow-x-auto font-mono text-[12px] whitespace-pre-wrap">
+              <pre
+                tabIndex={0}
+                className="overflow-x-auto font-mono text-[12px] whitespace-pre-wrap"
+              >
                 {Object.entries(job.kwargs)
                   .map(([k, v]) => `${k} = ${v}`)
                   .join("\n")}
@@ -193,7 +197,10 @@ function Body({ job }: { job: JobDetail }) {
 
           {job.result != null && (
             <Block title="Result">
-              <pre className="overflow-x-auto font-mono text-[12px] whitespace-pre-wrap text-emerald-700 dark:text-emerald-300">
+              <pre
+                tabIndex={0}
+                className="overflow-x-auto font-mono text-[12px] whitespace-pre-wrap text-emerald-700 dark:text-emerald-300"
+              >
                 {job.result}
               </pre>
             </Block>
@@ -201,7 +208,10 @@ function Body({ job }: { job: JobDetail }) {
 
           {job.exc_info && (
             <Block title="Traceback" danger>
-              <pre className="overflow-x-auto font-mono text-[12px] whitespace-pre-wrap text-red-700 dark:text-red-300">
+              <pre
+                tabIndex={0}
+                className="overflow-x-auto font-mono text-[12px] whitespace-pre-wrap text-red-700 dark:text-red-300"
+              >
                 {job.exc_info}
               </pre>
             </Block>

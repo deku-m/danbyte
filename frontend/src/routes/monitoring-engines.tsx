@@ -6,18 +6,17 @@ import { useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
-import type { EngineKindInfo, MonitoringEngine, MonitoringSettings, Paginated } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import type {
+  EngineKindInfo,
+  MonitoringEngine,
+  MonitoringSettings,
+} from "@/lib/api"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Combobox } from "@/components/ui/combobox"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
 import { FormSelect, FormText, FormFooter } from "@/components/forms"
 import { DataTable, SortHeader } from "@/components/data-table"
 import { actionsColumn } from "@/components/columns/actions-column"
@@ -31,8 +30,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { EngineDetailDialog } from "@/components/engine-detail-dialog"
+import { OutpostRootBadge } from "@/components/outpost-root-badge"
 import { OutpostVersions } from "@/components/outpost-versions"
 import { apiErrorToast } from "@/lib/api-toast"
+import { useUrlSearch } from "@/lib/url-filters"
+import { useMe } from "@/lib/use-me"
 
 export const Route = createFileRoute("/monitoring-engines")({
   component: MonitoringEnginesPage,
@@ -56,7 +58,8 @@ function seenLabel(e: MonitoringEngine): { text: string; ok: boolean } {
 function useEngineKinds() {
   const q = useQuery({
     queryKey: ["engine-kinds"],
-    queryFn: () => api<{ kinds: EngineKindInfo[] }>("/api/monitoring/engine-kinds/"),
+    queryFn: () =>
+      api<{ kinds: EngineKindInfo[] }>("/api/monitoring/engine-kinds/"),
     staleTime: 60 * 60_000,
   })
   return Object.fromEntries((q.data?.kinds ?? []).map((k) => [k.kind, k]))
@@ -67,7 +70,11 @@ function MonitoringEnginesPage() {
   const driverOf = (e: MonitoringEngine) =>
     e.is_local ? undefined : driverKinds[e.kind]
   const qc = useQueryClient()
-  const [search, setSearch] = useState("")
+  // Engines and the monitoring settings are tenant-admin writes; the
+  // package store is deployment-admin only, reads included. The server
+  // refuses both either way - this only keeps the controls off the page.
+  const { canManage, canManageDeployment } = useMe()
+  const [search, setSearch] = useUrlSearch()
   const [adding, setAdding] = useState(false)
   const [enrollFor, setEnrollFor] = useState<MonitoringEngine | null>(null)
   const [token, setToken] = useState<string | null>(null)
@@ -75,7 +82,7 @@ function MonitoringEnginesPage() {
 
   const q = useQuery({
     queryKey: ["monitoring-engines"],
-    queryFn: () => api<Paginated<MonitoringEngine>>("/api/monitoring/engines/"),
+    queryFn: () => apiAll<MonitoringEngine>("/api/monitoring/engines/"),
   })
   const engines = q.data?.results ?? []
   const invalidate = () =>
@@ -194,7 +201,8 @@ function MonitoringEnginesPage() {
             )}
             {!e.is_local && (
               <span className="text-[10px] text-muted-foreground">
-                {driverOf(e)?.label ?? (e.transport === "ssh" ? "SSH" : "HTTPS")}
+                {driverOf(e)?.label ??
+                  (e.transport === "ssh" ? "SSH" : "HTTPS")}
               </span>
             )}
             {!e.enabled && (
@@ -254,23 +262,28 @@ function MonitoringEnginesPage() {
       accessorKey: "agent_version",
       header: ({ column }) => <SortHeader column={column} label="Version" />,
       cell: ({ row }) => (
-        <span className="font-mono text-xs text-muted-foreground">
-          {row.original.agent_version || "-"}
+        <span className="inline-flex items-center gap-1.5">
+          <span className="font-mono text-xs text-muted-foreground">
+            {row.original.agent_version || "-"}
+          </span>
+          <OutpostRootBadge engine={row.original} />
         </span>
       ),
     },
     // Outpost-only row actions: (re)enroll, enable/disable, remove. The local
     // engine is built in, so it has none.
     actionsColumn<MonitoringEngine>({
-      canDelete: (e) => !e.is_local,
+      canDelete: (e) => canManage && !e.is_local,
       onDelete: (e) => remove.mutate(e),
       deleteLabel: "Remove engine",
       extra: (e) =>
-        e.is_local ? null : (
+        e.is_local || !canManage ? null : (
           <>
             {driverOf(e) && (
               <Button size="sm" variant="ghost" className="h-7 text-xs" asChild>
-                <Link to={driverOf(e)!.configure_path as "/zabbix"}>Configure</Link>
+                <Link to={driverOf(e)!.configure_path as "/zabbix"}>
+                  Configure
+                </Link>
               </Button>
             )}
             {!driverOf(e) && e.transport === "pull" && (
@@ -307,10 +320,12 @@ function MonitoringEnginesPage() {
         onChange: setSearch,
         placeholder: "Filter by name, version…",
       }}
-      actions={
-        <Button size="sm" onClick={() => setAdding(true)}>
-          Add Outpost
-        </Button>
+      add={
+        canManage ? (
+          <Button size="sm" onClick={() => setAdding(true)}>
+            Add Outpost
+          </Button>
+        ) : undefined
       }
       query={q}
     >
@@ -343,78 +358,80 @@ function MonitoringEnginesPage() {
                 Runs everything not pinned to a site or location.
               </p>
             </div>
-            <Select
+            <Combobox
+              aria-label="Default engine"
               value={settings.data?.default_engine || LOCAL_ENGINE}
-              onValueChange={(v) =>
-                setDefault.mutate(v === LOCAL_ENGINE ? null : v)
+              onChange={(v) =>
+                v && setDefault.mutate(v === LOCAL_ENGINE ? null : v)
               }
-              disabled={!settings.data}
-            >
-              <SelectTrigger className="h-9 w-full text-[13px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value={LOCAL_ENGINE}>Local (built-in)</SelectItem>
-                {engines
+              options={[
+                { value: LOCAL_ENGINE, label: "Local (built-in)" },
+                ...engines
                   .filter((e) => !e.is_local && e.enabled)
-                  .map((e) => (
-                    <SelectItem key={e.id} value={e.id}>
-                      {e.name}
-                    </SelectItem>
-                  ))}
-              </SelectContent>
-            </Select>
+                  .map((e) => ({ value: e.id, label: e.name })),
+              ]}
+              searchPlaceholder="Search engines…"
+              emptyText="No engines."
+              disabled={!settings.data || !canManage}
+              className="text-[13px]"
+            />
           </div>
 
-          <form
-            className="space-y-2 rounded-lg border border-border bg-card p-4"
-            onSubmit={(e) => {
-              e.preventDefault()
-              saveRepo.mutate()
-            }}
-          >
-            <div>
-              <h3 className="text-[11px] font-semibold tracking-[0.08em] text-muted-foreground uppercase">
-                Outpost repo
-              </h3>
-              <p className="mt-0.5 text-[11px] text-muted-foreground">
-                Source for the versions in the package store.
-              </p>
-            </div>
-            <Input
-              className="h-9 font-mono text-xs"
-              placeholder="https://github.com/danbyte-net/danbyte-outpost"
-              value={repoUrl}
-              onChange={(e) => setRepoUrl(e.target.value)}
-            />
-            <div className="flex gap-2">
+          {canManage && (
+            <form
+              className="space-y-2 rounded-lg border border-border bg-card p-4"
+              onSubmit={(e) => {
+                e.preventDefault()
+                saveRepo.mutate()
+              }}
+            >
+              <div>
+                <h3 className="text-[11px] font-semibold tracking-[0.08em] text-muted-foreground uppercase">
+                  Outpost repo
+                </h3>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  Source for the versions in the package store.
+                </p>
+              </div>
               <Input
+                aria-label="Outpost repo URL"
                 className="h-9 font-mono text-xs"
-                type="password"
-                placeholder={
-                  settings.data?.outpost_repo_token_set
-                    ? "token set - leave blank"
-                    : "token (private repo)"
-                }
-                value={repoToken}
-                onChange={(e) => setRepoToken(e.target.value)}
+                placeholder="https://github.com/danbyte-net/danbyte-outpost"
+                value={repoUrl}
+                onChange={(e) => setRepoUrl(e.target.value)}
               />
-              <Button
-                type="submit"
-                size="sm"
-                variant="outline"
-                className="h-9 shrink-0 text-xs"
-                disabled={saveRepo.isPending}
-              >
-                Save
-              </Button>
-            </div>
-          </form>
+              <div className="flex gap-2">
+                <Input
+                  aria-label="Outpost repo token"
+                  className="h-9 font-mono text-xs"
+                  type="password"
+                  placeholder={
+                    settings.data?.outpost_repo_token_set
+                      ? "token set - leave blank"
+                      : "token (private repo)"
+                  }
+                  value={repoToken}
+                  onChange={(e) => setRepoToken(e.target.value)}
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="outline"
+                  className="h-9 shrink-0 text-xs"
+                  disabled={saveRepo.isPending}
+                >
+                  Save
+                </Button>
+              </div>
+            </form>
+          )}
         </div>
 
-        <div className="border-t border-border pt-6">
-          <OutpostVersions />
-        </div>
+        {canManageDeployment && (
+          <div className="border-t border-border pt-6">
+            <OutpostVersions />
+          </div>
+        )}
       </div>
 
       <AddOutpostDialog

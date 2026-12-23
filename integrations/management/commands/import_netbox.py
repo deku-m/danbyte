@@ -35,6 +35,7 @@ from django.utils.text import slugify
 
 from api.status_registry import resolve_status, seed_builtin_statuses
 from core.models import Organization, Tenant, Tag
+from core.tags import find_visible_tag
 from customization.models import CustomField
 from api import models as m
 
@@ -352,11 +353,13 @@ class _Importer:
             color = _color(t.get("color") if isinstance(t, dict) else None)
             try:
                 with transaction.atomic():
-                    tag, _ = Tag.objects.get_or_create(
+                    # Reuse a tag of that name the tenant already sees (case
+                    # ignored, global ones included) rather than doubling it.
+                    tag = find_visible_tag(name, self.tenant) or Tag.objects.get_or_create(
                         tenant=self.tenant,
                         slug=slug,
                         defaults={"name": name, "color": color},
-                    )
+                    )[0]
             except Exception as e:  # noqa: BLE001 - never fail the parent object
                 self.notes.append(f"tag '{name}' skipped: {e}")
                 continue
@@ -1022,7 +1025,8 @@ class _Importer:
     def imp_module_bay_templates(self):
         self._tmpl(
             "module_bay_templates", "dcim/module-bay-templates", m.ModuleBayTemplate,
-            lambda nb: {"position": nb.get("position") or ""},
+            lambda nb: {"label": (nb.get("label") or "")[:64],
+                        "position": nb.get("position") or ""},
         )
 
     def imp_clusters(self):
@@ -1442,18 +1446,38 @@ class _Importer:
 
     def imp_fhrp_groups(self):
         for nb in self.each("fhrp_groups", "ipam/fhrp-groups"):
-            self.upsert(
+            obj = self.upsert(
                 "fhrp_groups", m.FHRPGroup, nb,
                 {"tenant": self.tenant, "protocol": _val(nb.get("protocol")),
                  "group_id": nb["group_id"]},
                 {
                     "name": nb.get("name") or "",
                     "auth_type": _val(nb.get("auth_type")) or "",
-                    "auth_key": nb.get("auth_key") or "",
                     "description": nb.get("description", ""),
                 },
                 cf=True, tags=True,
             )
+            key = nb.get("auth_key") or ""
+            if obj is not None and key and (
+                not obj.psk_set or self.opts.get("update_existing")
+            ):
+                self._store_fhrp_key(obj, key)
+
+    def _store_fhrp_key(self, obj, key: str) -> None:
+        """The key goes to the secret store, never the row (#383). With no
+        store enabled the group is imported without it and the report says
+        so."""
+        from monitoring.secret_store import SecretStoreError
+
+        try:
+            obj.store_psk(key)
+        except SecretStoreError:
+            self.notes.append(
+                f"FHRP group {obj}: authentication key not imported - no secret "
+                "store is enabled."
+            )
+            return
+        obj.save(update_fields=["psk_secret_path", "psk_secret_provider"])
 
     def imp_fhrp_group_assignments(self):
         for nb in self.each("fhrp_group_assignments", "ipam/fhrp-group-assignments"):
@@ -1647,7 +1671,8 @@ class _Importer:
     def imp_module_bays(self):
         self._component(
             "module_bays", "dcim/module-bays", m.ModuleBay,
-            lambda nb: {"position": nb.get("position") or ""},
+            lambda nb: {"label": (nb.get("label") or "")[:64],
+                        "position": nb.get("position") or ""},
             typed=False,  # ModuleBay has no `type` column
         )
 

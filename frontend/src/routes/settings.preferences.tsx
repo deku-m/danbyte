@@ -18,7 +18,11 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { TwoFactorSection } from "@/components/two-factor-section"
+import { PasswordSection } from "@/components/password-section"
 import { ApiTokensSection } from "@/components/api-tokens-section"
+import { SidebarCard } from "@/components/settings/sidebar-card"
+import { WhatsNewPrefCard } from "@/components/settings/whats-new-cards"
+import { GuidesCard } from "@/components/setup/guides-card"
 import {
   SettingsCard,
   SettingsGrid,
@@ -26,6 +30,7 @@ import {
 } from "@/components/settings/settings-card"
 import { apiErrorToast } from "@/lib/api-toast"
 import { useTimezoneOptions } from "@/lib/use-timezones"
+import { LABEL_LANGUAGE_OPTIONS } from "@/components/site-map/vector-style"
 
 export const Route = createFileRoute("/settings/preferences")({
   component: PreferencesPage,
@@ -48,9 +53,15 @@ function PreferencesPage() {
         <NavigationCard />
         <TaskEmailsCard />
         <SpaceMapCard />
+        <WhatsNewPrefCard />
+        <PasswordSection />
+        <SiteMapCard />
         <TwoFactorSection />
         <ApiTokensSection />
+        <GuidesCard />
       </SettingsGrid>
+      {/* Full width: the editor and its preview sit side by side. */}
+      <SidebarCard />
       {/* Full width: one row per table, so it'd leave a hole beside it. */}
       <TableLayoutsSection />
     </div>
@@ -86,7 +97,7 @@ const DATE_FORMAT_OPTIONS = [
 // Theme and link styling live in the browser (providers, not server
 // preferences) and apply as you pick them, so this card has no Save.
 function AppearanceCard() {
-  const { theme, toggleTheme } = useTheme()
+  const { mode, setMode } = useTheme()
   const { linkIcons, setLinkIcons, linkColor, setLinkColor } = useLinkPrefs()
   return (
     <SettingsCard
@@ -95,13 +106,14 @@ function AppearanceCard() {
     >
       <FormSelect
         label="Theme"
-        value={theme}
+        value={mode}
         onChange={(v) => {
-          if (v && v !== theme) toggleTheme()
+          if (v === "light" || v === "dark" || v === "system") setMode(v)
         }}
         options={[
           { value: "light", label: "Light" },
           { value: "dark", label: "Dark" },
+          { value: "system", label: "System" },
         ]}
       />
       <FormCheckbox
@@ -249,6 +261,29 @@ function NavigationCard() {
         hint="Show a confirmation step on destructive actions"
         checked={d.get("confirm_destructive") !== false}
         onChange={(v) => d.set("confirm_destructive", v)}
+      />
+    </SettingsCard>
+  )
+}
+
+function SiteMapCard() {
+  const d = usePrefDraft()
+  return (
+    <SettingsCard
+      title="Site map"
+      description="Applies to vector basemaps."
+      onSave={d.save}
+      dirty={d.dirty}
+      saving={d.saving}
+    >
+      <FormSelect
+        label="Label language"
+        value={String(d.get("map_label_language") ?? AUTO)}
+        onChange={(v) => v && d.set("map_label_language", v)}
+        options={[
+          { value: AUTO, label: "Auto (deployment default)" },
+          ...LABEL_LANGUAGE_OPTIONS,
+        ]}
       />
     </SettingsCard>
   )
@@ -436,6 +471,7 @@ function TableLayoutsSection() {
 
 const SOURCE_LABEL: Record<string, string> = {
   user: "Customised",
+  preset: "Preset",
   default: "Tenant default",
   tenant_forced: "Locked by admin",
   none: "Default",
@@ -460,7 +496,9 @@ function TablePrefRow({
       <span className="min-w-0 flex-1 truncate">{table.label}</span>
       <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
         {isForced && <Lock className="h-3 w-3" />}
-        {SOURCE_LABEL[source] ?? "Default"}
+        {source === "preset" && summary?.preset
+          ? `Preset: ${summary.preset.name}`
+          : (SOURCE_LABEL[source] ?? "Default")}
       </span>
       <Button
         variant="ghost"

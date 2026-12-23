@@ -33,7 +33,9 @@ for a popup with counts and a jump-off to the site or device page.
     - *tunnels*, resolved termination → interface → device → site - two
       sites make an edge, a hub termination makes a star to its spokes;
     - *cross-site cables* (dark fiber), aggregated per site pair - a bundle
-      is one arc with a count.
+      is one arc with a count;
+    - *circuits to a provider network* - each to that network's own marker
+      (see [Provider networks](#provider-networks)).
   Hover thickens an arc and names it with its speed; click opens its popover
   and the inspector, both showing its [link facts](#link-facts) - speed,
   provider, encapsulation, the ports at each end - with jump-offs to both
@@ -43,16 +45,22 @@ for a popup with counts and a jump-off to the site or device page.
 
 The page is a clone of the floor-plan editor's shell:
 
-- **Header** - View / Layout / Cables tabs, a *Find on map…* search (sites, devices,
-  markers - jump + select), **Fit to view**, the **Satellite** toggle, the
+- **Header** - View / Layout / Cables tabs, the **Outline** tool in Layout
+  mode ([building outlines](#building-outlines)), **New floor plan** in
+  Layout mode ([a floor plan from the map](#new-floor-plan-from-this-view)),
+  a *Find on map…* search
+  (sites, devices, markers, and outlines by their label or location name -
+  jump + select), **Fit to view**, the **Satellite** toggle, the
   **Objects** sidebar toggle, and a **Display** menu in three parts:
     - **Layers** - Sites, Devices, Links, Cables, Cable routes, Region
-      boundaries, Camera FOV cones, and Stack nearby markers. Links are
-      circuits and tunnels; **Cables** toggles the plain cable lines
+      boundaries, Outlines, Camera FOV cones, and Stack nearby markers. Links
+      are circuits and tunnels; **Cables** toggles the plain cable lines
       separately, so a map can show just the carrier picture.
-    - **Labels** - **Names** (the site and device name chips) and **Speed**
-      (each line's speed on the line, see [Link speed](#link-speed-on-the-map)).
-    - **Color by** - **Type**, **Status** or **Speed**, for the lines.
+    - **Labels** - **Names** (the site and device name chips, and the
+      outlines' labels) and **Speed** (each line's speed on the line, see
+      [Link speed](#link-speed-on-the-map)).
+    - **Color by** - **Type**, **Status**, **Speed** or **Utilization**,
+      for the lines.
 - **Left palette rail** (Edit mode) - tabbed **Sites / Markers**, exactly
   like the plan's palette: click to arm, then click the map. Marker types
   stay armed so you can stamp several; Esc disarms. Stamping a marker opens
@@ -75,15 +83,18 @@ The page is a clone of the floor-plan editor's shell:
   [floor plans](floor-plans.md) and the [topology map](topology.md) open:
   one *Search…* box over foldable groups - sites by region (a flat list
   until regions are in use), devices by role (each role headed by its color
-  badge), markers, links grouped by kind, and a **Regions** list (regions
-  with a stored boundary; click one to fit the map to it). Click a row to
+  badge), markers, building **Outlines** (click one to fit the map to it),
+  links grouped by kind, and a **Regions** list (regions with a stored
+  boundary; click one to fit the map to it). Click a row to
   fly to it; Enter in the search box jumps to the first hit. Every
   site/device row carries its monitoring status pill, a **Problems** section
   at the top collects everything down or degraded (worst first), and the
   **All · Down · Degraded · Up** tabs under the search box (each with its
   count, named as your status catalog names the states) filter the whole
   list. Group headers show down/degraded counts even when folded, and fold
-  state is remembered per browser.
+  state is remembered per browser. On a phone (below 768 px wide) the
+  sidebar starts closed and opens over the map with its own close button,
+  and the header wraps so every toolbar control stays on screen.
 - **Hiding part of the map** - the eye on a group header takes that group
   off the map: a device role, or a region's sites. Individual sites have
   their own eye, since sites are the map's top-level objects and there are
@@ -198,8 +209,9 @@ Every site can carry a **marker color** and a **Lucide icon**, set on the site
 form (*Marker color* / *Marker icon*, next to the coordinates). The map pin
 takes the color and shows the icon inside it; with nothing set, the pin is the
 theme color with a standard building glyph. The same pair exists on locations - there they color the location's badge
-on list and detail pages (locations have no coordinates, so nothing changes on
-the map), and give the upcoming topology views a grouping color to work with.
+on list and detail pages, and a location's
+[outline](#building-outlines) when its type has no color. A location with
+neither takes its [type's](regions-locations.md#location-types).
 
 To color many at once, tick them in the **Sites**, **Regions** or
 **Locations** list and choose **Edit** in the bar that appears: sites and
@@ -240,13 +252,61 @@ sites that are both placed on the map:
 
 | Line | What has to be true |
 |---|---|
-| **Circuit** | Both the A and Z [termination](circuits.md#terminate-a-circuit) land on a site (not a provider network), and the two sites differ. Cabling a side to a port is not required for the line - it ties the circuit to the port. |
+| **Circuit** | Both the A and Z [termination](circuits.md#terminate-a-circuit) land on a site, and the two sites differ. Cabling a side to a port is not required for the line - it ties the circuit to the port. A side on a [VM interface](circuits.md#terminate-on-a-virtual-machine) names that VM at its end. |
+| **Circuit to a provider network** | One end lands on a placed site, the other on a [provider network](circuits.md#provider-networks): the line runs from the site to the network's marker (see [Provider networks](#provider-networks)). Cabling is not required here either. |
 | **Tunnel** | Each [tunnel](vpn.md) termination resolves to a site: a device interface through its device, a VM interface through its VM (its own site, else its cluster's, else its host's). Two sites draw one line; a `hub` termination draws one line per spoke. A peer mesh of more than two sites is not drawn. |
 | **Cable** | Its two ends sit on devices at different sites. Cables between sites are aggregated per site pair, so a bundle is one line. |
 
 A site is **placed** once it has a latitude and longitude - an unplaced site
 drops every line that would touch it. If a link you expect is missing, check
 that end's site first.
+
+### Provider networks
+
+A provider network - the MPLS cloud or carrier fabric your circuits' far
+ends land on - has no place of its own, so the map gives it one: a marker (a
+rounded square with a cloud, its name and how many circuits reach it -
+neutral, or filled with the network's
+[color](circuits.md#provider-colors), its own else its provider's) at the
+centre of the placed sites it serves. When that point lands on or
+next to one of them - a network serving one site, or sites in a ring round
+it - it moves north, by a quarter of the spread of its sites and at least
+0.05°; two networks serving the same sites step apart eastwards. Each
+circuit from a site to the network is its own line, styled like the other
+circuit lines (its circuit type's colour, then its status's), so several
+sites on one MPLS service draw as hub and spoke.
+
+Click the marker for its panel: the provider, the service ID, and every
+circuit with its site, type, commit rate and status - a circuit jumps to its
+line. **Display → Layers → Provider networks** (on by default, remembered per
+browser) turns the markers and their lines off together; in the Objects
+sidebar each network has its own eye, and the *n hidden* chip counts the ones
+you hid. A network goes when every site it serves is hidden, and a line with
+its site. The dashboard and site-page mini maps leave these lines out.
+
+You see a network and its lines only with view on circuits and on provider
+networks, and only for the circuits whose site end is at a site you may view:
+a reader scoped to some sites never sees a marker built from circuits at the
+others, and its place is worked out from their sites alone.
+
+## Dependencies {#dependencies}
+
+**Display → Layers → Dependencies** (off by default, remembered per
+browser; offered only with view on device dependencies) draws the
+[device dependencies](../dcim/dependencies.md) over the map:
+
+- **Between two devices with their own coordinates**: a straight line from
+  the upstream to the downstream device.
+- **Every other dependency between two placed sites**: one bowed line per
+  site pair, medium and kind, from the upstreams' site to the dependents'
+  site, bowing the other way from the circuit and tunnel arcs. Hover lists
+  the first device pairs and how many there are.
+
+Each line wears its [medium's](../dcim/dependencies.md#media) colour and
+line style, with a chevron pointing downstream; a peer link has none. A
+dependency inside one site whose devices have no coordinates of their own
+draws nothing. A hidden site or device takes its lines with it. You see a
+line only for the dependencies you may view between devices you may view.
 
 ## Link speed on the map
 
@@ -267,10 +327,50 @@ figure - never a guess.
 | **Type** (default) | Its kind: circuits sky, tunnels violet, cables amber - unless the object brings its own color (a circuit type's, a cable's). |
 | **Status** | Its status's color, from your status catalog. A line with no status is grey. |
 | **Speed** | The speed tier of its figure, on the scale the [topology](topology.md) and the port faceplates use. A line of unknown speed is grey. |
+| **Utilization** | Live traffic, one direction per half - see [Utilization](#utilization). |
 
 The legend follows: the kinds under Type, the statuses on the map's lines as
-their pills under Status, the speed tiers on its lines under Speed. The
+their pills under Status, the speed tiers on its lines under Speed, the
+utilization bands and the time of the newest sample under Utilization. The
 choice is remembered per browser.
+
+### Utilization
+
+**Color by → Utilization** shows how busy each line is right now. A line is
+split at its midpoint: the half at one end shows the traffic leaving that
+end, so A → Z is drawn on A's half and Z → A on Z's. Each half takes its
+band's colour and width:
+
+| Band | |
+|---|---|
+| < 10 % | sky, thinnest |
+| 10–25 % | emerald |
+| 25–50 % | lime |
+| 50–75 % | yellow |
+| 75–90 % | orange |
+| ≥ 90 % | red, widest |
+| No data | grey |
+
+- **Traffic** comes from the interfaces at the line's ends: the rate between
+  the last two SNMP counter samples of each port, what leaves one end or,
+  failing that, what arrives at the other. A bundle adds up its links.
+- **Utilization** is that traffic over the line's [speed](#link-speed-on-the-map),
+  falling back to the ports' reported speed when the line has none.
+- **No data** means no end of the line is an interface with two recent
+  samples: the device was never polled, polled once, or its last poll is
+  more than two hours old (three poll intervals, when the tenant's
+  [scheduled polling](snmp-discovery.md#scheduled-polling) runs less often).
+  Tunnels to a virtual machine have no data.
+- **Direction chips** on each half give the figure - `42%`, or the rate
+  where no speed is known - with an arrow along the half. They are placed
+  like the speed labels, which they replace while Utilization is on.
+- Hovering a line names both directions; the legend carries **As of**, the
+  time of the newest sample.
+- The rates refresh every minute while Utilization is on and are only read
+  then. Interfaces you may not view count as no data.
+
+Keeping the figures current needs polling: turn on **Poll devices every**
+under [MAC tracking](monitoring.md#mac-tracking), or poll by hand.
 
 !!! note "Changed in 0.17"
     A cable with no color of its own was drawn in the circuits' sky blue
@@ -355,9 +455,109 @@ channel, routed through the route graph between their endpoint sites. A cable
 bundle whose members all follow real routes drops its abstract arc. Cable
 detail pages gain **Show on site map** (`/site-map?trace=<cableId>`) once the
 cable is routed. Routes are a registered RBAC type (`cableroute`) - users
-without the grant see no plant geography.
+without the grant see no plant geography. A route lists only the cables you
+may view (`hidden_cable_count` counts the others); assigning or removing a
+cable needs **change** on that cable, and saving a route's cables keeps the
+ones you cannot see.
 
 For splice closures and PON splitters, see [fibre](../dcim/fiber.md).
+
+## Building outlines
+
+A campus is more than pins: draw each building's footprint on the map and
+link it to the [location](regions-locations.md#add-a-location) it is. An
+outline is a filled polygon with a label; clicking it opens what is inside.
+
+**Draw one** - switch to **Layout** and click **Outline** in the header.
+Click the building's corners, then double-click or press ++enter++ to
+finish (++esc++ cancels). A small dialog asks for the **site** (the nearest
+site you may edit is picked), the **location** and an optional **label**,
+and creates it. The **+** beside the Location picker makes a new location at
+that site there and then - typed *Building* when your
+[location types](regions-locations.md#location-types) have one.
+
+**Reshape and edit** - in Layout mode, click an outline to select it: drag a
+point to move it, click a side's **＋** to add a point, right-click a point
+to remove it (three always stay) - the same moves as a
+[cable route](#cables-mode-routes-for-the-outside-plant). The inspector on
+the right links the **location** (the locations of the outline's site, as
+their color badges), sets a **label**, a **color** of its own, and
+**Locked** - a locked outline shows no handles, so it can't be moved by
+accident. ++delete++ removes the selected outline. An outline that would
+cross itself is refused.
+
+**What it shows:**
+
+| | Comes from |
+|---|---|
+| **Color** | The outline's own color, else its location's [type](regions-locations.md#location-types) color, else the location's color, else neutral grey. |
+| **Label** | The outline's own label, else the location's **code** (`A1`), else its name. Shown with **Display → Labels → Names**; with Names off, on hover and selection only. |
+
+**Drill down** - in View mode, hovering an outline lights it up; clicking it
+opens its panel: the location's type and code, how many **sub-locations,
+rooms, racks and devices** are in it and under it (those you may view), and
+its **floor plans** - the floor plans of the location and of the locations
+inside it, then the site's [site-wide plans](floor-plans.md#site-wide-floor-plans).
+**Open floor plan** opens the ground level of the location's own floor plan
+(else of the site-wide one): the floor at elevation 0, else the lowest one
+that is not a basement. **Open location** opens its page. An outline's
+**Opens** (in its inspector, from any floor plan, snapshot or live view you
+may view) replaces that: **Open floor plan** then opens the plan it names -
+unless you may not view it, when the location's ground level stays.
+
+Outlines are listed in the **Objects** sidebar and found by **Find on map**,
+by label, location name or code. **Display → Layers → Outlines** hides them
+all; hiding a site in the sidebar hides its outlines too.
+
+**Permissions** - outlines are their own type, **Site-map outlines**
+(`sitemapoutline`), scoped to their site like devices and audited in the
+change log. [Site roles](permissions.md#site-roles-local-it-in-one-click)
+include them. An outline linked to a location you may not view is not shown
+to you at all - not its shape, not its label; linking one needs view on the
+location, and the location must be at the outline's site.
+
+## New floor plan from this view
+
+A campus plan can start from the map: in **Layout** mode, **New floor
+plan** in the header (needs permission to add floor plans) lets you frame
+the area - drag a rectangle over it, or press ++enter++ for the whole view
+(++esc++ cancels). A dialog asks for:
+
+| | |
+|---|---|
+| **Name** | The floor plan's name; it must be unique among the site's site-wide floor plans. |
+| **Site** | The site whose outlines and pins are in the framed area, else pick one. |
+| **Cell size** | 1 m by default. Raised when the area would need more than 2,048 cells across; the line under the fields shows the grid and its size in metres. |
+| **Background** | **Map** or **Satellite**, from the tile servers set under [Map tiles](#map-tiles-read-this-before-heavy-use). |
+
+**Create** draws the framed area from the tiles into one image, in your
+browser, at the map's zoom (lowered when the image would be over 8,192
+pixels a side), with the tile attribution in its bottom-right corner. It
+makes a [site-wide floor plan](floor-plans.md#site-wide-floor-plans) of
+that size at true scale with the image as its background, copies the
+site's [building outlines](#building-outlines) inside the area onto it as
+areas linked to the same locations, and opens it. See
+[Plans made from the Site map](floor-plans.md#plans-made-from-the-site-map)
+for the scale, the attribution and the areas.
+
+**When the tiles can't be read** - on an isolated network, or from a tile
+server that does not allow pages to read its tiles - the dialog says so and
+offers **Create without background**: the same plan with the outlines and
+no image. Reading tiles needs the tile server to send
+`Access-Control-Allow-Origin` (OpenStreetMap's and Esri's do); for a
+self-hosted tile server, add the header there. Danbyte's server never
+fetches tiles for this either.
+
+## Floor plan footprints
+
+A floor plan [made from the map](#new-floor-plan-from-this-view) keeps the
+box it spans. The map draws each one you may view as a faint dashed
+rectangle, named on hover (the floor plan and the floor); a click opens the
+plan. The levels of an [aligned floor plan](floor-plans.md#building-levels)
+share one box and are drawn once: named after the floor plan, listing its
+levels on hover, and opening its ground level. **Display → Layers → Floor plans** turns them on and off. A plan
+whose box was [expanded](floor-plans.md#expand) shows its new box. Plans of
+sites hidden in the sidebar are hidden with them.
 
 ## Placing a site from its address
 
@@ -367,7 +567,9 @@ the coordinate fields are empty, the best match fills them automatically (a
 toast names the place it chose). **Find on OSM** next to the field does the
 same on demand and lists the candidates, for when the automatic match picks
 the wrong one - and coordinates you typed yourself are never overwritten.
-Powered by OpenStreetMap's Nominatim, one lookup per action,
+Candidates are named in your browser's language, or English when it sends
+none, rather than each place's local language. Powered by OpenStreetMap's
+Nominatim, one lookup per action,
 © OpenStreetMap contributors.
 
 ## Region boundaries
@@ -442,7 +644,68 @@ attribution string; nearly every provider requires one.
     can't reach a tile server (a fully isolated network) does the map fall
     back to a plain background - markers, placement, and popups still work.
     For real tiles there, self-host a tile server on the isolated network and
-    point the Map tiles setting at it.
+    point the Map tiles setting at it. A
+    [floor plan made from the map](#new-floor-plan-from-this-view) is drawn
+    from the same tiles in the browser too.
+
+## Vector basemap and label language
+
+Raster tiles carry their labels baked into the image, in the local
+language - a site in Dubai shows Arabic street names only. A **vector
+basemap** sends the map data instead, and the browser draws it, so it can
+pick the language of the labels.
+
+**Settings → Site map → Basemap**:
+
+| Setting | Meaning |
+|---|---|
+| **Basemap** | **Vector tiles** or **Raster tiles** (the Map tiles card below). A new install starts on vector; an upgraded install keeps raster until you switch. |
+| **Vector source** | A TileJSON in the [Shortbread](https://shortbread-tiles.org/) schema, or a full MapLibre style URL, https only. Blank uses the OpenStreetMap Foundation's Shortbread vector tiles (`https://vector.openstreetmap.org/shortbread_v1/tilejson.json`). |
+| **Attribution** | Shown on the map. Blank uses the OpenStreetMap credit. |
+| **Label language** | The default: **English**, **Local**, **Browser language**, or English / browser language **and local** - e.g. *Sheikh Zayed Rd (شارع الشيخ زايد)*. |
+
+Each user can change the label language under **Preferences → Site map**
+(*Auto* follows the deployment default). A label takes the feature's
+`name_<language>` and falls back to its local `name` when it has none;
+*Browser language* tries each of the browser's languages in order.
+
+How it is drawn:
+
+- The style, the label font (Inter, the app's own font) and everything else
+  ship with Danbyte. Only the tile host is contacted. The style is muted
+  like the rest of the app, with its own light and dark variant.
+- Every overlay (pins, clusters, cables, arcs, outlines, field-of-view
+  cones, plan footprints) stays as it was, on top of the basemap. The
+  [mini maps](#the-map-elsewhere-the-map-widget) use the same basemap.
+- **Satellite** stays imagery; with a vector basemap it gets the vector
+  labels on top, in the same language.
+- A browser without WebGL, or one that can't reach the vector tiles, falls
+  back to the raster tiles with a small note in the corner of the map.
+- A [floor plan made from the map](#new-floor-plan-from-this-view) draws its
+  background from the vector tiles too, rendered once in the browser.
+- The code loads only when a map with a vector basemap opens.
+
+A third-party style URL is used as it is, with its name labels switched to
+the chosen language. Its own glyph and sprite hosts then need the CSP below
+as well. A TileJSON that is not in the Shortbread schema draws nothing; give
+a style URL for it instead.
+
+The OpenStreetMap Foundation's vector tiles have their own
+[usage policy](https://operations.osmfoundation.org/policies/vector/):
+the attribution stays on the map, and the browser only fetches the tiles it
+shows. For heavy, public or offline use, point **Vector source** at your own
+Shortbread tile server (for example tiles made with
+[Tilemaker](https://github.com/systemed/tilemaker) and served over https).
+
+!!! note "Content-Security-Policy"
+    Vector tiles are fetched with `fetch`, not as images, so the tile host
+    goes in `connect-src`, and MapLibre needs `worker-src 'self' blob:`. The
+    shipped nginx config allows `https://vector.openstreetmap.org`. For a
+    different vector source, add its host to `connect-src` in
+    `/etc/nginx/sites-available/danbyte.conf` and reload nginx. If the
+    tiles are blocked, the map says so and falls back to raster tiles.
+    Upgrading: the 0.20 post-upgrade step updates the CSP
+    ([Upgrading](../getting-started/upgrading.md#after-an-upgrade)).
 
 ## API
 
@@ -451,6 +714,28 @@ sites (all of them - unplaced ones carry `null` coordinates so the edit panel
 can offer them) and every device with coordinates. Site coordinates are plain
 fields on the Site resource (`latitude` / `longitude`, decimal degrees), so
 they're scriptable like everything else.
+
+Building outlines are `/api/site-map-outlines/` (`?site=`, `?location=`):
+`points` is a list of 3 to 500 `[lat, lng]` pairs (not closed - the last
+point joins the first; a repeated closing point is dropped), with
+`site_id`, `location_id`, `label`, `color`, `z`, `locked` and `opens_id` (a
+floor plan of the tenant you may view; `null` clears it). Each row also
+carries `display_label` and `display_color`, as the map draws them, and
+`opens` (`id`, `name`, `stack_name`, `kind`) - `null` with `opens_hidden`
+when you may not view it.
+`GET /api/site-map-outlines/<id>/drilldown/` returns the panel's counts,
+floor plans (each with `first_floor_id`, its ground level) and
+`open_floor_id` (the outline's Opens target when it has one you may view,
+else the first plan's ground level).
+
+`POST /api/floor-plans/from-map/` makes a floor plan from a box of the map;
+see [its API](floor-plans.md#plans-made-from-the-site-map).
+`plan_footprints` in `GET /api/site-map/` lists the floor plans with a geo
+anchor that you may view: `{id, name, stack, site_id, bbox, levels}`,
+`bbox` being `[south, west, north, east]`. An aligned floor plan is one
+entry: `id` is its ground level, `name` the floor plan's and `levels` its
+floors' names, lowest first; any other floor is an entry of its own, with
+`levels` holding its name.
 
 `GET /api/site-map/cables/` returns every cable with two placeable ends. An
 end carries the point it draws at, its `device_id` and its `site_id` - a
@@ -462,6 +747,53 @@ tunnels and each site pair's cables, as
 [What draws a line between two sites](#what-draws-a-line-between-two-sites)
 describes. Each kind needs its own view permission, and both sites must be
 ones you can view.
+
+It also returns `provider_networks`: each
+[provider network](#provider-networks) a placed site's circuit reaches,
+`{id, name, service_id, color, provider: {id, name, color}, latitude, longitude,
+site_ids, circuits: [{id, cid, site: {id, name}, type, status, color,
+commit_rate_kbps}]}`, `latitude`/`longitude` being where the map places it.
+The line of each such circuit is in `connections` as a `circuit` whose
+`site_z` is the network's marker - `{id: "pn:<network id>", name, latitude,
+longitude}` - and which carries `provider_network: {id, name}`; with
+`?include=capacity` its network end has `site_id: null`. A circuit needs
+`circuit.view`, its network `providernetwork.view` and its site `site.view`.
+The query count does not grow with the number of circuits.
+
+### Permissions
+
+Everything on the map is what you may view, each kind by its own grant and
+site scope:
+
+- **Sites** count only the devices and floor plans you may view, and list
+  only those floor plans.
+- **Markers** are the ones the marker list shows you (`sitemarker`, by its
+  device's site). A marker whose device you may not view keeps its place,
+  label and type but reads `device: null` and `device_hidden: true` on the
+  map, and `{"id": null, "name": "Hidden", "hidden": true}` in
+  `/api/site-markers/`.
+- **Cables** are the ones `/api/cables/` lists you: the cable grant's
+  constraints and sites apply, not just having the grant. A cable line
+  needs both ends on devices you may view; a cable bundle between two sites,
+  its link facts and its speed are made only of cables you may view, and so
+  is a circuit's walk to the ports it is cabled to. A route lists only
+  the cables you may view.
+- **Circuits** and **tunnels** follow their own view grants. An end on a
+  device or VM you may not view reads `restricted` with no device or port.
+
+### Dependencies: `?include=dependencies` {#include-dependencies}
+
+`/api/site-map/connections/` takes `?include=dependencies` (with capacity:
+`?include=capacity,dependencies`) and then also returns `dependencies`, the
+[Dependencies](#dependencies) layer's lines:
+
+| `kind` | Fields |
+|---|---|
+| `devices` | `id` (`dep:<dependency id>`), `dependency_kind` (`dependency` or `peer`), `medium` (`{id, name, slug, color, text_color, icon, line_style}` or null), `redundancy_group`, and `a` (upstream) / `z` (downstream) as `{lat, lng, device_id, device_name, site_id}`. |
+| `sites` | `id`, `dependency_kind`, `medium`, `site_a` (the upstreams' site) / `site_z`, `count`, and `pairs`: the first 20 `{upstream: {id, name}, downstream: {id, name}, redundancy_group}`. A peer pair's sites are sorted. |
+
+Only rows you may view (`devicedependency.view`) between devices you may
+view, between sites you may view; without the grant the list is empty.
 
 ### Link speed: `?include=capacity` {#link-speed}
 
@@ -477,6 +809,17 @@ carries:
 Without it the payloads are as before. The map widget and the site and
 device locators share these endpoints and don't ask, so they pay nothing
 for it.
+
+### Live traffic: `GET /api/monitoring/interfaces/live/` {#live-traffic}
+
+`?ids=<id>,<id>,…` - up to 500 interface ids - answers
+`{as_of, interfaces: {id: rate | null}}`. A rate is `in_bps`, `out_bps`
+(each null when that counter went backwards), `speed_mbps`, `at` (the newer
+sample) and `interval_s` (between the two samples); `as_of` is the newest
+`at`. Null means no live rate (see [Utilization](#utilization)). An id from
+another tenant, or one you may not view, is left out. The figures come from
+`monitoring/iface_live.py`, which anything else showing live port traffic
+should read.
 
 `source` names where the figure came from - the rules, and which one wins,
 are under [Circuits → Link speed on the site map](circuits.md#link-speed-on-the-site-map):

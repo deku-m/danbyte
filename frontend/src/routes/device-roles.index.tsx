@@ -4,21 +4,23 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type DeviceRole, type Paginated } from "@/lib/api"
+import { type DeviceRole } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/data-table"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { buildDeviceRoleColumns } from "@/components/columns/device-role-columns"
 import { DeviceRoleDeleteDialog } from "@/components/device-role-delete-dialog"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/device-roles/")({
   component: DeviceRolesPage,
 })
 
 function DeviceRolesPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<DeviceRole | null>(null)
   const { canDo, humanIds } = useMe()
   const canAdd = canDo("devicerole", "add")
@@ -28,7 +30,7 @@ function DeviceRolesPage() {
   const query = useQuery({
     queryKey: ["device-roles", q],
     queryFn: () =>
-      api<Paginated<DeviceRole>>(
+      apiAll<DeviceRole>(
         `/api/device-roles/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -57,7 +59,7 @@ function DeviceRolesPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -73,14 +75,16 @@ function DeviceRolesPage() {
         onChange: setQ,
         placeholder: "Filter…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/device-roles/new">Add role</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="devicerole" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/device-roles/new">Add role</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

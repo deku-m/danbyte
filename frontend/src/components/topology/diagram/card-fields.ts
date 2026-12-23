@@ -5,6 +5,7 @@ import type {
   TopoCardValues,
   TopoNode,
 } from "@/lib/api"
+import { hostsText } from "../clusters"
 
 // What a Diagram card says under the device name, and which pill it wears.
 // The server resolves each device's card lines (device, saved view, role,
@@ -29,10 +30,18 @@ export const CARD_FIELD_LABELS: Readonly<Partial<Record<string, string>>> = {
   device_type: "Device type",
   manufacturer: "Manufacturer",
   platform: "Platform",
+  software_version: "Software version",
+  warranty_end: "Warranty",
   role: "Role",
+  description: "Description",
+  cluster: "Cluster",
+  virtual_chassis: "Virtual chassis",
+  region: "Region",
   site: "Site",
   location: "Location",
+  room: "Room",
   rack: "Rack",
+  cabinet: "Cabinet",
   tags: "Tags",
 }
 
@@ -176,6 +185,9 @@ function lineText(
       return v.platform?.name ?? ""
     case "role":
       return data.role?.name ?? ""
+    case "hosts":
+      // A cluster drawn as one card (#517, clusters.ts).
+      return data.cluster_card ? hostsText(data.cluster_card.member_count) : ""
     case "site":
       return data.site ?? ""
     case "location":
@@ -187,6 +199,33 @@ function lineText(
         ? `Rack ${r.name} · U${r.position}`
         : `Rack ${r.name}`
     }
+    case "cabinet": {
+      const c = v.cabinet
+      if (!c) return ""
+      return c.rail ? `Cabinet ${c.name} · ${c.rail}` : `Cabinet ${c.name}`
+    }
+    case "room":
+      return v.room?.name ?? ""
+    case "region":
+      return v.region?.name ?? ""
+    case "cluster":
+      return v.cluster ? `Cluster ${v.cluster.name}` : ""
+    case "virtual_chassis": {
+      const s = v.virtual_chassis
+      if (!s) return ""
+      return s.position != null
+        ? `Stack ${s.name} · ${s.position}`
+        : `Stack ${s.name}`
+    }
+    case "description":
+      // One line: a description's own line breaks would not fit a card.
+      return (v.description ?? "").replace(/\s+/g, " ")
+    case "software_version":
+      return v.software_version ?? ""
+    case "warranty_end": {
+      const w = v.warranty_end
+      return w ? `Warranty to ${w.text || w.date}` : ""
+    }
     case "tags":
       return (v.tags ?? []).map((t) => t.name).join(", ")
   }
@@ -195,6 +234,15 @@ function lineText(
     return text ? `${cardFieldLabel(key, cfLabels)}: ${text}` : ""
   }
   return ""
+}
+
+function bareKeys(
+  labels: Readonly<Record<string, string>> | undefined
+): Record<string, string> | undefined {
+  if (!labels) return undefined
+  return Object.fromEntries(
+    Object.entries(labels).map(([k, v]) => [k.replace(/^cf_/, ""), v])
+  )
 }
 
 /**
@@ -212,12 +260,15 @@ export function cardContent(
   opts: CardContentOptions = {}
 ): CardContent {
   const fields = opts.fields ?? data.card?.fields ?? []
+  // A custom field's label comes with the card (keyed `cf_<key>`); a caller
+  // may still pass its own (keyed by the bare key).
+  const cfLabels = opts.cfLabels ?? bareKeys(data.card?.labels)
   const lines: CardLine[] = []
   for (const key of fields) {
     if (CARD_PILL_KEYS.has(key)) continue
-    const text = lineText(key, data, opts.cfLabels).trim()
+    const text = lineText(key, data, cfLabels).trim()
     if (!text) continue
-    lines.push({ key, label: cardFieldLabel(key, opts.cfLabels), text })
+    lines.push({ key, label: cardFieldLabel(key, cfLabels), text })
     if (lines.length === CARD_MAX_LINES) break
   }
 

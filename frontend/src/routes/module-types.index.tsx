@@ -4,7 +4,9 @@ import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 import { toast } from "sonner"
 
-import { api, type ModuleType, type Paginated } from "@/lib/api"
+import { api, type ModuleType } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import { plainDescription } from "@/lib/description-links"
 import { Button } from "@/components/ui/button"
 import {
   AlertDialog,
@@ -20,19 +22,22 @@ import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
 import { timeAgoColumn } from "@/components/cells/time-ago"
 import { numidColumn } from "@/components/cells/numid"
 import { manufacturerColumn } from "@/components/cells/manufacturer-cell"
+import { coolingMethodColumn } from "@/components/cells/cooling-cell"
 import { ListPageShell } from "@/components/list-page-shell"
 import { TableActions } from "@/components/table-actions"
 import { RowActions } from "@/components/row-actions"
-import { useMe } from "@/lib/use-me"
+import { LocalityBadge } from "@/components/locality-badge"
+import { objCan, useMe } from "@/lib/use-me"
 import { apiErrorToast } from "@/lib/api-toast"
 import { DeviceTypeImportDialog } from "@/components/device-type-import-dialog"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/module-types/")({
   component: ModuleTypesPage,
 })
 
 function ModuleTypesPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<ModuleType | null>(null)
   const { canDo, humanIds } = useMe()
   const canAdd = canDo("moduletype", "add")
@@ -45,7 +50,7 @@ function ModuleTypesPage() {
   const query = useQuery({
     queryKey: ["module-types", q],
     queryFn: () =>
-      api<Paginated<ModuleType>>(
+      apiAll<ModuleType>(
         `/api/module-types/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -67,26 +72,26 @@ function ModuleTypesPage() {
         onChange: setQ,
         placeholder: "Filter by name, part number…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/module-types/new">Add module type</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="moduletype" />
-          {canAdd && (
-            <>
-              {/* The NetBox library's module-types folder, through the same
-                  import the device types use. */}
-              {canImport && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setImporting(true)}
-                >
-                  Import from library
-                </Button>
-              )}
-              <Button size="sm" asChild>
-                <Link to="/module-types/new">Add module type</Link>
-              </Button>
-            </>
+          {/* The NetBox library's module-types folder, through the same
+              import the device types use. */}
+          {canAdd && canImport && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setImporting(true)}
+            >
+              Import from library
+            </Button>
           )}
         </>
       }
@@ -159,6 +164,11 @@ function buildColumns({
           <span className="text-muted-foreground">-</span>
         ),
     },
+    // How the module is cooled (#434) - hidden until ticked.
+    coolingMethodColumn<ModuleType>({
+      get: (r) => r.cooling_method,
+      field: "cooling_method",
+    }),
     {
       id: "interfaces",
       accessorKey: "interface_template_count",
@@ -183,8 +193,16 @@ function buildColumns({
       header: "Description",
       cell: ({ row }) => (
         <span className="line-clamp-1 block text-muted-foreground">
-          {row.original.description || "-"}
+          {plainDescription(row.original.description) || "-"}
         </span>
+      ),
+    },
+    {
+      id: "scope",
+      accessorFn: (r) => r.owning_site?.name ?? "",
+      header: "Scope",
+      cell: ({ row }) => (
+        <LocalityBadge owningSite={row.original.owning_site} />
       ),
     },
     timeAgoColumn<ModuleType>({
@@ -198,9 +216,17 @@ function buildColumns({
       enableHiding: false,
       cell: ({ row }) => (
         <RowActions
-          editTo={canEdit ? "/module-types/$id/edit" : undefined}
+          editTo={
+            objCan(row.original, "change", canEdit)
+              ? "/module-types/$id/edit"
+              : undefined
+          }
           editParams={{ id: row.original.id }}
-          onDelete={canDelete ? () => onDelete(row.original) : undefined}
+          onDelete={
+            objCan(row.original, "delete", canDelete)
+              ? () => onDelete(row.original)
+              : undefined
+          }
         />
       ),
     },

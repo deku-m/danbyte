@@ -3,21 +3,22 @@ import { useQuery } from "@tanstack/react-query"
 import type { ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api } from "@/lib/api"
-import type { Cabinet, Paginated } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import type { Cabinet } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/data-table"
 import { buildCabinetColumns } from "@/components/columns/cabinet-columns"
 import { CabinetDeleteDialog } from "@/components/cabinet-delete-dialog"
 import { ListPageShell } from "@/components/list-page-shell"
 import { TableActions } from "@/components/table-actions"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/cabinets/")({ component: CabinetsPage })
 
 function CabinetsPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<Cabinet | null>(null)
   const { canDo, humanIds } = useMe()
   const canAdd = canDo("cabinet", "add")
@@ -27,7 +28,7 @@ function CabinetsPage() {
   const query = useQuery({
     queryKey: ["cabinets", q],
     queryFn: () =>
-      api<Paginated<Cabinet>>(
+      apiAll<Cabinet>(
         `/api/cabinets/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -59,7 +60,7 @@ function CabinetsPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, allRows)
+  } = useUrlTableFilters(columns, allRows)
 
   return (
     <ListPageShell
@@ -75,14 +76,16 @@ function CabinetsPage() {
         onChange: setQ,
         placeholder: "Filter by name, facility ID…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/cabinets/new">Add cabinet</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="cabinet" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/cabinets/new">Add cabinet</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

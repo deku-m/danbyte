@@ -6,10 +6,10 @@ import { useCallback, useMemo, useState } from "react"
 import { Pencil } from "lucide-react"
 
 import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type {
   BulkStatusEntry,
   BulkStatusResponse,
-  Paginated,
   StatusMini,
   VirtualChassis,
 } from "@/lib/api"
@@ -18,14 +18,11 @@ import {
   AvailabilityFramePicker,
   useSlaStatus,
 } from "@/components/monitoring/sla-status"
-import {
-  availabilityColumn,
-  slaColumn,
-} from "@/components/columns/sla-column"
+import { availabilityColumn, slaColumn } from "@/components/columns/sla-column"
 import { StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { SafeBulkDeleteBar } from "@/components/safe-bulk-delete-bar"
 import { timeAgoColumn } from "@/components/cells/time-ago"
@@ -34,6 +31,7 @@ import { tagsColumn } from "@/components/cells/tag-list"
 import { RowActions } from "@/components/row-actions"
 import { VirtualChassisDeleteDialog } from "@/components/virtual-chassis-delete-dialog"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/virtual-chassis/")({
   component: VirtualChassisPage,
@@ -44,14 +42,14 @@ function VirtualChassisPage() {
   const canAdd = canDo("virtualchassis", "add")
   const canEdit = canDo("virtualchassis", "change")
   const canDelete = canDo("virtualchassis", "delete")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<VirtualChassis | null>(null)
   const [selectedRows, setSelectedRows] = useState<VirtualChassis[]>([])
 
   const query = useQuery({
     queryKey: ["virtual-chassis", q],
     queryFn: () =>
-      api<Paginated<VirtualChassis>>(
+      apiAll<VirtualChassis>(
         `/api/virtual-chassis/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -150,9 +148,7 @@ function VirtualChassisPage() {
         // The members' distinct statuses, so uniform stacks sort together.
         accessorFn: (r) => stackStatus(r),
         header: ({ column }) => <SortHeader column={column} label="Status" />,
-        cell: ({ row }) => (
-          <MemberStatusCell members={row.original.members} />
-        ),
+        cell: ({ row }) => <MemberStatusCell members={row.original.members} />,
         meta: {
           facet: {
             kind: "enum",
@@ -263,8 +259,14 @@ function VirtualChassisPage() {
       sla.frame,
     ]
   )
-  const { rail, filteredRows, snapshot, restore, activeCount, columns: facetColumns } =
-    useTableFilters(columns, rows)
+  const {
+    rail,
+    filteredRows,
+    snapshot,
+    restore,
+    activeCount,
+    columns: facetColumns,
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -276,15 +278,17 @@ function VirtualChassisPage() {
         filters: { snapshot, restore, activeCount },
       }}
       search={{ value: q, onChange: setQ, placeholder: "Filter by name…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/virtual-chassis/new">Add virtual chassis</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <AvailabilityFramePicker value={sla.frame} onChange={sla.setFrame} />
           <TableActions ioType="virtualchassis" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/virtual-chassis/new">Add virtual chassis</Link>
-            </Button>
-          )}
         </>
       }
       query={query}
@@ -325,7 +329,6 @@ function VirtualChassisPage() {
   )
 }
 
-
 /** Sum member rollups; null when nothing is monitored. */
 function mergeRollups(
   entries: Array<BulkStatusEntry | undefined>
@@ -350,11 +353,7 @@ function stackStatus(r: VirtualChassis): string {
     .join(", ")
 }
 
-function MemberStatusCell({
-  members,
-}: {
-  members: VirtualChassis["members"]
-}) {
+function MemberStatusCell({ members }: { members: VirtualChassis["members"] }) {
   const present: { status: StatusMini; n: number }[] = []
   for (const m of members) {
     if (!m.status) continue

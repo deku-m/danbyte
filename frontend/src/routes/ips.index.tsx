@@ -5,6 +5,7 @@ import { useMemo, useState } from "react"
 
 import { api } from "@/lib/api"
 import { useMe } from "@/lib/use-me"
+import { decodeList, useListSearch, useUrlSearch } from "@/lib/url-filters"
 import type { IPAddress, Paginated } from "@/lib/api"
 import { DataTable } from "@/components/data-table"
 import { ListPageShell } from "@/components/list-page-shell"
@@ -17,7 +18,15 @@ import {
   useSlaStatus,
 } from "@/components/monitoring/sla-status"
 import { IpBulkBar } from "@/components/ip-bulk-bar"
-import { useTableFilters } from "@/components/table-filters"
+import { reportExport, useObjectReport } from "@/components/object-report"
+import { useUrlTableFilters } from "@/components/table-filters"
+import {
+  RailModeSwitch,
+  TreeOrFilterRail,
+  WithinChip,
+  narrowTreeRail,
+  usePrefixTreeRail,
+} from "@/components/prefix-tree-rail"
 
 export const Route = createFileRoute("/ips/")({
   component: IpsPage,
@@ -38,21 +47,43 @@ export const Route = createFileRoute("/ips/")({
 function IpsPage() {
   const { canDo } = useMe()
   const canAdd = canDo("ipaddress", "add")
-  const { status, role, scope } = Route.useSearch()
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
+  // The Status / Role / Scope facets live in the URL. One value is sent to
+  // the server too (the address space can be very large); several are
+  // refined client-side over what arrived.
+  const search = useListSearch()
+  const single = (key: string) => {
+    const v = decodeList(search[key])
+    return v.length === 1 ? v[0] : undefined
+  }
+  const status = single("status")
+  const role = single("role")
+  const scope = single("scope")
   const [selectedRows, setSelectedRows] = useState<IPAddress[]>([])
+  // The Filters / Tree rail: a tree selection (`?within=`) or, with the
+  // tree open, its VRF narrows the addresses on the server.
+  const treeRail = usePrefixTreeRail("ips")
+  const scopeParams = treeRail.scopeParams
 
   // Filter server-side (the address space can be very large): the
   // status/role/scope deep-links and the search box narrow before rows are
   // shipped. The facet rail then refines the returned set client-side.
   const query = useQuery({
-    queryKey: ["ips-list", q, status ?? "", role ?? "", scope ?? ""],
+    queryKey: [
+      "ips-list",
+      q,
+      status ?? "",
+      role ?? "",
+      scope ?? "",
+      scopeParams,
+    ],
     queryFn: () => {
       const p = new URLSearchParams({ page_size: "1000" })
       if (q) p.set("search", q)
       if (status) p.set("status", status)
       if (role) p.set("role", role)
       if (scope) p.set("scope", scope)
+      for (const [k, v] of Object.entries(scopeParams)) p.set(k, v)
       return api<Paginated<IPAddress>>(`/api/ips/?${p.toString()}`)
     },
   })
@@ -69,15 +100,6 @@ function IpsPage() {
       }),
     [sla.entries, sla.frame]
   )
-  // Seed the status / role / scope facets from the URL so the active filter is
-  // visible in the rail (the server already applied it - see the query above).
-  const initialEnums = useMemo(() => {
-    const seed: Record<string, string[]> = {}
-    if (status) seed.status = [status]
-    if (role) seed.role = [role]
-    if (scope) seed.scope = [scope]
-    return seed
-  }, [status, role, scope])
   const {
     rail,
     filteredRows,
@@ -85,30 +107,66 @@ function IpsPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, allRows, initialEnums)
+  } = useUrlTableFilters(columns, allRows, {
+    railExtras: (
+      <RailModeSwitch mode={treeRail.mode} onChange={treeRail.setMode} />
+    ),
+  })
+  // The PDF report of the rows the list shows now.
+  const report = useObjectReport("ipaddress")
+  const reportItem = reportExport(
+    report.openReport,
+    () => {
+      const filters: Record<string, string> = {}
+      if (q) filters.search = q
+      if (status) filters.status = status
+      if (role) filters.role = role
+      if (scope) filters.scope = scope
+      return {
+        ids: filteredRows.map((r) => r.id),
+        filters,
+        scope: "filtered",
+      }
+    },
+    filteredRows.length === 0
+  )
 
   return (
     <>
       <ListPageShell
         title="IP addresses"
         count={query.data ? filteredRows.length : undefined}
-        rail={rail}
+        rail={
+          <TreeOrFilterRail
+            rail={treeRail}
+            filterRail={rail}
+            activeFilters={activeCount}
+          />
+        }
+        narrowRail={narrowTreeRail({
+          rail: treeRail,
+          filterRail: rail,
+          activeFilters: activeCount,
+        })}
+        summary={treeRail.within ? <WithinChip rail={treeRail} /> : undefined}
         savedViews={{
           objectType: "ipaddress",
           filters: { snapshot, restore, activeCount },
         }}
+        add={
+          canAdd && (
+            <Button size="sm" asChild>
+              <Link to="/ips/new">Add IP</Link>
+            </Button>
+          )
+        }
         actions={
           <>
             <AvailabilityFramePicker
               value={sla.frame}
               onChange={sla.setFrame}
             />
-            <TableActions ioType="ipaddress" />
-            {canAdd && (
-              <Button size="sm" asChild>
-                <Link to="/ips/new">Add IP</Link>
-              </Button>
-            )}
+            <TableActions ioType="ipaddress" extraExports={[reportItem]} />
           </>
         }
         search={{
@@ -117,8 +175,11 @@ function IpsPage() {
           placeholder: "Filter by address or DNS name…",
         }}
         query={query}
+        page={query.data}
       >
-        {allRows.length === 0 ? (
+        {allRows.length === 0 &&
+        !treeRail.within &&
+        treeRail.mode !== "tree" ? (
           <EmptyState title="No IP addresses.">
             IPs appear here as they're created under a prefix, discovered, or
             imported. Open a prefix to see and manage the addresses inside it.
@@ -135,6 +196,7 @@ function IpsPage() {
       </ListPageShell>
       {/* Bulk bar at root so the table can unmount without losing the
           selection mid-action (see /prefixes). */}
+      {report.dialog}
       <IpBulkBar
         selected={selectedRows}
         onCleared={() => setSelectedRows([])}

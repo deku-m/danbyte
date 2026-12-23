@@ -1,17 +1,19 @@
 import { useQuery } from "@tanstack/react-query"
 
 import { api, ApiError } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type {
   DeviceConfigSnapshot,
   DeviceConfigState,
   DriftStatus,
-  Paginated,
 } from "@/lib/api"
 import { Badge } from "@/components/ui/badge"
 import { Section } from "@/components/ui/section"
 import { SimpleTable } from "@/components/ui/simple-table"
 import type { SimpleColumn } from "@/components/ui/simple-table"
 import { TimeCell } from "@/components/cells/time-ago"
+import { FileViewer } from "@/components/file-viewer"
+import { Loading } from "@/components/loading"
 
 const STATUS: Record<
   DriftStatus,
@@ -81,7 +83,7 @@ export function DeviceDriftPanel({ deviceId }: { deviceId: string }) {
           </Badge>
         ) : undefined
       }
-      description="intended vs. actual, as reported by the runner"
+      description="intended vs. actual"
       actions={
         q.data?.source ? (
           <span className="text-[11px] text-muted-foreground">
@@ -91,13 +93,11 @@ export function DeviceDriftPanel({ deviceId }: { deviceId: string }) {
       }
     >
       <div className="space-y-3 rounded-lg border border-border p-4">
-        {q.isLoading && (
-          <p className="text-sm text-muted-foreground">Loading…</p>
-        )}
+        {q.isLoading && <Loading />}
         {!q.isLoading && q.data === null && (
           <p className="text-sm text-muted-foreground">
-            No config state reported yet. Have your runner POST the device's
-            actual config to{" "}
+            No config state reported yet. Store a config above, or have your
+            runner POST the device's actual config to{" "}
             <span className="font-mono text-[12px]">
               /api/devices/{deviceId}/config-state/
             </span>{" "}
@@ -117,12 +117,23 @@ export function DeviceDriftPanel({ deviceId }: { deviceId: string }) {
                 <span>· template {q.data.template_name}</span>
               )}
             </div>
-            {q.data.status === "drift" ? (
-              <pre className="max-h-96 overflow-auto rounded-md bg-muted/40 p-3 font-mono text-[12px] leading-relaxed">
-                {q.data.diff.split("\n").map((line, i) => (
-                  <DiffLine key={i} line={line} />
-                ))}
-              </pre>
+            {q.data.status === "drift" && q.data.config_hidden ? (
+              <p className="text-sm text-muted-foreground">
+                Drifted from the intended config. Viewing the config needs the
+                View config permission.
+              </p>
+            ) : q.data.status === "drift" ? (
+              <FileViewer
+                text={q.data.actual_config}
+                filename="actual-config.txt"
+                diff={q.data.diff}
+                fileLabel="Actual"
+                diffLabel="Diff vs intended"
+                defaultView="diff"
+                storageKey="config-drift"
+                label="Actual config"
+                pickLanguage
+              />
             ) : q.data.status === "in_sync" ? (
               <p className="text-sm text-emerald-700 dark:text-emerald-300">
                 Actual config matches the intended config.
@@ -170,9 +181,7 @@ function DriftHistory({ deviceId }: { deviceId: string }) {
   const q = useQuery({
     queryKey: ["device-config-history", deviceId],
     queryFn: () =>
-      api<Paginated<DeviceConfigSnapshot>>(
-        `/api/config-snapshots/?device=${deviceId}`
-      ),
+      apiAll<DeviceConfigSnapshot>(`/api/config-snapshots/?device=${deviceId}`),
     refetchInterval: 30_000,
   })
   const events = (q.data?.results ?? []).slice(0, 8)

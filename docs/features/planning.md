@@ -98,7 +98,12 @@ time** (set it next to the date; a timed single-day task draws as a block on
 the calendar's hour grid instead of the all-day band) - and:
 
 - **Linked objects** - attach anything Danbyte knows about via the same object
-  picker custom fields use, including interfaces. In the task sheet links are
+  picker custom fields use, including interfaces. **Link object** asks for a
+  type, then opens that type's picker with checkboxes: tick several in the
+  dropdown or in the advanced search and **Add** links them all at once.
+  Objects already linked are left out of the list. Each link is checked on its
+  own, so one refusal leaves the rest linked and the toast says how many went
+  through. In the task sheet links are
   grouped by object type, deep-link to the object's detail page, and a linked
   **device also shows its front/rear faceplate** so "replace this switch" comes
   with a picture of the switch. Links are RBAC-gated: you can only link objects
@@ -129,6 +134,34 @@ description is prose until you click into it, and commits when you click away
 The sheet is for a glance; a task carrying linked devices, planned changes and a
 comment thread reads better as a page, with the properties in a rail beside the
 content. The page has its own URL, so it can be linked to and bookmarked.
+
+## On the object's own page
+
+Every object detail page - a device, a prefix, a circuit - has a **Tasks** tab,
+just before Journal and Change log, for anyone who can view tasks. It lists the
+tasks linked to that object: title, board, status, assignees, due and priority.
+**Open** (the default, counted on the tab) hides tasks whose status means
+*completed* or *cancelled*; **All** shows them too. The tab is added by the
+detail-page shell from the URL, so a new detail page gets it without wiring.
+
+**Add task** at the right of the tab's Open/All switch creates a task already
+linked to the object: a title, a board (the first board unless you pick
+another), and optionally a due date and assignees. The task starts in the
+board's leftmost open column, the list and the tab count update in place, and
+the confirmation's **Open** goes to the new task. You stay on the object. The
+button shows only to users who may add both tasks and task links - the link is
+its own permission, and without it the task could be created but not linked.
+
+**Overdue warning.** When a linked task is past due and not closed, an
+*Overdue* row shows under the page header - only to the people whose work it
+is: the task's assignees, or, for a task queued on a team and not yet claimed,
+that team's members (the same rule as *My tasks*). Everyone else sees nothing.
+A date-only task is due at the end of its day; a task with a due time is due at
+that time, in the deployment's time zone.
+
+The **×** hides the warning for you, on every device you sign in from. It stays
+hidden only for that due moment: move the due date or time and, if the task
+goes overdue again, it comes back. Hiding it changes nothing on the task.
 
 ## On the dashboard and in the digest
 
@@ -167,7 +200,7 @@ containers).
 ## Planned changes
 
 A task can declare **what will change**. Planning is editing: from a linked
-object, "Plan a change" opens **that object's own edit form**, pre-filled with
+object (or its page's **More ▸ Plan a change**) opens **that object's own edit form**, pre-filled with
 real values. Change whatever you want - three fields, the rack, the status - and
 save. Nothing is written; the fields that actually differ are recorded on the
 task as a planned change. "Plan a new interface" opens the interface create form
@@ -186,7 +219,7 @@ sync and no "which fields are plannable" question.
 IPAM, DCIM, connectivity, organization and customization form goes through the one
 save path, so its type is plan-capable. The exceptions are deliberate - a **cable
 connection**, whose form is a pair of termination pickers rather than a set of
-fields; the multi-step **wizards** (onboarding, automation target), which build
+fields; the multi-step **wizards** (first-time setup, automation target), which build
 several objects in sequence; **tags**, which a planned change can't point at
 because their primary keys aren't UUIDs; and **users, groups and
 permissions**, which are changed directly: the server refuses to stage or
@@ -246,12 +279,15 @@ dashed ghost of the device at its planned position and face.
 
 Everything lives under `/api/planning/`: `boards/`, `statuses/`, `labels/`,
 `milestones/` (filter by `board`), `tasks/` (filter by `board`, `status`,
-`assignee`, `label`, `milestone`, `q`), `links/` (filter by `task`, or
+`assignee`, `label`, `milestone`, `q`, `open=1`, and `object_type` + `object_id`
+for the tasks linked to one object), `links/` (filter by `task`, or
 reverse-look-up with `object_type` + `object_id` to find every task referencing
 an object), `assignable-users/`, and `planned-changes/`:
 
 | Endpoint | Purpose |
 | --- | --- |
+| `GET tasks/overdue/?object_type=&object_id=` | Open, past-due tasks on this object that are the caller's work, minus the ones the caller hid at the current due moment |
+| `POST tasks/{id}/dismiss-overdue/` | Hide that warning for the caller until the due date or time changes. `403` unless it is the caller's task |
 | `GET planned-changes/?task=` | What this task will change |
 | `GET planned-changes/?object_type=&object_id=` | What is planned for this object |
 | `GET planned-changes/map/` | Every open plan grouped by target - one request per table, for the per-row badge |
@@ -266,7 +302,7 @@ planned (re-plan instead); applied and cancelled rows are history and can be
 neither edited nor deleted.
 
 All endpoints are tenant-scoped and default-closed; all planning models are
-audited.
+audited except the per-user overdue dismissal, which is personal display state.
 
 ## Calendar
 
@@ -291,7 +327,12 @@ things - task spans, milestone flags, planned-change markers. Click a day
 header to zoom into it. With task-change rights you can **drag a task bar onto
 another day** - the whole span shifts, keeping its length (month view also
 re-dates milestone flags by drag). The view, its anchor and the board all live
-in the URL, so a calendar can be linked.
+in the URL, so a calendar can be linked. On a phone the toolbars wrap, the
+Month/Week/Day tabs become a select, and the controls grow to 44 px targets.
+
+**Add task** in the header creates a task due on the selected day (today unless
+you picked a day), on the board the calendar is filtered to - the same dialog
+as an object's Tasks tab, without the link.
 
 `GET /api/planning/calendar/?start=&end=[&board=]` returns the same window as
 JSON; `GET /api/planning/calendar.ics?token=<api token>` serves it as an iCal

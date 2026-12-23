@@ -4,10 +4,11 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Paginated, type RackRole } from "@/lib/api"
+import { type RackRole } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { ColorBadge } from "@/components/cells/color-badge"
 import { numidColumn } from "@/components/cells/numid"
@@ -15,13 +16,14 @@ import { timeAgoColumn } from "@/components/cells/time-ago"
 import { RackRoleDeleteDialog } from "@/components/rack-role-delete-dialog"
 import { RowActions } from "@/components/row-actions"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/rack-roles/")({
   component: RackRolesPage,
 })
 
 function RackRolesPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<RackRole | null>(null)
   const { canDo, humanIds } = useMe()
   const canAdd = canDo("rackrole", "add")
@@ -31,7 +33,7 @@ function RackRolesPage() {
   const query = useQuery({
     queryKey: ["rack-roles", q],
     queryFn: () =>
-      api<Paginated<RackRole>>(
+      apiAll<RackRole>(
         `/api/rack-roles/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -50,7 +52,7 @@ function RackRolesPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -62,14 +64,16 @@ function RackRolesPage() {
         filters: { snapshot, restore, activeCount },
       }}
       search={{ value: q, onChange: setQ, placeholder: "Filter…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/rack-roles/new">Add role</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="rackrole" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/rack-roles/new">Add role</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

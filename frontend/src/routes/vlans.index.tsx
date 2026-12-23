@@ -1,101 +1,107 @@
 import { createFileRoute, Link } from "@tanstack/react-router"
 import { TableActions } from "@/components/table-actions"
-import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Paginated, type VLAN } from "@/lib/api"
+import { type VLAN } from "@/lib/api"
+import { useServerList } from "@/lib/server-list"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/data-table"
 import { buildVlanColumns } from "@/components/columns/vlan-columns"
-import { useTableFilters } from "@/components/table-filters"
+import { wireFacetColumns } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { VlanDeleteDialog } from "@/components/vlan-delete-dialog"
 import { VlanBulkBar } from "@/components/vlan-bulk-bar"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/vlans/")({ component: VlansPage })
+
+/** The rail's facets, counted and filtered by the server over every VLAN
+ * (api/list_specs.py). */
+const VLAN_FACETS = ["status", "vlan_id", "site", "vrf", "zone", "tags"]
+// The Group column belongs to the compliance/affected view; this list has
+// always shown Zone instead.
+const OMIT = ["group"] as const
 
 function VlansPage() {
   const { canDo, humanIds } = useMe()
   const canAdd = canDo("vlan", "add")
   const canEdit = canDo("vlan", "change")
   const canDelete = canDo("vlan", "delete")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<VLAN | null>(null)
   const [selectedRows, setSelectedRows] = useState<VLAN[]>([])
 
-  const query = useQuery({
-    queryKey: ["vlans", q],
-    queryFn: () =>
-      api<Paginated<VLAN>>(
-        `/api/vlans/?${new URLSearchParams({ search: q }).toString()}`
-      ),
+  // One page at a time from the server (#549).
+  const facetColumns = useMemo(
+    () => buildVlanColumns<VLAN>({ omit: [...OMIT] }),
+    []
+  )
+  const list = useServerList<VLAN>({
+    endpoint: "/api/vlans/",
+    queryKey: "vlans",
+    columns: facetColumns,
+    facets: VLAN_FACETS,
+    savedViews: "vlan",
   })
+  const { query, rows, selectedValues, toggleValue } = list
 
   const handleDelete = useCallback((v: VLAN) => setDeleting(v), [])
 
   const columns = useMemo<ColumnDef<VLAN>[]>(
     () =>
-      buildVlanColumns<VLAN>({
-        selection: true,
-        humanIds,
-        // The Group column belongs to the compliance/affected view; this list
-        // has always shown Zone instead.
-        omit: ["group"],
-        violations: true,
-        actions: {
-          editTo: "/vlans/$id/edit",
-          editParams: (v) => ({ id: v.id }),
-          canEdit: () => canEdit,
-          onDelete: handleDelete,
-          canDelete: () => canDelete,
-        },
-      }),
-    [handleDelete, canEdit, canDelete, humanIds]
+      wireFacetColumns(
+        buildVlanColumns<VLAN>({
+          selection: true,
+          humanIds,
+          omit: [...OMIT],
+          violations: true,
+          actions: {
+            editTo: "/vlans/$id/edit",
+            editParams: (v) => ({ id: v.id }),
+            canEdit: () => canEdit,
+            onDelete: handleDelete,
+            canDelete: () => canDelete,
+          },
+        }),
+        selectedValues,
+        toggleValue
+      ),
+    [handleDelete, canEdit, canDelete, humanIds, selectedValues, toggleValue]
   )
-
-  const allRows = query.data?.results ?? []
-  const {
-    rail,
-    filteredRows,
-    snapshot,
-    restore,
-    activeCount,
-    columns: wiredColumns,
-  } = useTableFilters(columns, allRows)
 
   return (
     <ListPageShell
       title="VLANs"
-      count={query.data ? filteredRows.length : undefined}
-      rail={rail}
-      savedViews={{
-        objectType: "vlan",
-        filters: { snapshot, restore, activeCount },
-      }}
+      count={query.data ? list.total : undefined}
+      rail={list.rail}
+      savedViews={list.savedViews}
       search={{
         value: q,
         onChange: setQ,
         placeholder: "Filter by ID, name, description…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/vlans/new" search={{ vlan_id: undefined }}>
+              Add VLAN
+            </Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="vlan" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/vlans/new" search={{ vlan_id: undefined }}>
-                Add VLAN
-              </Link>
-            </Button>
-          )}
         </>
       }
       query={query}
     >
       <DataTable
-        data={filteredRows}
-        columns={wiredColumns}
+        data={rows}
+        columns={columns}
+        {...list.tableProps}
         onSelectedRowsChange={setSelectedRows}
         selectedRows={selectedRows}
         flexColumn="description"

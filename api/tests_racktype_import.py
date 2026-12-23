@@ -74,7 +74,9 @@ class RackTypeImportTests(_Base):
         self.assertEqual((float(rt.max_weight), rt.max_weight_unit), (1361.0, "kg"))
         self.assertEqual(rt.manufacturer.name, "APC")
         self.assertEqual(rt.description, "NetShelter SX 42U")
-        self.assertTrue(any("form_factor" in s for s in r["skipped"]))
+        # form_factor gives the Look's frame (api.rack_kits.read_look).
+        self.assertEqual(rt.frame, "cabinet")
+        self.assertFalse(any("form_factor" in s for s in r["skipped"]))
         self.assertTrue(any("outer_height" in s for s in r["skipped"]))
 
     def test_inches_convert_and_a_bad_width_is_refused(self):
@@ -93,6 +95,20 @@ class RackTypeImportTests(_Base):
         again = import_yaml_auto(self.tenant, RACK)
         self.assertFalse(again["ok"])
         self.assertEqual(again["kind"], "rack-type")
+
+    def test_the_power_budget_key(self):
+        r = import_racktype_yaml(self.tenant, RACK + "max_power_w: 7400\n")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(RackType.objects.get(name="AR3100").max_power_w, 7400)
+        for i, raw in enumerate(("lots", "0", "7400.5", "true")):
+            bad = import_racktype_yaml(
+                self.tenant,
+                RACK.replace("model: AR3100", f"model: B{i}") + f"max_power_w: {raw}\n",
+            )
+            # The type comes across without the budget, and the report says so.
+            self.assertTrue(bad["ok"], bad)
+            self.assertIsNone(RackType.objects.get(name=f"B{i}").max_power_w)
+            self.assertTrue(any("max_power_w" in s for s in bad["skipped"]), bad)
 
 
 class KindPermissionTests(_Base):

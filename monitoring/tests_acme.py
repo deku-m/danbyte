@@ -199,7 +199,7 @@ class RegisterAccountTests(TestCase):
         fake_acme = mock.Mock()
         fake_acme.new_account.return_value = SimpleNamespace(uri="https://ca/acct/9")
         with mock.patch.object(eng, "client") as mock_client:
-            mock_client.ClientV2.get_directory.return_value = mock.Mock()
+            mock_client.ClientV2.get_directory.return_value = mock.MagicMock()
             mock_client.ClientV2.return_value = fake_acme
             uri = eng.register_account(self.issuer)
         self.assertEqual(uri, "https://ca/acct/9")
@@ -212,6 +212,42 @@ class RegisterAccountTests(TestCase):
         data = require_secret_store().get(self.tenant.id, self.issuer.account_ref)
         self.assertIn("account_key", data)
         self.assertIn("BEGIN PRIVATE KEY", data["account_key"])
+
+    def _registered(self):
+        from .secret_store import require_secret_store
+
+        store = require_secret_store()
+        self.issuer.account_uri = "https://ca/acct/9"
+        self.issuer.account_ref = f"issuer/{self.issuer.id}/account"
+        self.issuer.save()
+        store.put(self.tenant.id, self.issuer.account_ref, {"account_key": "pem"})
+        return store, self.issuer.account_ref
+
+    def _api(self):
+        from rest_framework.test import APIClient
+
+        c = APIClient()
+        c.force_login(User.objects.create_superuser("root", "r@a.c", "pw"))
+        session = c.session
+        session["current_tenant_id"] = str(self.tenant.id)
+        session.save()
+        return c
+
+    def test_deleting_the_issuer_removes_its_account_key(self):
+        store, ref = self._registered()
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self._api().delete(f"/api/monitoring/issuers/{self.issuer.id}/")
+        self.assertEqual(r.status_code, 204, r.content)
+        self.assertIsNone(store.get(self.tenant.id, ref))
+
+    def test_bulk_delete_removes_the_account_key(self):
+        store, ref = self._registered()
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self._api().post("/api/monitoring/issuers/bulk-delete/",
+                                 {"ids": [str(self.issuer.id)]}, format="json")
+        self.assertIn(r.status_code, (200, 204), r.content)
+        self.assertFalse(Issuer.objects.filter(pk=self.issuer.pk).exists())
+        self.assertIsNone(store.get(self.tenant.id, ref))
 
 
 class DnsPublisherTests(TestCase):

@@ -22,7 +22,10 @@ function prettify(id: string): string {
   return id.replace(/[_-]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
 }
 
-function coerce(v: unknown): string {
+/** A cell value as plain text: an object reference reads as its name (or
+ * label, CIDR, address), a list as its items joined. Shared by the export and
+ * the table's search box, so both see the same words. */
+export function coerce(v: unknown): string {
   if (v == null) return ""
   if (typeof v === "string") return v
   if (typeof v === "number" || typeof v === "boolean") return String(v)
@@ -45,7 +48,8 @@ function exportColumns<T>(table: Table<T>): ExportColumn[] {
     if (SKIP_IDS.has(col.id)) continue
     const meta = col.columnDef.meta
     const hasAccessor =
-      "accessorKey" in col.columnDef || "accessorFn" in col.columnDef
+      !meta?.searchOnly &&
+      ("accessorKey" in col.columnDef || "accessorFn" in col.columnDef)
     if (!hasAccessor && !meta?.export) continue
     const header =
       meta?.export?.header ??
@@ -82,10 +86,15 @@ export interface ExportOptions {
   title: string
   /** Pre-stamped timestamp string (callers stamp it; keeps this pure). */
   generatedAt: string
+  /** Said beside the row count on the HTML/print page - e.g. that the list
+   * the rows came from was cut off. */
+  note?: string
 }
 
 // A cell that starts like a formula runs in the spreadsheet of whoever opens
 // the file; a leading apostrophe makes it text (the import takes it off).
+// Mirrors api/spreadsheet.py. Every CSV the browser writes goes through
+// toCsv(), so this stays the one copy on the client.
 const FORMULA_START = /^[=+\-@\t\r]/
 
 function csvEscape(s: string): string {
@@ -93,7 +102,10 @@ function csvEscape(s: string): string {
   return `"${text.replace(/"/g, '""')}"`
 }
 
-export function toCsv(columns: ExportColumn[], rows: string[][]): string {
+export function toCsv(
+  columns: Pick<ExportColumn, "header">[],
+  rows: string[][]
+): string {
   const lines = [columns.map((c) => csvEscape(c.header)).join(",")]
   for (const r of rows) lines.push(r.map(csvEscape).join(","))
   return lines.join("\r\n")
@@ -152,7 +164,7 @@ export function toHtml(
 <body>
 <header>
   <h1>${htmlEscape(opts.title)}</h1>
-  <div class="meta">${rows.length} row${rows.length === 1 ? "" : "s"} · exported ${htmlEscape(opts.generatedAt)}</div>
+  <div class="meta">${rows.length} row${rows.length === 1 ? "" : "s"}${opts.note ? ` · ${htmlEscape(opts.note)}` : ""} · exported ${htmlEscape(opts.generatedAt)}</div>
 </header>
 <table>
   <thead><tr>${thead}</tr></thead>

@@ -51,11 +51,20 @@ DEFAULTS: dict[str, Any] = {
     # per row, each cell under the block it splits.
     "space_map_layout": "grid",
 
+    # ─── Site map ────────────────────────────────────────────────────────
+    # Label language of the vector basemap (#467). "auto" = the deployment
+    # default (DeploymentSettings.map_label_language); else one of its keys.
+    "map_label_language": "auto",
+
     # ─── Navigation ──────────────────────────────────────────────────────
     "landing_page":   "/",         # Page to open on first load after login.
     "nav_one_open":   False,       # Sidebar: opening a category closes the
                                    # others (the menu's original behaviour,
                                    # #166); off = groups stay as you left them.
+    "sidebar":        None,        # Personal menu layout (#285): hidden ids and
+                                   # section/entry order, validated by
+                                   # auth_api.sidebar_prefs. None = the menu as
+                                   # shipped.
 
     # ─── Safety / confirmations ──────────────────────────────────────────
     "confirm_destructive": True,   # Two-step Confirm button on bulk delete.
@@ -128,6 +137,23 @@ def get_page_size(user, tenant=None) -> int:
     except (TypeError, ValueError):
         return DEFAULTS["page_size"]
     return value if value in PAGE_SIZE_CHOICES else DEFAULTS["page_size"]
+
+
+#: The strftime pattern of each ``DeploymentSettings.DATE_FORMAT_CHOICES``
+#: key - the server's twin of ``frontend/src/lib/datetime.ts``.
+DATE_STRFTIME = {
+    "YYYY-MM-DD": "%Y-%m-%d",
+    "DD.MM.YYYY": "%d.%m.%Y",
+    "DD/MM/YYYY": "%d/%m/%Y",
+    "MM/DD/YYYY": "%m/%d/%Y",
+    "DD MMM YYYY": "%d %b %Y",
+}
+
+
+def format_day(day, prefs) -> str:
+    """A calendar date in ``prefs["date_format"]`` (``datetime_prefs``), ISO
+    for an unknown one. A date has no instant, so no timezone applies."""
+    return day.strftime(DATE_STRFTIME.get((prefs or {}).get("date_format"), "%Y-%m-%d"))
 
 
 def datetime_prefs(user, tenant=None) -> dict:

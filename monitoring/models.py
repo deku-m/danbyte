@@ -946,6 +946,30 @@ class MonitoringSettings(TimestampedModel):
         help_text="New alerts in one scan batch before they're grouped into a digest.",
     )
 
+    # ─── root-cause alerting (#450) ──────────────────────────────────────
+    # Inert until the tenant records device dependencies. db_default so a
+    # rolling upgrade's old code can still insert a settings row.
+    ROOT_CAUSE_SMART = "smart"
+    ROOT_CAUSE_ALWAYS = "always"
+    root_cause_enabled = models.BooleanField(
+        default=True, db_default=True,
+        help_text="Alerts of a device whose upstream is down are explained by "
+        "it, and one root-cause message goes out instead.",
+    )
+    root_cause_hold_seconds = models.PositiveIntegerField(
+        default=60, db_default=60,
+        validators=[MinValueValidator(0), MaxValueValidator(600)],
+        help_text="How long an alert of a device with upstreams waits for its "
+        "upstreams' checks before it is sent.",
+    )
+    root_cause_hold_mode = models.CharField(
+        max_length=8, default=ROOT_CAUSE_SMART, db_default=ROOT_CAUSE_SMART,
+        choices=[(ROOT_CAUSE_SMART, "While an upstream is unconfirmed"),
+                 (ROOT_CAUSE_ALWAYS, "Always")],
+        help_text="smart holds only while an upstream is failing or not "
+        "recently confirmed up; always holds every such alert.",
+    )
+
     # ─── certificate expiry alerting (X2) ────────────────────────────────
     # Thresholds for the expiry alerts raised over certificate *bindings*
     # (endpoints), not certificate rows - see ``monitoring.cert_expiry``.
@@ -1044,6 +1068,15 @@ class MonitoringSettings(TimestampedModel):
         validators=[MinValueValidator(1), MaxValueValidator(365)],
         help_text="Learned MACs and ARP entries unseen for longer than this "
         "are forgotten.",
+    )
+    #: Scheduled SNMP polling from the core (#284 P4b): how often each
+    #: local-engine device is polled by ``dispatch_snmp_polls``. 0 = off, the
+    #: default on fresh installs and upgrades alike.
+    SNMP_POLL_INTERVALS = (0, 15, 30, 60)
+    snmp_poll_interval_minutes = models.PositiveSmallIntegerField(
+        default=0, db_default=0,
+        choices=[(0, "Off"), (15, "15 minutes"), (30, "30 minutes"), (60, "1 hour")],
+        help_text="Poll every device the core polls this often. 0 = off.",
     )
 
     # ─── flapping monitor (M22) ──────────────────────────────────────────
@@ -1160,6 +1193,12 @@ class MonitoringEngine(TimestampedModel):
     #: Until it does, its sub-minute checks are handed out on the minute beat
     #: like everything else - an older agent must keep working unchanged.
     agent_fast = models.BooleanField(default=False)
+    #: What the agent says it can do beyond checks, from its last hello:
+    #: ``{"discovery": {"kinds": [...], "nmap": {"version": ...} | None,
+    #: "nmap_reason": ...}, "runtime": {"root": bool}}``. ``{}`` for an agent
+    #: that predates it, which is then handed no such work. ``runtime`` (0.10+,
+    #: also from an SSH ``once``) only drives a warning; absent = unknown.
+    agent_capabilities = models.JSONField(default=dict, blank=True, db_default={})
     # When on, the agent self-updates to the default ("golden") release whenever
     # its version differs - pull-transport binary Outposts only.
     auto_update = models.BooleanField(default=False)
@@ -1359,9 +1398,25 @@ class NotificationChannel(TimestampedModel):
     ``on_statuses`` optionally filters to transitions *into* the listed statuses
     (e.g. only ``["down", "degraded"]``); empty = every change.
 
-    Credentials never go in ``config`` - that column is returned by the API.
-    They live in ``secrets`` (Fernet-encrypted, write-only in the serializer).
+    Credentials never stay in ``config`` - that column is returned by the API.
+    They live in ``secrets`` (Fernet-encrypted, write-only in the serializer):
+    the webhook URL of a Slack, Teams, Discord or webhook channel, the
+    PagerDuty routing key and the Telegram bot token. ``save()`` moves a
+    credential key found in ``config`` into ``secrets``, so no write path can
+    leave one in the clear; senders read through :meth:`transport_config`.
     """
+
+    #: Credential keys a sender needs, per kind - write-only, kept in ``secrets``.
+    SECRET_KEYS = {
+        "webhook": ("url",),
+        "slack": ("url",),
+        "teams": ("url",),
+        "discord": ("url",),
+        "pagerduty": ("routing_key",),
+        "telegram": ("bot_token",),
+    }
+    #: Keys that are never kept in (or returned from) ``config``, whatever the kind.
+    CONFIG_SECRET_KEYS = ("url", "routing_key")
 
     class Kind(models.TextChoices):
         WEBHOOK = "webhook", "Webhook"
@@ -1380,7 +1435,8 @@ class NotificationChannel(TimestampedModel):
     kind = models.CharField(max_length=12, choices=Kind.choices)
     config = models.JSONField(default=dict, blank=True)
     # Transport credentials - Fernet-encrypted, never serialised back out.
-    # Telegram: {"bot_token": "…"}.
+    # {"url": …} (webhook/Slack/Teams/Discord), {"routing_key": …} (PagerDuty),
+    # {"bot_token": …} (Telegram).
     secrets = EncryptedJSONField(default=dict, blank=True)
     on_statuses = models.JSONField(
         default=list,
@@ -1462,6 +1518,45 @@ class NotificationChannel(TimestampedModel):
 
     def __str__(self) -> str:
         return f"{self.name} ({self.kind})"
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields")
+        if update_fields is None or "config" in update_fields:
+            if self.seal_config_secrets() and update_fields is not None:
+                kwargs["update_fields"] = {*update_fields, "secrets"}
+        super().save(*args, **kwargs)
+
+    def seal_config_secrets(self) -> bool:
+        """Move credential keys out of ``config`` into the encrypted ``secrets``.
+        A blank value is dropped without touching a stored secret. Returns
+        whether ``config`` held any such key."""
+        config = self.config if isinstance(self.config, dict) else {}
+        found = [k for k in self.CONFIG_SECRET_KEYS if k in config]
+        if not found:
+            return False
+        config = dict(config)
+        secrets = dict(self.secrets or {})
+        for key in found:
+            value = config.pop(key)
+            if isinstance(value, str):
+                value = value.strip()
+            if value:
+                secrets[key] = value
+        self.config, self.secrets = config, secrets
+        return True
+
+    def secret_set(self, key: str) -> bool:
+        return bool((self.secrets or {}).get(key))
+
+    def transport_config(self) -> dict:
+        """``config`` plus the decrypted credentials - for senders only, never
+        for anything that leaves the server."""
+        cfg = dict(self.config or {})
+        for key in self.CONFIG_SECRET_KEYS:
+            value = (self.secrets or {}).get(key)
+            if value:
+                cfg[key] = value
+        return cfg
 
 
 class NotificationSubscription(TimestampedModel):
@@ -1645,9 +1740,25 @@ class PortUtilizationRule(TimestampedModel):
         help_text="Percent used that trips the rule (above/below conditions).",
     )
 
+    #: The conditions that compare against ``threshold_pct``.
+    THRESHOLD_CONDITIONS = ("above", "below")
+
     class Meta:
         ordering = ["name"]
         indexes = [models.Index(fields=["tenant", "enabled"])]
+        constraints = [
+            # An enabled above/below rule needs a threshold (#555). Disabled
+            # rows are exempt so the upgrade can keep (and switch off) rules
+            # saved without one instead of deleting them.
+            models.CheckConstraint(
+                condition=(
+                    ~models.Q(condition__in=("above", "below"))
+                    | models.Q(threshold_pct__isnull=False)
+                    | models.Q(enabled=False)
+                ),
+                name="portutilrule_threshold_required",
+            ),
+        ]
 
     def __str__(self) -> str:
         return self.name
@@ -1655,7 +1766,7 @@ class PortUtilizationRule(TimestampedModel):
     def clean(self):
         from django.core.exceptions import ValidationError
 
-        if self.condition in ("above", "below") and self.threshold_pct is None:
+        if self.condition in self.THRESHOLD_CONDITIONS and self.threshold_pct is None:
             raise ValidationError(
                 {"threshold_pct": "Required for above/below conditions."}
             )
@@ -1746,12 +1857,52 @@ class Alert(TimestampedModel):
         help_text="Bumped to critical after firing unacked past the threshold.",
     )
 
+    # ─── root cause (#450) ───────────────────────────────────────────────
+    #: sent - announced as always (and every row written before this
+    #: existed); held - waiting for its upstreams until ``notify_after``;
+    #: explained - a down upstream accounts for it, never announced on its
+    #: own; withheld - it cleared while held, so nothing was ever sent.
+    NOTIFY_SENT = "sent"
+    NOTIFY_HELD = "held"
+    NOTIFY_EXPLAINED = "explained"
+    NOTIFY_WITHHELD = "withheld"
+    NOTIFY_STATES = [
+        (NOTIFY_SENT, "Sent"),
+        (NOTIFY_HELD, "Held"),
+        (NOTIFY_EXPLAINED, "Explained"),
+        (NOTIFY_WITHHELD, "Withheld"),
+    ]
+    notify_state = models.CharField(
+        max_length=10, choices=NOTIFY_STATES, default=NOTIFY_SENT,
+        db_default=NOTIFY_SENT,
+    )
+    notify_after = models.DateTimeField(null=True, blank=True)
+    root_cause = models.ForeignKey(
+        "RootCauseIncident", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="alerts",
+        help_text="The incident whose root device explains this alert.",
+    )
+
     class Meta:
         ordering = ["-opened_at"]
         indexes = [
             models.Index(fields=["tenant", "status"]),
             models.Index(fields=["tenant", "severity", "status"]),
             models.Index(fields=["dedup_key", "status"]),
+            # Alerts are kept: the per-day charts (dashboard, monitoring
+            # overview) read a window of them, not the whole history.
+            models.Index(fields=["tenant", "opened_at"], name="alert_tenant_opened_idx"),
+            models.Index(
+                fields=["tenant", "resolved_at"],
+                condition=models.Q(resolved_at__isnull=False),
+                name="alert_tenant_resolved_idx",
+            ),
+            # The release sweep's read: held alerts that are due.
+            models.Index(
+                fields=["notify_after"],
+                condition=models.Q(notify_state="held"),
+                name="alert_held_due_idx",
+            ),
         ]
         constraints = [
             # At most one firing alert per condition.
@@ -1764,6 +1915,69 @@ class Alert(TimestampedModel):
 
     def __str__(self) -> str:
         return f"{self.severity} {self.target_ip_id} {self.check_status} ({self.status})"
+
+
+class RootCauseIncident(TimestampedModel):
+    """One down device explaining the alerts of the devices behind it (#450).
+
+    Opened when the first alert is explained by ``device``; ``recovering``
+    once the device is no longer down, and resolved when it has stayed up
+    through the hold. At most one open or recovering incident per device.
+    The counts are refreshed by the release sweep; ``detail`` keeps the
+    explained device ids and the delivery notes."""
+
+    OPEN = "open"
+    RECOVERING = "recovering"
+    RESOLVED = "resolved"
+    STATUSES = [(OPEN, "Open"), (RECOVERING, "Recovering"), (RESOLVED, "Resolved")]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="root_cause_incidents"
+    )
+    device = models.ForeignKey(
+        "api.Device", on_delete=models.CASCADE, related_name="root_cause_incidents"
+    )
+    status = models.CharField(max_length=10, choices=STATUSES, default=OPEN)
+    opened_at = models.DateTimeField(default=timezone.now)
+    recovering_since = models.DateTimeField(null=True, blank=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    #: The "opened" message is due at ``announce_at`` (one hold after the
+    #: first explained alert, so the burst is counted) and went out at
+    #: ``announced_at``; ``recovery_announced_at`` the same for "resolved".
+    announce_at = models.DateTimeField(null=True, blank=True)
+    announced_at = models.DateTimeField(null=True, blank=True)
+    recovery_announced_at = models.DateTimeField(null=True, blank=True)
+    explained_count = models.PositiveIntegerField(default=0)
+    already_alerted_count = models.PositiveIntegerField(default=0)
+    reduced_count = models.PositiveIntegerField(default=0)
+    merged_into = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="merged",
+    )
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    acknowledged_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+",
+    )
+    ack_note = models.CharField(max_length=255, blank=True, default="")
+    detail = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-opened_at"]
+        indexes = [
+            models.Index(fields=["tenant", "status"]),
+            models.Index(fields=["tenant", "opened_at"], name="rootcause_tenant_opened_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "device"],
+                condition=models.Q(status__in=["open", "recovering"]),
+                name="uniq_live_rootcause_per_device",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"root cause {self.device_id} ({self.status})"
 
 
 class Silence(TimestampedModel):
@@ -2951,8 +3165,14 @@ class SSHHostKey(TimestampedModel):
     tenant = models.ForeignKey(
         Tenant, on_delete=models.CASCADE, related_name="ssh_host_keys"
     )
+    #: The host presenting it: a device, or (#451) a VM. Exactly one.
     device = models.ForeignKey(
-        "api.Device", on_delete=models.CASCADE, related_name="ssh_host_keys"
+        "api.Device", on_delete=models.CASCADE, related_name="ssh_host_keys",
+        null=True, blank=True,
+    )
+    virtual_machine = models.ForeignKey(
+        "api.VirtualMachine", on_delete=models.CASCADE, related_name="ssh_host_keys",
+        null=True, blank=True,
     )
     key_type = models.CharField(
         max_length=64,
@@ -2986,7 +3206,19 @@ class SSHHostKey(TimestampedModel):
             models.UniqueConstraint(
                 fields=["tenant", "device", "fingerprint_sha256"],
                 name="uniq_ssh_host_key_device_fp",
-            )
+            ),
+            models.UniqueConstraint(
+                fields=["tenant", "virtual_machine", "fingerprint_sha256"],
+                condition=models.Q(virtual_machine__isnull=False),
+                name="uniq_ssh_host_key_vm_fp",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(device__isnull=False, virtual_machine__isnull=True)
+                    | models.Q(device__isnull=True, virtual_machine__isnull=False)
+                ),
+                name="ssh_host_key_one_host",
+            ),
         ]
         indexes = [
             models.Index(fields=["tenant", "device"]),
@@ -3036,6 +3268,15 @@ class DeviceCredential(TimestampedModel):
         SSH_PASSWORD = "ssh_password", "SSH password"
         SSH_KEY = "ssh_key", "SSH key"
         HTTPS_LOGIN = "https_login", "HTTPS login"
+        #: ``DOMAIN\user`` and a password; what PRTG's WMI sensors use.
+        WINDOWS_LOGIN = "windows_login", "Windows login"
+        #: ``user@realm!tokenid`` and the token secret as the password.
+        PROXMOX = "proxmox", "Proxmox API token"
+        VMWARE = "vmware", "VMware login"
+        #: A client certificate and its private key (PEM) for WinRM over
+        #: HTTPS; discovery's third transport (#451). The secret holds
+        #: ``certificate``, ``private_key`` and an optional ``passphrase``.
+        WINRM_CERT = "winrm_cert", "WinRM certificate"
 
     class Provider(models.TextChoices):
         LOCAL = "local", "Local"
@@ -3045,8 +3286,15 @@ class DeviceCredential(TimestampedModel):
     tenant = models.ForeignKey(
         Tenant, on_delete=models.CASCADE, related_name="device_credentials"
     )
+    #: The host it logs in to: a device, or (#451 decision 6) a VM.
+    #: Exactly one of the two.
     device = models.ForeignKey(
-        "api.Device", on_delete=models.CASCADE, related_name="credentials"
+        "api.Device", on_delete=models.CASCADE, related_name="credentials",
+        null=True, blank=True,
+    )
+    virtual_machine = models.ForeignKey(
+        "api.VirtualMachine", on_delete=models.CASCADE, related_name="credentials",
+        null=True, blank=True,
     )
     name = models.CharField(max_length=120)
     kind = models.CharField(max_length=16, choices=Kind.choices)
@@ -3081,7 +3329,19 @@ class DeviceCredential(TimestampedModel):
             models.UniqueConstraint(
                 fields=["tenant", "device", "name"],
                 name="uniq_device_credential_tenant_device_name",
-            )
+            ),
+            models.UniqueConstraint(
+                fields=["tenant", "virtual_machine", "name"],
+                condition=models.Q(virtual_machine__isnull=False),
+                name="uniq_device_credential_tenant_vm_name",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(device__isnull=False, virtual_machine__isnull=True)
+                    | models.Q(device__isnull=True, virtual_machine__isnull=False)
+                ),
+                name="device_credential_one_host",
+            ),
         ]
         indexes = [models.Index(fields=["tenant", "device"])]
 
@@ -3097,7 +3357,8 @@ class DeviceCredential(TimestampedModel):
         return f"{self.MANAGED_REF_PREFIX}/{self.id}"
 
     def resolve_secret(self) -> dict:
-        """Fetch the referenced secret from the active store at use-time.
+        """Fetch the referenced secret at use-time, from the store stamped on
+        the row while it is configured, else the active one (#511).
 
         Fail-closed: raises :class:`SecretStoreDisabled` when no store is
         enabled, :class:`SecretPathError` when ``secret_path`` is malformed or
@@ -3107,21 +3368,22 @@ class DeviceCredential(TimestampedModel):
         call this - never list/detail serialization."""
         from .secret_store import (
             SecretStoreError,
+            read_external,
+            read_managed,
             require_secret_store,
-            validate_external_path,
         )
 
-        store = require_secret_store()
+        require_secret_store()
         if not self.secret_path:
             raise SecretStoreError("No secret has been stored for this credential.")
         # Managed: our own {tenant}/{ref} namespace (get), the store refusing a
         # ref that could leave it. External: the operator's own path
-        # (get_at_path), checked against every tenant's managed namespace.
+        # (get_at_path), checked against every tenant's managed namespace of
+        # each store it is read from.
         if self.secret_managed:
-            value = store.get(self.tenant_id, self.secret_path)
+            value = read_managed(self.secret_provider, self.tenant_id, self.secret_path)
         else:
-            validate_external_path(store, self.secret_path)
-            value = store.get_at_path(self.tenant_id, self.secret_path)
+            value = read_external(self.secret_provider, self.tenant_id, self.secret_path)
         if value is None:
             raise SecretStoreError(
                 f"No secret found at '{self.secret_path}' in the configured store."
@@ -3133,17 +3395,82 @@ class DeviceCredential(TimestampedModel):
         derived ref (``device-credentials/<id>``), stamping the provider. The
         ref is always re-derived here: a path on the row, however it got
         there, never decides where a managed secret is written (#315). Only
-        for managed credentials; external ones reference a path instead."""
-        from core.models import DeploymentSettings
+        for managed credentials; external ones reference a path instead. A
+        copy left in the store it was stamped with before goes (#511)."""
+        from .secret_store import write_managed
 
-        from .secret_store import require_secret_store
+        ref = self.managed_secret_ref()
+        before = self.secret_provider if self.secret_path == ref else ""
+        self.secret_provider = write_managed(before, self.tenant_id, ref, value or {})
+        self.secret_path = ref
 
-        store = require_secret_store()
-        self.secret_path = self.managed_secret_ref()
-        self.secret_provider = (
-            DeploymentSettings.load().secrets_provider or ""
-        ).strip()
-        store.put(self.tenant_id, self.secret_path, value or {})
+
+class SharedCredential(TimestampedModel):
+    """A login shared by many hosts, chosen by scope rather than attached to
+    one host - "the ops account on every Linux VM at HQ".
+
+    The secret is held exactly as a :class:`DeviceCredential`'s: only a
+    reference (``secret_provider`` + ``secret_path``) is on the row, the value
+    lives in the local ``StoredSecret`` store or Vault, and it is read only by
+    :meth:`resolve_secret` at use time. Same write-only API fields, same
+    ``reveal`` verb, same managed/external rules.
+
+    Scope: a host matches when the set is enabled, applies to its kind
+    (devices, VMs), and for every dimension that names something (roles,
+    device types, platforms, sites, tags) the host has one of the named
+    values. With every dimension empty nothing matches unless ``all_hosts``
+    is set - never implicitly. Which set wins for a host:
+    ``monitoring.credentials`` (lowest ``weight``, then the most specific
+    scope, then the name). Audited; tenant-scoped; its own RBAC type."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="shared_credentials"
+    )
+    name = models.CharField(max_length=120)
+    kind = models.CharField(max_length=16, choices=DeviceCredential.Kind.choices)
+    username = models.CharField(max_length=255, blank=True, default="")
+    port = models.PositiveIntegerField(null=True, blank=True)
+    secret_provider = models.CharField(
+        max_length=8, choices=DeviceCredential.Provider.choices, blank=True, default="")
+    secret_managed = models.BooleanField(default=True)
+    secret_path = models.CharField(max_length=200, blank=True, default="")
+    description = models.TextField(blank=True, default="")
+    enabled = models.BooleanField(default=True)
+    #: Lower is tried first.
+    weight = models.PositiveIntegerField(default=100)
+    #: A refused login may go on to the next matching credential. Off by
+    #: default: trying several passwords against one account can lock it.
+    fall_through = models.BooleanField(default=False)
+    applies_to_devices = models.BooleanField(default=True)
+    applies_to_vms = models.BooleanField(default=True)
+    #: Match every host of the kinds above. Never implied by an empty scope.
+    all_hosts = models.BooleanField(default=False)
+    roles = models.ManyToManyField("api.DeviceRole", blank=True, related_name="+")
+    device_types = models.ManyToManyField("api.DeviceType", blank=True, related_name="+")
+    platforms = models.ManyToManyField("api.Platform", blank=True, related_name="+")
+    sites = models.ManyToManyField("api.Site", blank=True, related_name="+")
+    tags = models.ManyToManyField("core.Tag", blank=True, related_name="+")
+
+    MANAGED_REF_PREFIX = "shared-credentials"
+
+    class Meta:
+        ordering = ["weight", "name"]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "name"],
+                                    name="uniq_shared_credential_tenant_name"),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+    def managed_secret_ref(self) -> str:
+        return f"{self.MANAGED_REF_PREFIX}/{self.id}"
+
+    # The secret handling is DeviceCredential's, line for line: both read
+    # only tenant_id, secret_managed, secret_path and secret_provider.
+    resolve_secret = DeviceCredential.resolve_secret
+    store_managed_secret = DeviceCredential.store_managed_secret
 
 
 class ConnectProtocol(TimestampedModel):
@@ -3371,6 +3698,9 @@ class CertificateRequest(TimestampedModel):
     # store at ``key_ref``, never on this row.
     csr_pem = models.TextField(blank=True, default="")
     key_ref = models.CharField(max_length=200, blank=True, default="")
+    #: The store the key was written to; it is read from there (#511).
+    #: Blank on keys written before 0.20: read from the active store first.
+    key_provider = models.CharField(max_length=32, blank=True, default="", db_default="")
     issued_certificate = models.ForeignKey(
         "Certificate",
         on_delete=models.SET_NULL,
@@ -3418,6 +3748,10 @@ class Issuer(TimestampedModel):
     # External Account Binding key id (public); the HMAC lives in ``secrets``.
     eab_kid = models.CharField(max_length=255, blank=True, default="")
     verify_tls = models.BooleanField(default=True)
+    # PEM of the CA certificate(s) that sign the directory's TLS certificate -
+    # a private root like step-ca's. Public, so plain text. Trusted *in
+    # addition to* the server's trust store (monitoring.acme_trust).
+    ca_certificate = models.TextField(blank=True, default="", db_default="")
 
     class DnsProvider(models.TextChoices):
         MANUAL = "", "Manual"
@@ -3439,6 +3773,8 @@ class Issuer(TimestampedModel):
     # store at ``account_ref`` (never on this row).
     account_uri = models.CharField(max_length=512, blank=True, default="")
     account_ref = models.CharField(max_length=200, blank=True, default="")
+    #: The store the account key was written to (#511); blank before 0.20.
+    account_provider = models.CharField(max_length=32, blank=True, default="", db_default="")
     secrets = EncryptedJSONField(default=dict, blank=True)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
@@ -3453,6 +3789,16 @@ class Issuer(TimestampedModel):
 
     def __str__(self) -> str:
         return f"{self.name} ({self.kind})"
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+
+        from .acme_trust import CaCertificateError, normalize
+
+        try:
+            self.ca_certificate = normalize(self.ca_certificate)
+        except CaCertificateError as exc:
+            raise ValidationError({"ca_certificate": str(exc)}) from exc
 
 
 class AcmeOrder(TimestampedModel):
@@ -3620,6 +3966,24 @@ class MaintenanceEvent(TimestampedModel):
     #: Estimated time to restore - outages only.
     etr = models.DateTimeField(null=True, blank=True)
 
+    # ── Recurrence (maintenance only). A recurring event repeats every day,
+    # or on ``recurrence_weekdays``, from ``recurrence_start_time`` for
+    # ``recurrence_duration`` minutes, in ``timezone``; ``starts_at`` and
+    # ``ends_at`` are then the span it is valid in (no end = until changed).
+    # One row, never a row per occurrence: monitoring.recurrence answers
+    # "which occurrences" for everything that reads the window.
+    RECURRENCE_CHOICES = [("", "None"), ("daily", "Daily"), ("weekly", "Weekly")]
+    recurrence = models.CharField(
+        max_length=8, choices=RECURRENCE_CHOICES, blank=True, default="", db_default="",
+    )
+    #: 0 = Monday ... 6 = Sunday.
+    recurrence_weekdays = models.JSONField(default=list, blank=True, db_default=[])
+    recurrence_start_time = models.TimeField(null=True, blank=True)
+    #: Minutes.
+    recurrence_duration = models.PositiveIntegerField(null=True, blank=True)
+    #: IANA zone the start time is read in.
+    timezone = models.CharField(max_length=64, blank=True, default="", db_default="")
+
     #: The suppression this event drives while its window is open.
     silence = models.OneToOneField(
         Silence,
@@ -3663,7 +4027,39 @@ class MaintenanceEvent(TimestampedModel):
     def is_open(self) -> bool:
         return not self.status.is_closed
 
-    def sync_silence(self) -> None:
+    @property
+    def rule(self):
+        """The recurrence, or None for a one-off window."""
+        from .recurrence import Recurrence
+
+        return Recurrence.of(self)
+
+    def window_at(self, now=None):
+        """``(start, end)`` of the silence this event wants now: the window
+        itself, or for a recurring event the occurrence open now or next
+        (None once it has run out)."""
+        from datetime import timedelta
+
+        now = now or timezone.now()
+        rule = self.rule
+        if rule is not None:
+            return rule.next_window(now)
+        # An open-ended outage still needs a bounded silence row (ends_at is
+        # NOT NULL by design); ETR when known, else a rolling day that each
+        # resync pushes forward while the outage stays open.
+        return self.starts_at, self.ends_at or self.etr or (now + timedelta(days=1))
+
+    def occurrences(self, start, end) -> list:
+        """The event's windows overlapping ``[start, end)``: its occurrences,
+        or the one window. An open-ended outage runs to ``end``."""
+        rule = self.rule
+        if rule is not None:
+            return rule.between(start, end)
+        if self.starts_at >= end or (self.ends_at is not None and self.ends_at <= start):
+            return []
+        return [(self.starts_at, self.ends_at or end)]
+
+    def sync_silence(self, now=None) -> None:
         """Create, update or retire the Silence this event drives.
 
         The silence mirrors the event's window and matches the devices its
@@ -3684,7 +4080,8 @@ class MaintenanceEvent(TimestampedModel):
             and bool(device_ids)
             and self.starts_at is not None
         )
-        if not wants:
+        window = self.window_at(now) if wants else None
+        if window is None:
             if self.silence_id:
                 silence, self.silence = self.silence, None
                 type(self).objects.filter(pk=self.pk).update(silence=None)
@@ -3692,23 +4089,21 @@ class MaintenanceEvent(TimestampedModel):
             _window_changed(self)
             return
 
-        from datetime import timedelta
-
-        # An open-ended outage still needs a bounded silence row (ends_at is
-        # NOT NULL by design); ETR when known, else a rolling day that each
-        # resync pushes forward while the outage stays open.
-        ends = self.ends_at or self.etr or (timezone.now() + timedelta(days=1))
+        # A recurring event's silence is its current or next occurrence, moved
+        # on by the alert-maintenance tick once that one ends.
+        starts, ends = window
         label = f"{self.get_kind_display()}: {self.name}"
         if self.silence_id:
             Silence.objects.filter(pk=self.silence_id).update(
-                reason=label[:255], starts_at=self.starts_at, ends_at=ends
+                reason=label[:255], starts_at=starts, ends_at=ends
             )
             silence = self.silence
+            silence.starts_at, silence.ends_at = starts, ends
         else:
             silence = Silence.objects.create(
                 tenant=self.tenant,
                 reason=label[:255],
-                starts_at=self.starts_at,
+                starts_at=starts,
                 ends_at=ends,
                 created_by=self.created_by,
             )
@@ -3906,6 +4301,12 @@ class SlaAgreement(TimestampedModel):
     effective_from = models.DateField(null=True, blank=True)
     #: The revision now in force; bumped when a RULE_FIELDS value changes.
     revision = models.PositiveIntegerField(default=1)
+    #: The tier it was made from; syncing copies the template's rules in as a
+    #: new revision (monitoring.sla_template).
+    template = models.ForeignKey(
+        "monitoring.SlaTemplate", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="agreements",
+    )
 
     # ── Alerts and reports ──
     #: Where the agreement's alerts go: at risk, breached, coverage low, a
@@ -4158,3 +4559,178 @@ class SlaPeriodResult(models.Model):
                 fields=["agreement", "period_key"], name="uniq_sla_period_result"
             ),
         ]
+
+
+# ─── SLA incident follow-up (0.18) ─────────────────────────────────────────
+# An incident is a run of down time in a stored period (SlaPeriodResult.
+# incidents); follow-up is what people add to it afterwards. None of it
+# changes a figure: a disputed incident still counts until an exclusion says
+# otherwise. docs/features/sla.md#incident-follow-up.
+
+
+class SlaIncidentCause(TimestampedModel):
+    """One entry of a tenant's cause catalog. Starts empty; the docs suggest
+    entries, nothing is seeded."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="sla_causes")
+    name = models.CharField(max_length=100)
+    description = models.TextField(blank=True, default="")
+    color = models.CharField(max_length=7, blank=True, default="")
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "name"], name="uniq_sla_cause_name"),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class SlaIncidentFollowUp(TimestampedModel):
+    """Cause, ticket, note and dispute for one incident, keyed by the unit it
+    happened to and when it started."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="+")
+    agreement = models.ForeignKey(
+        SlaAgreement, on_delete=models.CASCADE, related_name="incident_follow_ups"
+    )
+    #: The incident's unit key and start, as stored in the period's incidents.
+    unit = models.CharField(max_length=200)
+    started_at = models.DateTimeField()
+    cause = models.ForeignKey(
+        SlaIncidentCause, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="follow_ups",
+    )
+    ticket_url = models.URLField(max_length=500, blank=True, default="")
+    note = models.TextField(blank=True, default="")
+    disputed = models.BooleanField(default=False)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["agreement", "-started_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["agreement", "unit", "started_at"], name="uniq_sla_incident_follow_up"
+            ),
+        ]
+
+
+# ─── SLA scheduled reports (0.18) ──────────────────────────────────────────
+
+
+class SlaReportSchedule(TimestampedModel):
+    """A report emailed weekly or monthly: one agreement's, or - with no
+    agreement - the overview of every agreement. Sent by the SLA timer
+    (monitoring.sla_schedule); a failed send is tried again on the next run."""
+
+    FREQUENCIES = [("weekly", "Weekly"), ("monthly", "Monthly")]
+    PERIODS = [("current", "This period"), ("previous", "Last period")]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="+")
+    #: Null: the overview report across the tenant's agreements.
+    agreement = models.ForeignKey(
+        SlaAgreement, on_delete=models.CASCADE, null=True, blank=True,
+        related_name="report_schedules",
+    )
+    frequency = models.CharField(max_length=8, choices=FREQUENCIES, default="monthly")
+    #: Weekly: 0 = Monday. Monthly: the day of the month, 1-28.
+    weekday = models.PositiveSmallIntegerField(
+        default=0, validators=[MaxValueValidator(6)])
+    day_of_month = models.PositiveSmallIntegerField(
+        default=1, validators=[MinValueValidator(1), MaxValueValidator(28)])
+    #: Local hour (the agreement's timezone; the tenant's for the overview).
+    hour = models.PositiveSmallIntegerField(default=7, validators=[MaxValueValidator(23)])
+    #: Which period the report is for.
+    period = models.CharField(max_length=8, choices=PERIODS, default="previous")
+    recipients = models.JSONField(default=list, blank=True)
+    report_format = models.CharField(
+        max_length=4, default="pdf",
+        choices=[("pdf", "PDF"), ("csv", "CSV"), ("both", "PDF and CSV")],
+    )
+    enabled = models.BooleanField(default=True)
+    #: The last successful send; the next one is due at the first slot after it.
+    report_sent_at = models.DateTimeField(null=True, blank=True)
+    #: The last failure, cleared by a successful send.
+    last_error = models.TextField(blank=True, default="", editable=False)
+    last_attempt_at = models.DateTimeField(null=True, blank=True, editable=False)
+    failures = models.PositiveIntegerField(default=0, editable=False)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["agreement", "frequency", "created_at"]
+
+
+# ─── SLA templates (0.18) ──────────────────────────────────────────────────
+
+
+class SlaTemplate(TimestampedModel):
+    """A tier such as Gold, Silver or Bronze: the target, hours, counting
+    rules, objectives and credit tiers an agreement can be created from and
+    re-synced with. Syncing writes a new revision on the agreement, so closed
+    and frozen periods keep the rules they ran under. None are seeded."""
+
+    #: Agreement fields a template holds - the rules, less "counts from".
+    FIELDS = (
+        "target_pct", "warning_pct", "period", "timezone", "service_hours",
+        "holiday_calendar_id", "count_degraded_as", "count_stale_as",
+        "count_unknown_as", "exclude_maintenance", "min_outage_seconds",
+        "aggregation", "objectives", "objectives_in_state",
+        "credit_tiers", "period_fee", "currency",
+    )
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="sla_templates")
+    name = models.CharField(max_length=150)
+    description = models.TextField(blank=True, default="")
+    target_pct = models.DecimalField(max_digits=6, decimal_places=3)
+    warning_pct = models.DecimalField(max_digits=6, decimal_places=3, null=True, blank=True)
+    period = models.CharField(max_length=12, choices=SlaPeriod.choices, default=SlaPeriod.MONTH)
+    timezone = models.CharField(max_length=64, blank=True, default="")
+    service_hours = models.JSONField(default=dict, blank=True)
+    holiday_calendar = models.ForeignKey(
+        HolidayCalendar, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="sla_templates",
+    )
+    count_degraded_as = models.CharField(
+        max_length=10, default="up", choices=[("up", "Up"), ("down", "Down")]
+    )
+    count_stale_as = models.CharField(
+        max_length=10, default="unmeasured",
+        choices=[("unmeasured", "Not measured"), ("down", "Down")],
+    )
+    count_unknown_as = models.CharField(
+        max_length=10, default="unmeasured",
+        choices=[("unmeasured", "Not measured"), ("down", "Down")],
+    )
+    exclude_maintenance = models.BooleanField(default=True)
+    min_outage_seconds = models.PositiveIntegerField(default=0)
+    aggregation = models.CharField(
+        max_length=10, choices=SlaAgreement.AGGREGATION_CHOICES, default="mean")
+    objectives = models.JSONField(default=list, blank=True)
+    objectives_in_state = models.BooleanField(default=False)
+    credit_tiers = models.JSONField(default=list, blank=True)
+    period_fee = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    currency = models.CharField(max_length=3, blank=True, default="")
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "name"], name="uniq_sla_template_name"),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+    def values(self) -> dict:
+        """``{agreement field: value}`` as the template sets them."""
+        return {f: getattr(self, f) for f in self.FIELDS}

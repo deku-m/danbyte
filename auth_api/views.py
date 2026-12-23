@@ -15,6 +15,7 @@ from django.db.models import Q
 from django.http import HttpResponseBadRequest, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
@@ -28,7 +29,11 @@ def login_view(request):
     form = LoginForm(request, data=request.POST or None)
     if request.method == "POST" and form.is_valid():
         auth_login(request, form.get_user())
-        next_url = request.GET.get("next") or reverse("api:prefixes")
+        next_url = request.GET.get("next") or ""
+        if not url_has_allowed_host_and_scheme(
+            next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()
+        ):
+            next_url = reverse("api:prefixes")
         return redirect(next_url)
     return render(request, "auth/login.html", {"form": form})
 
@@ -161,6 +166,8 @@ def me_json(request):
     an anonymous visitor - the React login page calls this on mount, so the
     follow-up ``POST /api/auth/login/`` has a token to send.
     """
+    from .password_api import password_source, reset_available
+
     user = request.user
     if not user.is_authenticated:
         # Branding rides on the anonymous answer - the login page shows the
@@ -173,22 +180,21 @@ def me_json(request):
             "is_authenticated": False,
             "perms": [],
             "deployment_name": ds.deployment_name,
-            "favicon_url": (
-                request.build_absolute_uri(ds.favicon.url)
-                if ds.favicon else None
-            ),
-            "login_logo_url": (
-                request.build_absolute_uri(ds.login_logo.url)
-                if ds.login_logo else None
-            ),
+            # Same-origin paths: an absolute URL built from the request
+            # loses a non-443 port behind nginx (#557).
+            "favicon_url": ds.favicon.url if ds.favicon else None,
+            "login_logo_url": ds.login_logo.url if ds.login_logo else None,
             # The login page needs this before anyone signs in; it reveals
             # only "this install prefers SSO", which the provider list at
             # /api/auth/sso/providers/ says anyway.
             "hide_local_login": ds.hide_local_login,
+            # Whether the login page offers "Forgot password?" (#492).
+            "password_reset_available": reset_available(),
         })
 
     from api.views import _get_active_tenant
     from core.effective_settings import (
+        capacity_thresholds,
         effective_separation,
         effective_sharing,
         effective_ui,
@@ -238,6 +244,8 @@ def me_json(request):
         "can_manage_users": can_manage_users,
         "can_manage_deployment": can_manage_deployment(user),
         "can_grant_superuser": can_grant_superuser(user),
+        # Where the password lives; only "local" may change it here (#492).
+        "password_source": password_source(user),
         "mfa": {
             "require_mfa": bool(profile and profile.require_mfa),
             "totp_confirmed": bool(profile and profile.mfa_totp_confirmed),
@@ -247,14 +255,10 @@ def me_json(request):
         "deployment_name": ds.deployment_name,
         # Custom browser-tab icon (Admin → Identity); null = the Danbyte
         # default. The SPA swaps the <link rel=icon> href to this at runtime.
-        "favicon_url": (
-            request.build_absolute_uri(ds.favicon.url) if ds.favicon else None
-        ),
+        # A same-origin path, so it works on any port (#557).
+        "favicon_url": ds.favicon.url if ds.favicon else None,
         # Custom login-page logo; null = the bundled Danbyte logo.
-        "login_logo_url": (
-            request.build_absolute_uri(ds.login_logo.url)
-            if ds.login_logo else None
-        ),
+        "login_logo_url": ds.login_logo.url if ds.login_logo else None,
         # Whether the SPA should surface per-tenant human-readable numbers (numid).
         "human_ids_enabled": ui.human_ids_enabled,
         # Faceplates light up ports that are only marked connected.
@@ -277,6 +281,9 @@ def me_json(request):
             .values_list("onboarding_dismissed", flat=True)
             .first()
         ),
+        # First-time setup (core/setup.py): whether a deployment admin has
+        # completed or skipped the wizard on this install.
+        "setup_completed": ds.setup_completed_at is not None,
         # Sharing & delegation feature flags for the SPA (per-tenant effective).
         "site_delegation_enabled": delegation_on,
         "can_delegate_sites": can_delegate_sites,
@@ -294,6 +301,9 @@ def me_json(request):
         # Resolved date/time display settings (user override → tenant default
         # → deployment default) - the SPA's single read point for formatting.
         "datetime": datetime_prefs(user, tenant),
+        # Rack capacity levels (tenant setting): percentages above which
+        # space, power and port fill turn amber and red.
+        "capacity_thresholds": capacity_thresholds(tenant),
         "active_tenant": (
             {"id": str(tenant.id), "name": tenant.name, "slug": tenant.slug}
             if tenant is not None else None
@@ -341,6 +351,25 @@ def me_prefs(request):
                     {"error": f"'{tz}' is not a valid IANA timezone."}, status=400
                 )
             body["timezone"] = canonical
+        if "map_label_language" in body:
+            from core.models import DeploymentSettings
+
+            allowed = {"auto"} | {k for k, _ in DeploymentSettings.MAP_LABEL_CHOICES}
+            if body["map_label_language"] not in allowed:
+                return JsonResponse(
+                    {"error": "map_label_language must be one of: "
+                     + ", ".join(sorted(allowed))},
+                    status=400,
+                )
+        # The sidebar layout is a structured value - store only its cleaned
+        # form (#285). None resets it to the tenant default.
+        if body.get("sidebar") is not None:
+            from .sidebar_prefs import clean_layout
+
+            try:
+                body["sidebar"] = clean_layout(body["sidebar"])
+            except ValueError as e:
+                return JsonResponse({"error": str(e)}, status=400)
         for k, v in body.items():
             user_prefs.set_user(request.user, k, v)
 

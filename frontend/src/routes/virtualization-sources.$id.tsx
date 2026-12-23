@@ -2,7 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router"
 import { useCallback, useMemo, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
-import { Copy, Pencil, Plug, RefreshCw } from "lucide-react"
+import { Copy, Plug, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 
 import {
@@ -13,6 +13,7 @@ import {
   type VirtualMachine,
   type VirtualizationSource,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { apiErrorToast } from "@/lib/api-toast"
 import { useMe } from "@/lib/use-me"
 import { Badge } from "@/components/ui/badge"
@@ -23,15 +24,17 @@ import { copyWithToast } from "@/lib/clipboard"
 import { RowActions } from "@/components/row-actions"
 import { buildDeviceColumns } from "@/components/columns/device-columns"
 import { buildVmColumns } from "@/components/columns/vm-columns"
-import { FormSelect, FormText } from "@/components/forms"
+import { FormSelect, FormText, FormCombobox } from "@/components/forms"
 import { InfoTip } from "@/components/ui/info-tip"
 import { KvCard, dash, type KvRow } from "@/components/kv-card"
 import { QueryError } from "@/components/query-error"
 import { TimeCell } from "@/components/cells/time-ago"
 import { SyncStatusBadge } from "@/components/integrations/sync-status-badge"
+import { EditButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { VirtChangesPanel } from "@/components/integrations/virt-changes-dialog"
+import { NetworkPlanPanel } from "@/components/integrations/network-plan-panel"
 import { SourceDialog } from "./virtualization-sources.index"
 
 export const Route = createFileRoute("/virtualization-sources/$id")({
@@ -89,7 +92,14 @@ function ApiVersion({ source }: { source: VirtualizationSource }) {
 function SourceDetailPage() {
   const { id } = Route.useParams()
   const [tab, setTab] = useUrlTab<
-    "overview" | "review" | "vms" | "hosts" | "placement" | "skipped" | "log"
+    | "overview"
+    | "review"
+    | "vms"
+    | "hosts"
+    | "plan"
+    | "placement"
+    | "skipped"
+    | "log"
   >("overview")
 
   const query = useQuery({
@@ -100,9 +110,7 @@ function SourceDetailPage() {
   const ruleCount = useQuery({
     queryKey: ["virt-placement-rules", id],
     queryFn: () =>
-      api<Paginated<VirtPlacementRule>>(
-        `/api/virt-placement-rules/?source=${id}`
-      ),
+      apiAll<VirtPlacementRule>(`/api/virt-placement-rules/?source=${id}`),
   })
   const vms = useQuery({
     queryKey: ["source-vms", id],
@@ -178,9 +186,7 @@ function SourceDetailPage() {
       const name = [r.product, r.version].filter(Boolean).join(" ")
       // Cloud Director exposes no hypervisor hosts to an org account, so a
       // "0/0 nodes online" line would report a problem that is not one.
-      const parts = r.nodes
-        ? [`${r.online_nodes}/${r.nodes} nodes online`]
-        : []
+      const parts = r.nodes ? [`${r.online_nodes}/${r.nodes} nodes online`] : []
       if (r.vms !== undefined) parts.push(`${r.vms} VMs`)
       const summary = parts.length ? `, ${parts.join(", ")}` : ""
       toast.success(`Connected - ${name}${summary}`, {
@@ -237,13 +243,29 @@ function SourceDetailPage() {
   const imports: KvRow[] = [
     ...(cloudDirector
       ? []
-      : [
-          { label: "Disks", value: source.sync_disks ? "Yes" : "No" },
-        ]),
+      : [{ label: "Disks", value: source.sync_disks ? "Yes" : "No" }]),
     {
       label: "Switches & networks",
       value: source.sync_networks ? "Yes" : "No",
     },
+    ...(source.kind === "proxmox"
+      ? [
+          {
+            label: "Cables from VNets",
+            value: source.cables_from_vnets ? "Yes" : "No",
+          },
+          { label: "VNet zone", value: source.vnet_zone || dash },
+          {
+            label: "VNet names",
+            value: source.vnet_name_pattern ? (
+              <span className="font-mono">{source.vnet_name_pattern}</span>
+            ) : (
+              dash
+            ),
+          },
+          { label: "VNet tags", value: source.vnet_tag_range || dash },
+        ]
+      : []),
     ...(cloudDirector
       ? []
       : [
@@ -253,12 +275,18 @@ function SourceDetailPage() {
           },
         ]),
     { label: "Platforms", value: source.sync_platforms ? "Yes" : "No" },
+    {
+      label: "VM groups",
+      value: source.sync_vm_groups
+        ? cloudDirector
+          ? "vApps"
+          : source.kind === "vcenter"
+            ? "Folders"
+            : "Pools"
+        : "No",
+    },
     ...(cloudDirector
       ? [
-          {
-            label: "VM groups",
-            value: source.sync_vm_groups ? "vApps" : "No",
-          },
           {
             label: "External addresses",
             value: source.sync_nat ? "As NAT rules" : "No",
@@ -300,17 +328,13 @@ function SourceDetailPage() {
       backTo="/virtualization-sources"
       backLabel="Virtualization sources"
       title={source.name}
+      edit={
+        canDo("virtualizationsource", "change") && (
+          <EditButton onClick={() => setEditing(true)} />
+        )
+      }
       actions={
         <>
-          {canDo("virtualizationsource", "change") && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setEditing(true)}
-            >
-              <Pencil className="h-3.5 w-3.5" /> Edit
-            </Button>
-          )}
           <Button
             variant="outline"
             size="sm"
@@ -355,6 +379,9 @@ function SourceDetailPage() {
         },
         { value: "vms", label: "Virtual machines", count: vmCount },
         { value: "hosts", label: "Hosts", count: hostCount },
+        ...(source.kind === "proxmox"
+          ? [{ value: "plan", label: "Network plan" }]
+          : []),
         {
           value: "placement",
           label: "Placement",
@@ -390,6 +417,12 @@ function SourceDetailPage() {
       <DetailTab value="hosts">
         <SourceHosts sourceId={id} />
       </DetailTab>
+
+      {source.kind === "proxmox" && (
+        <DetailTab value="plan">
+          <NetworkPlanPanel source={source} />
+        </DetailTab>
+      )}
 
       <DetailTab value="placement">
         <PlacementRules source={source} />
@@ -446,7 +479,6 @@ function SourceVms({ sourceId }: { sourceId: string }) {
   )
   if (query.isError) return <QueryError error={query.error} />
   const rows = query.data?.results ?? []
-  const total = query.data?.count ?? 0
   if (!query.isLoading && rows.length === 0)
     return (
       <EmptyState title="No virtual machines yet.">
@@ -454,22 +486,20 @@ function SourceVms({ sourceId }: { sourceId: string }) {
         wait in the review inbox until you accept them.
       </EmptyState>
     )
+  // `total` makes the table say when the list is capped - never let a cap
+  // look like the whole truth, and a search box say it covers only the first
+  // page.
   return (
-    <div className="space-y-2">
-      <DataTable
-        data={rows}
-        columns={columns}
-        tableId="source-vms"
-        flexColumn="name"
-        embedded
-      />
-      {total > rows.length && (
-        // Never let a cap look like the whole truth.
-        <p className="text-xs text-muted-foreground">
-          Showing the first {rows.length} of {total}.
-        </p>
-      )}
-    </div>
+    <DataTable
+      data={rows}
+      total={query.data?.count}
+      columns={columns}
+      tableId="source-vms"
+      flexColumn="name"
+      embedded
+      searchable
+      searchPlaceholder="Search virtual machines…"
+    />
   )
 }
 
@@ -518,10 +548,13 @@ function SourceHosts({ sourceId }: { sourceId: string }) {
   return (
     <DataTable
       data={rows}
+      total={query.data?.count}
       columns={columns}
       tableId="source-hosts"
       flexColumn="name"
       embedded
+      searchable
+      searchPlaceholder="Search hosts…"
     />
   )
 }
@@ -617,6 +650,8 @@ function SyncLogTable({ text }: { text: string }) {
       data={rows}
       tableId="virt-sync-log"
       flexColumn="message"
+      searchable
+      searchPlaceholder="Search log…"
     />
   )
 }
@@ -688,14 +723,13 @@ function PlacementRules({ source }: { source: VirtualizationSource }) {
   const rules = useQuery({
     queryKey: ["virt-placement-rules", source.id],
     queryFn: () =>
-      api<Paginated<VirtPlacementRule>>(
+      apiAll<VirtPlacementRule>(
         `/api/virt-placement-rules/?source=${source.id}`
       ),
   })
   const sites = useQuery({
     queryKey: ["sites-picker"],
-    queryFn: () =>
-      api<Paginated<{ id: string; name: string }>>("/api/sites/?picker=1"),
+    queryFn: () => apiAll<{ id: string; name: string }>("/api/sites/?picker=1"),
     staleTime: 5 * 60_000,
   })
   // Only locations inside the chosen site can be used - one outside it would
@@ -895,7 +929,7 @@ function PlacementRules({ source }: { source: VirtualizationSource }) {
                   : undefined
               }
             />
-            <FormSelect
+            <FormCombobox
               label="Site"
               value={siteId}
               onChange={(v) => {
@@ -907,8 +941,10 @@ function PlacementRules({ source }: { source: VirtualizationSource }) {
                 value: s.id,
                 label: s.name,
               }))}
+              searchPlaceholder="Search sites…"
+              emptyText="No sites."
             />
-            <FormSelect
+            <FormCombobox
               label="Location"
               info="Optional. Only locations inside the site above are offered - a location elsewhere would place the machine where it isn't."
               value={locationId}
@@ -919,6 +955,8 @@ function PlacementRules({ source }: { source: VirtualizationSource }) {
                 value: l.id,
                 label: l.name,
               }))}
+              searchPlaceholder="Search locations…"
+              emptyText="No locations."
             />
             <FormText
               label="Weight"

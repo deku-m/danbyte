@@ -1,7 +1,7 @@
-import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
+import { createFileRoute, useNavigate } from "@tanstack/react-router"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { ArrowRightLeft, Pencil, Trash2 } from "lucide-react"
+import { ArrowRightLeft } from "lucide-react"
 import { useCallback, useState } from "react"
 import { toast } from "sonner"
 
@@ -9,12 +9,14 @@ import { api, type Tenant, type TenantPicker } from "@/lib/api"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { ColorBadge } from "@/components/cells/color-badge"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { QueryError } from "@/components/query-error"
 import { TenantDeleteDialog } from "@/components/tenant-delete-dialog"
 import { KvCard, type KvRow } from "@/components/kv-card"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
+import { ObjectDocuments } from "@/components/object-documents"
 import { useMe } from "@/lib/use-me"
 import { apiErrorToast } from "@/lib/api-toast"
 
@@ -41,9 +43,9 @@ function TenantDetail() {
 }
 
 function TenantDetailBody({ tenant: t }: { tenant: Tenant }) {
-  const [tab, setTab] = useUrlTab<"overview" | "journal" | "history">(
-    "overview"
-  )
+  const [tab, setTab] = useUrlTab<
+    "overview" | "documents" | "journal" | "history"
+  >("overview")
   const nav = useNavigate()
   const [deleting, setDeleting] = useState<Tenant | null>(null)
   const qc = useQueryClient()
@@ -81,6 +83,11 @@ function TenantDetailBody({ tenant: t }: { tenant: Tenant }) {
       backLabel="Tenants"
       title={t.name}
       presence={{ type: "tenant", id: t.id }}
+      edit={
+        canDo("tenant", "change") && (
+          <EditButton to="/tenants/$id/edit" params={{ id: t.id }} />
+        )
+      }
       actions={
         <>
           {!isActive && t.is_active && (
@@ -95,24 +102,10 @@ function TenantDetailBody({ tenant: t }: { tenant: Tenant }) {
                 : "Switch to this tenant"}
             </Button>
           )}
-          {canDo("tenant", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/tenants/$id/edit" params={{ id: t.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("tenant", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={openDelete}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
         </>
+      }
+      remove={
+        canDo("tenant", "delete") && <DeleteButton onClick={openDelete} />
       }
       hero={
         <>
@@ -145,6 +138,7 @@ function TenantDetailBody({ tenant: t }: { tenant: Tenant }) {
       }
       tabs={[
         { value: "overview", label: "Overview" },
+        { value: "documents", label: "Documents", count: t.document_count },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -153,6 +147,9 @@ function TenantDetailBody({ tenant: t }: { tenant: Tenant }) {
     >
       <DetailTab value="overview">
         <TenantOverview tenant={t} />
+      </DetailTab>
+      <DetailTab value="documents">
+        <ObjectDocuments objectType="core.tenant" objectId={t.id} />
       </DetailTab>
       <DetailTab value="journal">
         <JournalPanel objectType="core.tenant" objectId={t.id} />

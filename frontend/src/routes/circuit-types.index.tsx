@@ -5,16 +5,18 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type CircuitType, type Paginated } from "@/lib/api"
+import { type CircuitType } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { SafeBulkDeleteBar } from "@/components/safe-bulk-delete-bar"
 import { numidColumn } from "@/components/cells/numid"
 import { RowActions } from "@/components/row-actions"
 import { useMe } from "@/lib/use-me"
 import { CircuitTypeDeleteDialog } from "@/components/circuit-type-delete-dialog"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/circuit-types/")({
   component: CircuitTypesPage,
@@ -25,13 +27,13 @@ function CircuitTypesPage() {
   const canAdd = canDo("circuittype", "add")
   const canEdit = canDo("circuittype", "change")
   const canDelete = canDo("circuittype", "delete")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<CircuitType | null>(null)
   const [selectedRows, setSelectedRows] = useState<CircuitType[]>([])
 
   const query = useQuery({
     queryKey: ["circuit-types"],
-    queryFn: () => api<Paginated<CircuitType>>("/api/circuit-types/"),
+    queryFn: () => apiAll<CircuitType>("/api/circuit-types/"),
   })
 
   const allRows = query.data?.results ?? []
@@ -116,7 +118,7 @@ function CircuitTypesPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -128,14 +130,16 @@ function CircuitTypesPage() {
         filters: { snapshot, restore, activeCount },
       }}
       search={{ value: q, onChange: setQ, placeholder: "Filter types…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/circuit-types/new">Add type</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="circuittype" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/circuit-types/new">Add type</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

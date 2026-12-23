@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { cn } from "@/lib/utils"
 import { Link } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
+import { Maximize2 } from "lucide-react"
 
 import {
   api,
@@ -9,19 +10,27 @@ import {
   type CustomField,
   type Device,
   type Interface,
-  type Paginated,
   type FloorPlanLiveState,
   type FloorPlanTile,
   type FloorTileRackState,
   type Rack,
   type ImagePorts,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { cabinetState } from "@/components/floorplan/cabinet-tile"
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { Badge } from "@/components/ui/badge"
 import { StatusBadge } from "@/components/status-badge"
 import { CheckStatusBadge } from "@/components/monitoring/status-badge"
 import { Loading } from "@/components/loading"
+import { Button } from "@/components/ui/button"
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { IconTip } from "@/components/icon-tip"
 import { ColorBadge } from "@/components/cells/color-badge"
 import { TagList } from "@/components/cells/tag-list"
 import {
@@ -31,11 +40,17 @@ import {
 import { tileName } from "@/components/floorplan/floor-canvas"
 import { CapacityBar } from "@/components/cells/capacity-bar"
 import { PortsFigure } from "@/components/cells/ports-figure"
-import { PowerFigure } from "@/components/cells/power-figure"
+import { CoolingFigure, PowerFigure } from "@/components/cells/power-figure"
 import { FaceplateView } from "@/components/device-faceplate"
 import type { FaceplateSide } from "@/lib/faceplate-layout"
 import { useDateFormat } from "@/lib/datetime"
-import { capacityRatio, hasPowerData } from "@/lib/rack-capacity"
+import {
+  capacityRatio,
+  formatWatts,
+  hasCoolingData,
+  hasPowerData,
+} from "@/lib/rack-capacity"
+import { shownLink } from "./shown-link"
 
 type LiveTile = FloorPlanLiveState["tiles"][string]
 
@@ -43,12 +58,26 @@ type LiveTile = FloorPlanLiveState["tiles"][string]
  * shape (role/status/description/tags/custom_fields) that the linked_* fields
  * work for all three; the ones only some of them have simply render null on
  * the others. */
-export type LinkedDetail = Partial<Rack> & Partial<Device>
+export type LinkedDetail = Partial<Rack> &
+  Partial<Device> &
+  // A linked cooling source's load and kind (#434), from its detail.
+  Partial<{
+    capacity: { available_w: number; heat_allocated_w: number }
+    type_display: string
+  }>
 
 /** Which link kinds carry enough detail to be worth fetching. */
 /** A field's `render` is called as a plain function, so it cannot hold a
  * hook - the timestamp gets its own component to read the viewer's timezone
  * from. */
+/** A plan position or size in cells: a free plan stores fractions, so at
+ * most two decimals, trailing zeros dropped. */
+export function formatCells(v: number): string {
+  if (!Number.isFinite(v)) return "—"
+  const r = Math.round(v * 100) / 100
+  return String(Object.is(r, -0) ? 0 : r)
+}
+
 function Stamp({ iso }: { iso: string }) {
   const { formatDateTime } = useDateFormat()
   return <span className="num text-[11px]">{formatDateTime(iso)}</span>
@@ -58,6 +87,7 @@ const DETAIL_ENDPOINT: Record<string, string> = {
   rack: "/api/racks",
   cabinet: "/api/cabinets",
   device: "/api/devices",
+  coolingsource: "/api/cooling-sources",
 }
 
 /** Which custom-field model a link kind maps to, for formatting cf_* values. */
@@ -65,6 +95,7 @@ const CF_MODEL: Record<string, string> = {
   rack: "rack",
   cabinet: "cabinet",
   device: "device",
+  coolingsource: "coolingsource",
 }
 
 /** Tile status → semantic badge tone. A tile's status is a plain string union
@@ -116,17 +147,20 @@ function TileFaceplate({
   deviceId,
   deviceTypeId,
   deviceImagePorts,
+  deviceName,
 }: {
   deviceId: string
   deviceTypeId: string
+  /** The large view's title. */
+  deviceName?: string
   /** The device's own photo-port override, when it has one. */
   deviceImagePorts?: ImagePorts | null
 }) {
   const [side, setSide] = useState<FaceplateSide>("front")
+  const [large, setLarge] = useState(false)
   const ifaces = useQuery({
     queryKey: ["device-interfaces", deviceId],
-    queryFn: () =>
-      api<Paginated<Interface>>(`/api/devices/${deviceId}/interfaces/`),
+    queryFn: () => apiAll<Interface>(`/api/devices/${deviceId}/interfaces/`),
     staleTime: 60_000,
   })
   const dt = useQuery({
@@ -147,45 +181,76 @@ function TileFaceplate({
   const doc = deviceImagePorts ?? dt.data?.image_ports
   const mapped = (doc?.[side].length ?? 0) > 0
   const photo = side === "front" ? dt.data?.front_image : dt.data?.rear_image
+  // The same face at two sizes: fitted to the popover, and to the screen.
+  const face = (big: boolean) =>
+    !mapped && photo ? (
+      <img
+        src={photo}
+        alt={`${side} of the device`}
+        className={cn(
+          "mx-auto block h-auto w-auto max-w-full select-none",
+          big ? "max-h-[75dvh]" : "max-h-56 cursor-zoom-in"
+        )}
+        draggable={false}
+        onClick={big ? undefined : () => setLarge(true)}
+      />
+    ) : (
+      <FaceplateView
+        deviceId={deviceId}
+        deviceTypeId={deviceTypeId}
+        interfaces={ifaces.data?.results ?? []}
+        side={side}
+        fit="container"
+        photoMaxHeight={big ? "75dvh" : "14rem"}
+        menus={false}
+      />
+    )
+  const sides = hasRear && (
+    <span className="flex items-center gap-0.5 rounded-md border border-border p-0.5">
+      {(["front", "rear"] as const).map((sd) => (
+        <button
+          key={sd}
+          type="button"
+          className={
+            "rounded px-1.5 py-0.5 text-[10px] capitalize " +
+            (side === sd
+              ? "bg-muted font-medium text-foreground"
+              : "text-muted-foreground hover:text-foreground")
+          }
+          onClick={() => setSide(sd)}
+        >
+          {sd}
+        </button>
+      ))}
+    </span>
+  )
   return (
     <div className="grid gap-1">
       <div className="overflow-hidden rounded-md border border-border">
-        {!mapped && photo ? (
-          <img
-            src={photo}
-            alt={`${side} of the device`}
-            className="mx-auto block h-auto max-h-56 w-auto max-w-full select-none"
-            draggable={false}
-          />
-        ) : (
-          <FaceplateView
-            deviceId={deviceId}
-            deviceTypeId={deviceTypeId}
-            interfaces={ifaces.data?.results ?? []}
-            side={side}
-            fit="container"
-          />
-        )}
+        {face(false)}
       </div>
-      {hasRear && (
-        <span className="flex items-center gap-0.5 justify-self-end rounded-md border border-border p-0.5">
-          {(["front", "rear"] as const).map((sd) => (
-            <button
-              key={sd}
-              type="button"
-              className={
-                "rounded px-1.5 py-0.5 text-[10px] capitalize " +
-                (side === sd
-                  ? "bg-muted font-medium text-foreground"
-                  : "text-muted-foreground hover:text-foreground")
-              }
-              onClick={() => setSide(sd)}
-            >
-              {sd}
-            </button>
-          ))}
-        </span>
-      )}
+      <div className="flex items-center justify-end gap-1">
+        {sides}
+        <IconTip label="View larger">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            onClick={() => setLarge(true)}
+          >
+            <Maximize2 />
+          </Button>
+        </IconTip>
+      </div>
+      <Dialog open={large} onOpenChange={setLarge}>
+        <DialogContent size="6xl" className="gap-3">
+          <DialogHeader>
+            <DialogTitle>{deviceName || "Faceplate"}</DialogTitle>
+          </DialogHeader>
+          <div className="min-w-0">{face(true)}</div>
+          {sides && <div className="flex justify-end">{sides}</div>}
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
@@ -227,7 +292,7 @@ export const POPOVER_FIELDS: Record<string, PopoverField> = {
     label: "Position",
     render: ({ tile }) => (
       <span className="num">
-        {tile.x}, {tile.y}
+        {formatCells(tile.x)}, {formatCells(tile.y)}
       </span>
     ),
   },
@@ -235,7 +300,7 @@ export const POPOVER_FIELDS: Record<string, PopoverField> = {
     label: "Size",
     render: ({ tile }) => (
       <span className="num">
-        {tile.width}×{tile.height}
+        {formatCells(tile.width)}×{formatCells(tile.height)}
       </span>
     ),
   },
@@ -285,6 +350,41 @@ export const POPOVER_FIELDS: Record<string, PopoverField> = {
       const r = rack(live)
       if (!r || !hasPowerData(r.power)) return null
       return <PowerFigure power={r.power} className="text-[11px]" />
+    },
+  },
+  cooling: {
+    label: "Cooling",
+    render: ({ live }) => {
+      // Heat / cooling capacity (#434), as the rack page reads it.
+      const r = rack(live)
+      if (!r || !hasCoolingData(r.cooling)) return null
+      return <CoolingFigure cooling={r.cooling} className="text-[11px]" />
+    },
+  },
+  source_load: {
+    label: "Cooling",
+    needsLinked: true,
+    // A cooling source's load (#434): the heat of the racks its feeds reach
+    // against its rating - a source tile's "utilization".
+    render: ({ tile, linked }) => {
+      const c = tile.linked?.kind === "coolingsource" ? linked?.capacity : null
+      if (!c) return null
+      const ratio = capacityRatio(c.heat_allocated_w, c.available_w)
+      return (
+        // Wraps onto a second line rather than clipping at the popover edge.
+        <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <CapacityBar ratio={ratio} className="w-10" />
+          <span className="num text-[11px]">
+            {formatWatts(c.heat_allocated_w)}
+            {c.available_w > 0 && ` / ${formatWatts(c.available_w)}`}
+          </span>
+          {linked?.type_display && (
+            <span className="text-[11px] text-muted-foreground">
+              {linked.type_display}
+            </span>
+          )}
+        </span>
+      )
     },
   },
   ports: {
@@ -447,11 +547,14 @@ export const POPOVER_FIELDS: Record<string, PopoverField> = {
     // than a faceplate. Renders the type's photo when it has mapped ports,
     // else the drawn panel - the same choice the device page makes.
     render: ({ tile, linked }) =>
-      tile.linked?.kind === "device" && linked?.device_type?.id ? (
+      tile.linked?.kind === "device" &&
+      tile.linked.id &&
+      linked?.device_type?.id ? (
         <TileFaceplate
           deviceId={tile.linked.id}
           deviceTypeId={linked.device_type.id}
           deviceImagePorts={linked.image_ports ?? null}
+          deviceName={tile.linked.name}
         />
       ) : null,
   },
@@ -537,6 +640,13 @@ const CABINET_FILL = ["device_count", "rail_count"]
 
 /** The configured keys as they apply to one tile. */
 export function fieldsForTile(fields: string[], tile: FloorPlanTile): string[] {
+  // A cooling source's utilization is its load against its rating (#434).
+  if (tile.linked?.kind === "coolingsource")
+    return fields.flatMap((k) =>
+      k === "utilization" && !fields.includes("source_load")
+        ? ["source_load"]
+        : [k]
+    )
   if (tile.linked?.kind !== "cabinet") return fields
   return fields.flatMap((k) =>
     k === "utilization" ? CABINET_FILL.filter((c) => !fields.includes(c)) : [k]
@@ -549,6 +659,8 @@ export interface HoverTarget {
   y: number
   /** Pinned by a click - survives pointer-leave, dismissed by Esc/outside. */
   pinned: boolean
+  /** Hangs under the anchor (a tile wearing handles) rather than over it. */
+  below?: boolean
 }
 
 /**
@@ -560,7 +672,8 @@ export interface HoverTarget {
  * rack twice costs one request, and the popover re-renders when it lands.
  */
 function useLinkedDetail(tile: FloorPlanTile | undefined, needed: boolean) {
-  const linked = tile?.linked
+  // A Hidden link has nothing to fetch.
+  const linked = shownLink(tile?.linked)
   const base = linked ? DETAIL_ENDPOINT[linked.kind] : undefined
   const enabled = !!(needed && base && linked)
   const detail = useQuery({
@@ -660,14 +773,19 @@ export function TilePopover({
         />
       </PopoverAnchor>
       <PopoverContent
-        side="top"
+        side={target?.below ? "bottom" : "top"}
         align="start"
         sideOffset={12}
+        // Pinned near the canvas edge it stays wholly on screen.
+        collisionPadding={8}
+        sticky="always"
         // A faceplate at w-80 was an unreadable postage stamp - the wide
-        // variant gets real room, capped to the viewport.
-        className={
-          wideRows.length ? "w-[min(38rem,calc(100vw-2rem))] p-3" : "w-64 p-3"
-        }
+        // variant gets real room, capped to the viewport. Never taller than
+        // the room it has: the rows scroll, the name and actions stay.
+        className={cn(
+          "max-h-(--radix-popover-content-available-height) gap-0 p-3",
+          wideRows.length ? "w-[min(38rem,calc(100vw-2rem))]" : "w-64"
+        )}
         // Unpinned it's a preview: never steal focus, and let the pointer through
         // so moving to the next tile doesn't fight the popover.
         onOpenAutoFocus={(e) => {
@@ -686,42 +804,47 @@ export function TilePopover({
       >
         {ctx && (
           <>
-            <p className="truncate text-sm font-medium">
+            <p className="shrink-0 truncate text-sm font-medium">
               {tileName(ctx.tile) ||
                 ctx.tile.tile_type?.name ||
                 ctx.tile.role_type?.name ||
                 "Tile"}
             </p>
-            {/* Striped two-column rows, like the site map's inspector. */}
-            <dl className="-mx-1.5 mt-2 grid overflow-hidden rounded-md text-[13px]">
-              {pairRows.map((r, i) => (
-                <div
-                  key={r.key}
-                  className={cn(
-                    "grid grid-cols-[5.5rem_1fr] items-center gap-2 px-1.5 py-1",
-                    i % 2 === 1 && "bg-muted/30"
-                  )}
-                >
-                  <dt className="text-[11px] text-muted-foreground">
+            <div
+              data-part="popover-body"
+              className="-mx-1.5 mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5"
+            >
+              {/* Striped two-column rows, like the site map's inspector. */}
+              <dl className="-mx-1.5 grid overflow-hidden rounded-md text-[13px]">
+                {pairRows.map((r, i) => (
+                  <div
+                    key={r.key}
+                    className={cn(
+                      "grid grid-cols-[5.5rem_1fr] items-center gap-2 px-1.5 py-1",
+                      i % 2 === 1 && "bg-muted/30"
+                    )}
+                  >
+                    <dt className="text-[11px] text-muted-foreground">
+                      {r.label}
+                    </dt>
+                    <dd className="min-w-0 truncate">{r.node}</dd>
+                  </div>
+                ))}
+              </dl>
+              {wideRows.map((r) => (
+                <div key={r.key} className="mt-2 grid gap-1">
+                  <span className="text-[11px] text-muted-foreground">
                     {r.label}
-                  </dt>
-                  <dd className="min-w-0 truncate">{r.node}</dd>
+                  </span>
+                  {r.node}
                 </div>
               ))}
-            </dl>
-            {wideRows.map((r) => (
-              <div key={r.key} className="mt-2 grid gap-1">
-                <span className="text-[11px] text-muted-foreground">
-                  {r.label}
-                </span>
-                {r.node}
-              </div>
-            ))}
-            {loading && <Loading className="mt-1 min-h-16" />}
+              {loading && <Loading className="mt-1 min-h-16" />}
+            </div>
             {target?.pinned ? (
-              renderActions?.(ctx.tile)
+              <div className="shrink-0">{renderActions?.(ctx.tile)}</div>
             ) : (
-              <p className="mt-2 text-[10px] text-muted-foreground">
+              <p className="mt-2 shrink-0 text-[10px] text-muted-foreground">
                 Click to pin
               </p>
             )}
@@ -760,7 +883,7 @@ export function useTilePopover(delayMs = 250) {
   /** Canvas hover in/out. A pinned popover ignores hover entirely. */
   const onHover = (
     tile: FloorPlanTile | null,
-    at: { x: number; y: number } | null
+    at: { x: number; y: number; below?: boolean } | null
   ) => {
     lastHover.current = tile && at ? { tile, ...at, pinned: false } : null
     if (pinned.current) return
@@ -771,7 +894,7 @@ export function useTilePopover(delayMs = 250) {
     }
     timer.current = window.setTimeout(() => {
       if (pinned.current) return // pinned while we waited
-      setTarget({ tile, x: at.x, y: at.y, pinned: false })
+      setTarget({ tile, ...at, pinned: false })
     }, delayMs)
   }
 
@@ -787,11 +910,32 @@ export function useTilePopover(delayMs = 250) {
     return true
   }
 
+  /** Pin this tile's popover: at the pointer while it is over the tile,
+   * else at `at` (the tile on screen - a pick from Find or the Objects
+   * list, a callout). Returns false when it has nowhere to anchor. */
+  const pinTile = (tile: FloorPlanTile, at?: { x: number; y: number }) => {
+    const hit = lastHover.current
+    const point = hit?.tile.id === tile.id ? hit : at
+    if (!point) return false
+    clearTimer()
+    pinned.current = true
+    setTarget({ ...point, tile, pinned: true })
+    return true
+  }
+
+  /** Pin this tile's popover at `at`, whatever the 2D pointer last
+   * hovered - the 3D room's click, which has its own point. */
+  const pinAt = (tile: FloorPlanTile, at: { x: number; y: number }) => {
+    clearTimer()
+    pinned.current = true
+    setTarget({ ...at, tile, pinned: true })
+  }
+
   const close = () => {
     clearTimer()
     pinned.current = false
     setTarget(null)
   }
 
-  return { target, onHover, pinCurrent, close }
+  return { target, onHover, pinCurrent, pinTile, pinAt, close }
 }

@@ -4,20 +4,22 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type CustomFieldGroup, type Paginated } from "@/lib/api"
+import { type CustomFieldGroup } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
 import { ListPageShell } from "@/components/list-page-shell"
 import { CustomFieldGroupDeleteDialog } from "@/components/custom-field-group-delete-dialog"
 import { RowActions } from "@/components/row-actions"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/custom-field-groups/")({
   component: CustomFieldGroupsPage,
 })
 
 function CustomFieldGroupsPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<CustomFieldGroup | null>(null)
   const { canDo } = useMe()
   const canAdd = canDo("customfieldgroup", "add")
@@ -27,7 +29,7 @@ function CustomFieldGroupsPage() {
   const query = useQuery({
     queryKey: ["custom-field-groups", q],
     queryFn: () =>
-      api<Paginated<CustomFieldGroup>>(
+      apiAll<CustomFieldGroup>(
         `/api/custom-field-groups/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -48,14 +50,16 @@ function CustomFieldGroupsPage() {
         onChange: setQ,
         placeholder: "Filter by name, description…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/custom-field-groups/new">Add group</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="customfieldgroup" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/custom-field-groups/new">Add group</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

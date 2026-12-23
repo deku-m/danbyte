@@ -4,15 +4,17 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type WirelessLAN, type Paginated } from "@/lib/api"
+import { type WirelessLAN } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { useMe } from "@/lib/use-me"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/data-table"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { SafeBulkDeleteBar } from "@/components/safe-bulk-delete-bar"
 import { buildWirelessLANColumns } from "@/components/columns/wireless-lan-columns"
 import { WirelessLANDeleteDialog } from "@/components/wireless-lan-delete-dialog"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/wireless-lans/")({
   component: WirelessLANsPage,
@@ -22,7 +24,7 @@ function WirelessLANsPage() {
   const { humanIds } = useMe()
   const { canDo } = useMe()
   const canAdd = canDo("wirelesslan", "add")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<WirelessLAN | null>(null)
   const [selectedRows, setSelectedRows] = useState<WirelessLAN[]>([])
   const canDelete = canDo("wirelesslan", "delete")
@@ -30,7 +32,7 @@ function WirelessLANsPage() {
   const query = useQuery({
     queryKey: ["wireless-lans", q],
     queryFn: () =>
-      api<Paginated<WirelessLAN>>(
+      apiAll<WirelessLAN>(
         `/api/wireless-lans/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -59,7 +61,7 @@ function WirelessLANsPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -71,14 +73,16 @@ function WirelessLANsPage() {
         filters: { snapshot, restore, activeCount },
       }}
       search={{ value: q, onChange: setQ, placeholder: "Filter by SSID…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/wireless-lans/new">Add wireless LAN</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="wirelesslan" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/wireless-lans/new">Add wireless LAN</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

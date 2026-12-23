@@ -1,23 +1,27 @@
-import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
+import { createFileRoute, useNavigate } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
-import { Pencil, Trash2 } from "lucide-react"
 import { useCallback, useState } from "react"
 
 import { api } from "@/lib/api"
 import type { PowerPanel } from "@/lib/api"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useMe } from "@/lib/use-me"
-import { Button } from "@/components/ui/button"
 import { TimeCell } from "@/components/cells/time-ago"
 import { TagList } from "@/components/cells/tag-list"
 import { SiteCell } from "@/components/cells/site-cell"
+import { LocationCell } from "@/components/cells/location-cell"
 import { KvCard, dash } from "@/components/kv-card"
 import type { KvRow } from "@/components/kv-card"
+import { Loading } from "@/components/loading"
 import { QueryError } from "@/components/query-error"
 import { PowerPanelDeleteDialog } from "@/components/power-panel-delete-dialog"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
+import { ObjectDocuments } from "@/components/object-documents"
+import { AffectedPanel } from "@/components/feed-affected-panel"
+import { UpcomingMaintenancePanel } from "@/components/monitoring/upcoming-maintenance"
 import { CustomFieldValues } from "@/components/custom-field-display"
 import { EmbeddedPowerFeedTable } from "@/components/embedded-tables"
 
@@ -31,8 +35,7 @@ function PowerPanelDetail() {
     queryKey: ["power-panel", id],
     queryFn: () => api<PowerPanel>(`/api/power-panels/${id}/`),
   })
-  if (q.isLoading)
-    return <p className="p-6 text-sm text-muted-foreground">Loading…</p>
+  if (q.isLoading) return <Loading />
   if (q.isError)
     return (
       <div className="p-6">
@@ -44,9 +47,9 @@ function PowerPanelDetail() {
 }
 
 function Body({ panel: p }: { panel: PowerPanel }) {
-  const [tab, setTab] = useUrlTab<"overview" | "feeds" | "journal" | "history">(
-    "overview"
-  )
+  const [tab, setTab] = useUrlTab<
+    "overview" | "feeds" | "affected" | "documents" | "journal" | "history"
+  >("overview")
   const nav = useNavigate()
   const { canDo } = useMe()
   const [deleting, setDeleting] = useState<PowerPanel | null>(null)
@@ -58,37 +61,32 @@ function Body({ panel: p }: { panel: PowerPanel }) {
       backLabel="Power panels"
       title={p.name}
       presence={{ type: "powerpanel", id: p.id }}
-      actions={
-        <>
-          {canDo("powerpanel", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/power-panels/$id/edit" params={{ id: p.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("powerpanel", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(p)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canDo("powerpanel", "change") && (
+          <EditButton to="/power-panels/$id/edit" params={{ id: p.id }} />
+        )
+      }
+      remove={
+        canDo("powerpanel", "delete") && (
+          <DeleteButton onClick={() => setDeleting(p)} />
+        )
       }
       hero={
         <DetailHero
           title={p.name}
           subtitle={p.site && <SiteCell site={p.site} />}
-          tags={p.tags.length > 0 && <TagList tags={p.tags} />}
+          tags={
+            p.tags.length > 0 && (
+              <TagList tags={p.tags} listTo="/power-panels" />
+            )
+          }
         />
       }
       tabs={[
         { value: "overview", label: "Overview" },
         { value: "feeds", label: "Feeds", count: p.feed_count },
+        { value: "affected", label: "Affected" },
+        { value: "documents", label: "Documents", count: p.document_count },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -96,6 +94,9 @@ function Body({ panel: p }: { panel: PowerPanel }) {
       onTabChange={(v) => setTab(v as typeof tab)}
     >
       <DetailTab value="overview">
+        <div className="mb-6 empty:hidden">
+          <UpcomingMaintenancePanel objectType="powerpanel" objectId={p.id} />
+        </div>
         <PanelOverview panel={p} />
       </DetailTab>
       <DetailTab value="feeds">
@@ -104,6 +105,12 @@ function Body({ panel: p }: { panel: PowerPanel }) {
           omitPanel
           emptyText="No feeds draw from this panel yet."
         />
+      </DetailTab>
+      <DetailTab value="affected">
+        <AffectedPanel kind="powerpanel" id={p.id} name={p.name} />
+      </DetailTab>
+      <DetailTab value="documents">
+        <ObjectDocuments objectType="api.powerpanel" objectId={p.id} />
       </DetailTab>
       <DetailTab value="journal">
         <JournalPanel objectType="api.powerpanel" objectId={p.id} />
@@ -135,6 +142,10 @@ function PanelOverview({ panel: p }: { panel: PowerPanel }) {
       : []),
     { label: "Name", value: p.name, copy: p.name },
     { label: "Site", value: p.site ? <SiteCell site={p.site} /> : dash },
+    {
+      label: "Location",
+      value: p.location ? <LocationCell location={p.location} /> : dash,
+    },
     { label: "Feeds", value: <span className="num">{p.feed_count}</span> },
   ]
 

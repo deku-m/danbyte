@@ -1,7 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useQuery } from "@tanstack/react-query"
-import { ExternalLink, Pencil, Trash2 } from "lucide-react"
+import { ExternalLink } from "lucide-react"
 import { useCallback, useState } from "react"
 
 import {
@@ -10,19 +10,21 @@ import {
   type Provider,
   type ProviderNetwork,
 } from "@/lib/api"
-import { Button } from "@/components/ui/button"
 import { SimpleTable } from "@/components/ui/simple-table"
 import { TimeCell } from "@/components/cells/time-ago"
 import { TagList } from "@/components/cells/tag-list"
+import { ColorBadge } from "@/components/cells/color-badge"
 import { KvCard, dash, mono } from "@/components/kv-card"
 import { PhoneLink } from "@/components/cells/phone-link"
 import { BusinessHoursSummary } from "@/components/business-hours-field"
 import type { KvRow } from "@/components/kv-card"
 import { QueryError } from "@/components/query-error"
 import { ProviderDeleteDialog } from "@/components/provider-delete-dialog"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
+import { ObjectDocuments } from "@/components/object-documents"
 import { CustomFieldValues } from "@/components/custom-field-display"
 import { EmbeddedCircuitTable } from "@/components/embedded-tables"
 import { useMe } from "@/lib/use-me"
@@ -51,7 +53,7 @@ function ProviderDetail() {
 
 function Body({ provider: p }: { provider: Provider }) {
   const [tab, setTab] = useUrlTab<
-    "overview" | "circuits" | "networks" | "journal" | "history"
+    "overview" | "circuits" | "networks" | "documents" | "journal" | "history"
   >("overview")
   const nav = useNavigate()
   const { canDo } = useMe()
@@ -64,37 +66,31 @@ function Body({ provider: p }: { provider: Provider }) {
       backLabel="Providers"
       title={p.name}
       presence={{ type: "provider", id: p.id }}
-      actions={
-        <>
-          {canDo("provider", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/providers/$id/edit" params={{ id: p.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("provider", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(p)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canDo("provider", "change") && (
+          <EditButton to="/providers/$id/edit" params={{ id: p.id }} />
+        )
+      }
+      remove={
+        canDo("provider", "delete") && (
+          <DeleteButton onClick={() => setDeleting(p)} />
+        )
       }
       hero={
         <DetailHero
-          title={p.name}
-          tags={p.tags.length > 0 && <TagList tags={p.tags} />}
+          title={
+            p.color ? <ColorBadge name={p.name} color={p.color} /> : p.name
+          }
+          tags={
+            p.tags.length > 0 && <TagList tags={p.tags} listTo="/providers" />
+          }
         />
       }
       tabs={[
         { value: "overview", label: "Overview" },
         { value: "circuits", label: "Circuits", count: p.circuit_count },
         { value: "networks", label: "Networks", count: p.network_count },
+        { value: "documents", label: "Documents", count: p.document_count },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -113,6 +109,9 @@ function Body({ provider: p }: { provider: Provider }) {
       </DetailTab>
       <DetailTab value="networks">
         <ProviderNetworksTable providerId={p.id} />
+      </DetailTab>
+      <DetailTab value="documents">
+        <ObjectDocuments objectType="api.provider" objectId={p.id} />
       </DetailTab>
       <DetailTab value="journal">
         <JournalPanel objectType="api.provider" objectId={p.id} />

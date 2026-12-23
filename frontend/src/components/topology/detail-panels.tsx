@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { ArrowUpRight, Crosshair } from "lucide-react"
+import { ArrowUpRight, Crosshair, Maximize2 } from "lucide-react"
 
 import { api } from "@/lib/api"
 import type {
@@ -8,7 +8,9 @@ import type {
   CheckStatus,
   TopoEdge,
   TopoNode,
+  TopoProviderNetworkData,
 } from "@/lib/api"
+import { fmtKbps } from "@/lib/speed"
 import { useCableTypeLabel } from "@/lib/use-dcim-choices"
 import { ColorBadge } from "@/components/cells/color-badge"
 import { StatusBadge } from "@/components/status-badge"
@@ -18,13 +20,16 @@ import { OpenLink } from "@/components/open-link"
 import { PanelRow, PanelSection, PanelShell } from "@/components/map-panel"
 import { Button } from "@/components/ui/button"
 
+import { clusterCardOf } from "./clusters"
 import type { BundleMember } from "./edge-semantics"
 import type { GroupEdgeInfo, TopoGroupData } from "./group-node"
 import { sharedLag } from "./lag-bundles"
+import { isProviderNetwork } from "./provider-network-node"
 
 // The panels the topology map opens over its canvas: one for a device, a
-// cable, a bundle of parallel cables, a site or location card, and the line
-// between two such cards. All five are the shared map PanelShell.
+// cable, a bundle of parallel cables, a site or location card, the line
+// between two such cards, and a provider network and a circuit to it
+// (#466). All are the shared map PanelShell.
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`
 
@@ -48,19 +53,91 @@ function useDeviceCheck(
   return (deviceId && q.data?.statuses[deviceId]?.status) || null
 }
 
-export function NodePanel({
-  data: d,
-  monitor,
-  onClose,
-  onFocus,
-}: {
+interface NodePanelProps {
   data: TopoNode["data"]
   /** The device's check roll-up when the map already has it (`null` = no
    * checks); left out, the panel asks for it. */
   monitor?: CheckStatus | null
   onClose: () => void
   onFocus: (deviceId: string) => void
+  /** The Diagram: the device's own Line row. */
+  line?: React.ReactNode
+  /** A cluster drawn as one card (#517): open it into its frame. */
+  onExpandCluster?: (clusterId: string) => void
+}
+
+/** A card's panel: a device's, a provider network's (#466) or a cluster
+ * drawn as one card's (#517). */
+export function NodePanel(props: NodePanelProps) {
+  if (isProviderNetwork(props.data))
+    return <ProviderNetworkPanel data={props.data} onClose={props.onClose} />
+  if (clusterCardOf(props.data))
+    return (
+      <ClusterCardPanel
+        data={props.data}
+        onClose={props.onClose}
+        onExpand={props.onExpandCluster}
+      />
+    )
+  return <DevicePanel {...props} />
+}
+
+/** A cluster drawn as one card (#517): its hosts on the map, the cables
+ * between them, and the way into the cluster or its frame. */
+export function ClusterCardPanel({
+  data,
+  onClose,
+  onExpand,
+}: {
+  data: TopoNode["data"]
+  onClose: () => void
+  onExpand?: (clusterId: string) => void
 }) {
+  const c = clusterCardOf(data)!
+  return (
+    <PanelShell
+      label="Cluster"
+      title={c.name}
+      onClose={onClose}
+      footer={
+        <>
+          <OpenLink to="/clusters/$id" params={{ id: c.id }}>
+            Open cluster
+          </OpenLink>
+          {onExpand && (
+            <BarButton onClick={() => onExpand(c.id)}>
+              <Maximize2 /> Expand
+            </BarButton>
+          )}
+        </>
+      }
+    >
+      <PanelRow label="Hosts">
+        <span className="num">{c.member_count}</span>
+      </PanelRow>
+      {c.inner > 0 && (
+        <PanelRow label="Cables between hosts">
+          <span className="num">{c.inner}</span>
+        </PanelRow>
+      )}
+      <PanelSection label="On the map">
+        {c.members.map((name, i) => (
+          <div key={`${i}:${name}`} className="truncate py-0.5">
+            {name}
+          </div>
+        ))}
+      </PanelSection>
+    </PanelShell>
+  )
+}
+
+function DevicePanel({
+  data: d,
+  monitor,
+  onClose,
+  onFocus,
+  line,
+}: NodePanelProps) {
   const check = useDeviceCheck(d.device_id, monitor)
   return (
     <PanelShell
@@ -111,6 +188,7 @@ export function NodePanel({
           {d.ports?.length ?? 0} / {d.interface_count ?? 0}
         </span>
       </PanelRow>
+      {line && <PanelSection label="Line">{line}</PanelSection>}
     </PanelShell>
   )
 }
@@ -156,16 +234,164 @@ function cableName(c: { cable_label?: string; cable_numid?: number | null }) {
   return c.cable_label || (c.cable_numid ? `Cable #${c.cable_numid}` : "Cable")
 }
 
-export function EdgePanel({
-  data: d,
-  onClose,
-  line,
-}: {
+interface EdgePanelProps {
   data: NonNullable<TopoEdge["data"]>
   onClose: () => void
   /** The Diagram link's Line row. */
   line?: React.ReactNode
+}
+
+/** A line's panel: a cable's, or a circuit's to a provider network
+ * (#466). */
+export function EdgePanel(props: EdgePanelProps) {
+  if (props.data.circuit) return <CircuitPanel {...props} />
+  return <CablePanel {...props} />
+}
+
+/** A circuit to a provider network: the circuit, its provider and commit
+ * rate, and the port its site end is cabled to. */
+export function CircuitPanel({ data: d, onClose, line }: EdgePanelProps) {
+  const c = d.circuit!
+  const rate = fmtKbps(c.commit_rate_kbps, { long: true })
+  return (
+    <PanelShell
+      label="Circuit"
+      title={<span className="font-mono">{c.cid}</span>}
+      titleText={c.cid}
+      onClose={onClose}
+      footer={
+        <OpenLink to="/circuits/$id" params={{ id: c.id }}>
+          Open circuit
+        </OpenLink>
+      }
+    >
+      <PanelRow label="Provider">{c.provider.name}</PanelRow>
+      {c.type && (
+        <PanelRow label="Type">
+          <ColorBadge name={c.type.name} color={c.type.color || undefined} />
+        </PanelRow>
+      )}
+      {c.status && (
+        <PanelRow label="Status">
+          <StatusBadge status={c.status} />
+        </PanelRow>
+      )}
+      {rate && (
+        <PanelRow label="Commit rate">
+          <span className="num">{rate}</span>
+        </PanelRow>
+      )}
+      {d.provider_network && (
+        <PanelRow label="Network">
+          <Link
+            to="/provider-networks/$id"
+            params={{ id: d.provider_network.id }}
+            className="link"
+          >
+            {d.provider_network.name}
+          </Link>
+        </PanelRow>
+      )}
+      {d.ends?.length ? (
+        // A circuit between two of your sites: each end's site and port.
+        d.ends.map((end) => (
+          <PanelSection key={end.side} label={`Side ${end.side}`}>
+            <PanelRow label="Site">{end.site.name}</PanelRow>
+            <PanelRow label="Port">
+              <span className="font-mono">
+                {end.device.name}:{end.port.name}
+              </span>
+            </PanelRow>
+            {!!end.via.length && (
+              <PanelRow label="Via">{end.via.join(", ")}</PanelRow>
+            )}
+          </PanelSection>
+        ))
+      ) : (
+        <>
+          {d.site && <PanelRow label="Site">{d.site.name}</PanelRow>}
+          <PanelRow label="Port">
+            {d.device && d.port ? (
+              <span className="font-mono">
+                {d.device.name}:{d.port.name}
+              </span>
+            ) : (
+              <span className="text-muted-foreground">Not cabled</span>
+            )}
+          </PanelRow>
+          {!!d.via?.length && (
+            <PanelRow label="Via">{d.via.join(", ")}</PanelRow>
+          )}
+        </>
+      )}
+      {line && <PanelSection label="Line">{line}</PanelSection>}
+    </PanelShell>
+  )
+}
+
+/** A provider network: its provider and the circuits that meet at it. */
+export function ProviderNetworkPanel({
+  data: d,
+  onClose,
+}: {
+  data: TopoProviderNetworkData
+  onClose: () => void
 }) {
+  return (
+    <PanelShell
+      label="Provider network"
+      title={d.name}
+      onClose={onClose}
+      footer={
+        <OpenLink
+          to="/provider-networks/$id"
+          params={{ id: d.provider_network_id }}
+        >
+          Open provider network
+        </OpenLink>
+      }
+    >
+      <PanelRow label="Provider">
+        {d.provider.color ? (
+          <ColorBadge name={d.provider.name} color={d.provider.color} />
+        ) : (
+          d.provider.name
+        )}
+      </PanelRow>
+      {d.color && d.color !== d.provider.color && (
+        <PanelRow label="Color">
+          <ColorBadge name={d.name} color={d.color} />
+        </PanelRow>
+      )}
+      {d.service_id && (
+        <PanelRow label="Service ID">
+          <span className="font-mono">{d.service_id}</span>
+        </PanelRow>
+      )}
+      <PanelSection label={`Circuits · ${d.circuits.length}`}>
+        <div className="divide-y divide-border">
+          {d.circuits.map((c) => (
+            <div key={c.id} className="flex items-center gap-2 py-1">
+              <Link
+                to="/circuits/$id"
+                params={{ id: c.id }}
+                className="link min-w-0 truncate font-mono"
+              >
+                {c.cid}
+              </Link>
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">
+                {c.site?.name}
+              </span>
+              {c.status && <StatusBadge status={c.status} />}
+            </div>
+          ))}
+        </div>
+      </PanelSection>
+    </PanelShell>
+  )
+}
+
+function CablePanel({ data: d, onClose, line }: EdgePanelProps) {
   const typeLabel = useCableTypeLabel()
   return (
     <PanelShell

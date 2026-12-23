@@ -1,7 +1,11 @@
 import type { ColumnDef } from "@tanstack/react-table"
 import { Link } from "@tanstack/react-router"
 
-import type { BulkStatusEntry, VirtualMachine } from "@/lib/api"
+import type {
+  BulkStatusEntry,
+  PrtgDeviceState,
+  VirtualMachine,
+} from "@/lib/api"
 import { SortHeader, selectionColumn } from "@/components/data-table"
 import { StatusBadge } from "@/components/status-badge"
 import { PowerBadge } from "@/components/cells/power-badge"
@@ -10,15 +14,28 @@ import { dash } from "@/components/cells/dash"
 import { numidColumn } from "@/components/cells/numid"
 import { ColorBadge } from "@/components/cells/color-badge"
 import { platformColumn } from "@/components/cells/platform-cell"
+import { eolColumn } from "@/components/cells/eol-cell"
+import {
+  vulnHostColumn,
+  vulnKevColumn,
+  vulnScoreColumn,
+} from "@/components/columns/vulnerability-columns"
+import { lifecycleNextColumn } from "@/components/cells/lifecycle-cell"
+import {
+  softwareTargetColumn,
+  softwareVersionColumn,
+} from "@/components/cells/software-version-cell"
 import { siteColumn } from "@/components/cells/site-cell"
 import { tagsColumn } from "@/components/cells/tag-list"
 import { timeAgoColumn } from "@/components/cells/time-ago"
 import { actionsColumn } from "@/components/columns/actions-column"
+import { deviceProfilesColumn } from "@/components/columns/device-profile-columns"
 import {
   monitoringBucket,
   monitoringFacet,
 } from "@/components/columns/monitoring-facet"
 import { MixedStatusBadge } from "@/components/monitoring/mixed-status-badge"
+import { prtgColumn } from "@/components/columns/prtg-columns"
 import { ExternalChips } from "@/components/monitoring/external-chips"
 import { ExternalStatusHover } from "@/components/monitoring/external-status"
 import type { ActionsColumnOpts } from "@/components/columns/actions-column"
@@ -44,8 +61,10 @@ export type VmColumnId =
   | "numid"
   | "name"
   | "cluster"
+  | "group"
   | "status"
   | "monitoring"
+  | "prtg"
   | "sla"
   | "availability"
   | "power"
@@ -56,7 +75,15 @@ export type VmColumnId =
   | "site"
   | "role"
   | "platform"
+  | "eol"
+  | "lifecycle_next"
+  | "software_version"
+  | "software_target"
+  | "vulnerabilities"
+  | "vuln_kev"
+  | "vuln_score"
   | "synced_from"
+  | "profiles"
   | "tags"
   | "updated"
 
@@ -64,8 +91,10 @@ const CANONICAL_ORDER: VmColumnId[] = [
   "numid",
   "name",
   "cluster",
+  "group",
   "status",
   "monitoring",
+  "prtg",
   "sla",
   "availability",
   "power",
@@ -76,7 +105,15 @@ const CANONICAL_ORDER: VmColumnId[] = [
   "site",
   "role",
   "platform",
+  "eol",
+  "lifecycle_next",
+  "software_version",
+  "software_target",
+  "vulnerabilities",
+  "vuln_kev",
+  "vuln_score",
   "synced_from",
+  "profiles",
   "tags",
   "updated",
 ]
@@ -97,8 +134,17 @@ export interface VmColumnOpts<T extends VirtualMachine = VirtualMachine> {
   /** Bulk monitoring roll-ups keyed by VM id; the column only exists when a
    * page fetched them, exactly as on the device list. */
   monitoring?: Record<string, BulkStatusEntry>
+  /** PRTG roll-up per VM id, from `usePrtgVmStates()` - enables the hidden
+   * "PRTG" column, as on the device list. */
+  prtg?: Record<string, PrtgDeviceState>
   /** From `useSlaStatus` - enables the "SLA" and "Availability" columns. */
   sla?: SlaColumnOpts
+  /** End-of-life column from the platform's mapping (#8) - pass
+   * `useEolSettings().enabled`; the column only exists while it is on. */
+  eol?: boolean
+  /** Vulnerabilities and its KEV facet column (#451), as on the device
+   * list - pass `useVulnSettings().enabled`. */
+  vulns?: boolean
 }
 
 export function buildVmColumns<T extends VirtualMachine = VirtualMachine>(
@@ -106,12 +152,19 @@ export function buildVmColumns<T extends VirtualMachine = VirtualMachine>(
 ): ColumnDef<T, unknown>[] {
   const omit = new Set(opts.omit ?? [])
   if (!opts.monitoring) omit.add("monitoring")
+  if (!opts.prtg) omit.add("prtg")
   if (!opts.sla) {
     omit.add("sla")
     omit.add("availability")
   }
   // The "#" column only exists where the deployment enables human ids.
   if (!opts.humanIds) omit.add("numid")
+  if (!opts.eol) omit.add("eol")
+  if (!opts.vulns) {
+    omit.add("vulnerabilities")
+    omit.add("vuln_kev")
+    omit.add("vuln_score")
+  }
   const keep = (id: VmColumnId) =>
     !omit.has(id) && (!opts.include || opts.include.includes(id))
 
@@ -158,6 +211,35 @@ export function buildVmColumns<T extends VirtualMachine = VirtualMachine>(
         },
       },
     }),
+    // The hypervisor's grouping - a vApp, pool or folder - or a hand-made
+    // one. Most estates leave it empty, so it reads as a dash there.
+    group: () => ({
+      id: "group",
+      header: ({ column }) => <SortHeader column={column} label="Group" />,
+      accessorFn: (r) => r.group?.name ?? "",
+      cell: ({ row }) =>
+        row.original.group ? (
+          <Link
+            to="/vm-groups/$id"
+            params={{ id: row.original.group.id }}
+            className="link text-xs"
+          >
+            {row.original.group.name}
+          </Link>
+        ) : (
+          dash
+        ),
+      meta: {
+        facet: {
+          kind: "enum",
+          label: "Group",
+          get: (r: T) => r.group?.name ?? "__none__",
+          formatValue: (v) => ({
+            label: v === "__none__" ? "No group" : String(v),
+          }),
+        },
+      },
+    }),
     status: () => ({
       id: "status",
       accessorFn: (r) => r.status?.name ?? "",
@@ -175,6 +257,7 @@ export function buildVmColumns<T extends VirtualMachine = VirtualMachine>(
         },
       },
     }),
+    prtg: () => prtgColumn<T>(opts.prtg!),
     sla: () => slaColumn<T>(opts.sla!, (r) => r.id),
     availability: () => availabilityColumn<T>(opts.sla!, (r) => r.id),
     monitoring: () => ({
@@ -340,6 +423,24 @@ export function buildVmColumns<T extends VirtualMachine = VirtualMachine>(
     }),
     platform: () =>
       platformColumn<T>({ get: (r) => r.platform, className: "text-xs" }),
+    eol: () => eolColumn<T>({ get: (r) => r.platform?.eol }),
+    // Open vulnerability records (#451), annotated on the table row.
+    vulnerabilities: () => vulnHostColumn<T>((r) => r.vulnerabilities),
+    vuln_kev: () => vulnKevColumn<T>((r) => r.vulnerabilities),
+    // The top open score, coloured by its severity (#451).
+    vuln_score: () =>
+      vulnScoreColumn<T>("virtual_machine", (r) => r.vulnerability_summary),
+    // The platform's effective end of life (#436); hidden by default.
+    lifecycle_next: () =>
+      lifecycleNextColumn<T>({ get: (r) => r.lifecycle_next }),
+    software_version: () =>
+      softwareVersionColumn<T>({ get: (r) => r.software_version }),
+    software_target: () =>
+      softwareTargetColumn<T>({
+        target: (r) => r.platform?.target_version,
+        version: (r) => r.software_version,
+      }),
+    profiles: () => deviceProfilesColumn<T>(),
     tags: () =>
       tagsColumn<T>({
         getTags: (r) => r.tags,

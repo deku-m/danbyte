@@ -5,6 +5,7 @@ import { Plus } from "lucide-react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import type { Paginated, ZabbixAdoptionRule, ZabbixConnection } from "@/lib/api"
 import { apiErrorToast } from "@/lib/api-toast"
 import { Badge } from "@/components/ui/badge"
@@ -21,6 +22,7 @@ import {
   FormSelect,
   FormText,
   useFieldErrors,
+  FormCombobox,
 } from "@/components/forms"
 import { DeviceTypePicker } from "@/components/device-type-picker"
 import { ConfirmDialog } from "@/components/confirm-dialog"
@@ -54,7 +56,7 @@ export function ZabbixAdoptionRules({
   const rules = useQuery({
     queryKey: ["zabbix-adoption-rules", connection.id],
     queryFn: () =>
-      api<Paginated<ZabbixAdoptionRule>>(
+      apiAll<ZabbixAdoptionRule>(
         `/api/zabbix/adoption-rules/?connection=${connection.id}`
       ),
   })
@@ -350,14 +352,16 @@ function RuleForm({
         error={fieldErrors.pattern}
         required
       />
-      <FormSelect
+      <FormCombobox
         label="Site"
         value={site}
         onChange={setSite}
         options={asOptions(sites.data?.results)}
         error={fieldErrors.site}
+        searchPlaceholder="Search sites…"
+        emptyText="No sites."
       />
-      <FormSelect
+      <FormCombobox
         label="Role"
         hint="blank keeps the default"
         value={role}
@@ -365,6 +369,8 @@ function RuleForm({
         options={asOptions(roles.data?.results)}
         noneLabel="Default"
         error={fieldErrors.role}
+        searchPlaceholder="Search roles…"
+        emptyText="No roles."
       />
       <DeviceTypePicker
         value={type}

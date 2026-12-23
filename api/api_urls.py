@@ -7,10 +7,8 @@ just register a viewset on the router.
 from __future__ import annotations
 
 from django.urls import include, path
-from django.views.decorators.cache import cache_page
 from django.views.generic import RedirectView
 from drf_spectacular.views import (
-    SpectacularAPIView,
     SpectacularRedocView,
     SpectacularSwaggerView,
 )
@@ -18,7 +16,7 @@ from rest_framework.routers import DefaultRouter
 
 from agents.views import mcp as agent_mcp
 from audit.api import ChangeLogViewSet, JournalEntryViewSet
-from auth_api import column_prefs, dashboard_prefs
+from auth_api import column_prefs, dashboard_prefs, layout_presets, sidebar_prefs
 from auth_api import views as auth_views
 from auth_api.api import (
     GroupViewSet,
@@ -50,6 +48,11 @@ from auth_api.login_api import (
     totp_disable_api,
     totp_setup_api,
 )
+from auth_api.password_api import (
+    password_change_api,
+    password_reset_confirm_api,
+    password_reset_request_api,
+)
 from auth_api.people_api import (
     PeopleGroupDetail,
     PeopleGroupList,
@@ -69,8 +72,27 @@ from compliance.api import (
     ComplianceRuleViewSet,
     compliance_device_status,
     compliance_evaluate,
+    compliance_fields,
     compliance_object_types,
+    compliance_summary,
+    compliance_triage,
 )
+from compliance.eol_api import (
+    eol_import,
+    eol_platform_mapping,
+    eol_product,
+    eol_products,
+    eol_refresh,
+    eol_settings,
+)
+from compliance.eol_custom import EolCustomProductViewSet
+from vulnerabilities.api import (
+    vulnerability_import,
+    vulnerability_settings,
+    vulnerability_sync_run,
+)
+from vulnerabilities import browser_api as vuln_browser
+from vulnerabilities.fetch_api import vulnerability_cpe_search, vulnerability_refresh
 from core import (
     deployment,
     service_api,
@@ -78,12 +100,14 @@ from core import (
     upgrade,
 )
 from core import notifications_api as core_notifications
+from core import whats_new_api
 from core import (
     site_settings as site_settings_mod,
 )
 from core import (
     tenant_settings as tenant_settings_mod,
 )
+from core import setup as core_setup
 from core.bookmarks import BookmarkFolderViewSet, BookmarkViewSet
 from core.dashboards import DashboardViewSet
 from core.saved_filters import SavedFilterViewSet
@@ -116,6 +140,13 @@ from integrations.netbox_api import (
     netbox_imports,
     netbox_test,
 )
+from integrations.pipelines_api import DeployPipelineRunViewSet, DeployPipelineViewSet
+from integrations.script_targets import DeployResultView
+from integrations.stored_configs import (
+    DeviceConfigVersionDiffView,
+    DeviceConfigVersionsView,
+    DeviceConfigVersionView,
+)
 from integrations.virt_api import (
     VirtChangeViewSet,
     VirtNetworkViewSet,
@@ -128,6 +159,7 @@ from routing.viewsets import (
     BFDProfileViewSet,
     BGPAddressFamilyViewSet,
     BGPInstanceViewSet,
+    BGPNeighborAFViewSet,
     BGPPeerGroupViewSet,
     BGPSessionViewSet,
     CommunityListRuleViewSet,
@@ -135,6 +167,7 @@ from routing.viewsets import (
     CommunityViewSet,
     EIGRPInstanceViewSet,
     EIGRPInterfaceViewSet,
+    EthernetSegmentMemberViewSet,
     EthernetSegmentViewSet,
     ISISInstanceViewSet,
     ISISInterfaceViewSet,
@@ -142,21 +175,30 @@ from routing.viewsets import (
     OSPFAreaViewSet,
     OSPFInstanceViewSet,
     OSPFInterfaceViewSet,
+    PolicyRuleViewSet,
     PrefixListRuleViewSet,
     PrefixListViewSet,
     RedistributionViewSet,
+    ROAViewSet,
     RoutingKeychainViewSet,
     RoutingPolicyRuleViewSet,
     RoutingPolicyViewSet,
+    RPKICacheViewSet,
     StaticRouteViewSet,
     VTEPMembershipViewSet,
     VTEPViewSet,
 )
 
+from .application_flows_api import ApplicationFlowViewSet
+from .dependency_maps import topology_dependencies_view
+from .dependency_views import DependencyMediumViewSet, DeviceDependencyViewSet
+from .application_groups_api import ApplicationGroupAssignmentViewSet, ApplicationGroupViewSet
+from .applications_api import ApplicationViewSet, InstalledSoftwareViewSet
 from .csp_views import csp_report
 from .dashboard_views import dashboard_view
 from .dcim_choices import dcim_choices_view
 from .editable_fields import editable_fields_view
+from .flow_requirements_api import ApplicationFlowRequirementViewSet
 from .inventory_views import ansible_inventory
 from .io_views import (
     io_export_view,
@@ -164,28 +206,54 @@ from .io_views import (
     io_import_view,
     io_types_view,
 )
+from .lifecycle_list import LifecycleViewSet
+from .inventory_list import InventoryViewSet
+from .reports.kinds.inventory import inventory_report_file_view, inventory_report_view
 from .list_fields import list_fields_view
 from .mac_bulk import mac_bulk_remove_view, mac_object_bulk_delete_view
-from .mac_views import mac_detail_view, mac_list_view
+from .mac_views import MacListViewSet, mac_detail_view
+from .port_utilization_list import PortUtilizationViewSet
 from .oui_views import OuiRangeViewSet, oui_import, oui_import_run, oui_status
+from .led_state_api import device_leds_view
+from .panel_layouts_api import PanelLayoutViewSet
+from .platforms_api import PlatformViewSet
 from .presence_views import (
     presence_heartbeat,
     presence_leave,
     presence_list,
 )
+from .sbom import sbom
+from .schema_view import CachedSpectacularAPIView
 from .search_views import search as search_view
+from .site_map_outlines import SiteMapOutlineViewSet
 from .site_map_views import site_map, site_map_cables, site_map_connections
+from .software_versions_api import software_versions_summary
+from .support_coverage_api import SupportContractViewSet, SupportCoverageViewSet
 from .terraform_views import vm_render_view
+from .reports.kinds.topology import (
+    topology_report_file_view,
+    topology_report_job_file_view,
+    topology_report_job_view,
+    topology_report_view,
+)
 from .topology_export import topology_pdf_file_view, topology_pdf_view
 from .topology_views import (
     topology_logical_view,
     topology_summary_view,
     topology_view,
 )
+from .model_pack_views import ModelPackViewSet
+from .accessory_type_views import AccessoryTypeViewSet
+from .port_part_views import PortPartViewSet
+from .rack_kit_views import RackKitViewSet
+from .rack_pathway_views import RackPathwayViewSet
+from .cable_way_views import CableWayViewSet
 from .viewsets import (
     AggregateViewSet,
     AntennaTemplateViewSet,
     AntennaViewSet,
+    AreaTypeViewSet,
+    SensitivityLabelViewSet,
     ASNViewSet,
     AuxPortTemplateViewSet,
     AuxPortViewSet,
@@ -210,6 +278,12 @@ from .viewsets import (
     ContactGroupViewSet,
     ContactRoleViewSet,
     ContactViewSet,
+    CoolingFeedViewSet,
+    CoolingIntakeTemplateViewSet,
+    CoolingIntakeViewSet,
+    CoolingOutflowTemplateViewSet,
+    CoolingOutflowViewSet,
+    CoolingSourceViewSet,
     CustomFieldGroupViewSet,
     CustomFieldViewSet,
     DeviceBayTemplateViewSet,
@@ -224,7 +298,10 @@ from .viewsets import (
     FHRPGroupAssignmentViewSet,
     FHRPGroupViewSet,
     FiberSettingsViewSet,
+    FloorPlanAreaViewSet,
+    FloorPlanLabelViewSet,
     FloorPlanRaisedFloorAreaViewSet,
+    FloorPlanStackViewSet,
     FloorPlanTileViewSet,
     FloorPlanTrayViewSet,
     FloorPlanViewSet,
@@ -243,17 +320,20 @@ from .viewsets import (
     L2VPNTerminationViewSet,
     L2VPNViewSet,
     LabelTemplateViewSet,
+    LocationTypeViewSet,
     LocationViewSet,
     MACAddressViewSet,
     ManufacturerViewSet,
     ModuleBayTemplateViewSet,
     ModuleBayViewSet,
     ModuleInterfaceTemplateViewSet,
+    ModulePowerPortTemplateViewSet,
+    ModuleRearPortTemplateViewSet,
+    ModuleFrontPortTemplateViewSet,
     ModuleTypeViewSet,
     ModuleViewSet,
     NATRuleViewSet,
     PlatformGroupViewSet,
-    PlatformViewSet,
     PortReservationViewSet,
     PowerFeedViewSet,
     PowerOutletTemplateViewSet,
@@ -272,6 +352,7 @@ from .viewsets import (
     RearPortViewSet,
     RegionViewSet,
     RIRViewSet,
+    RoomViewSet,
     RouteTargetViewSet,
     ServiceTemplateViewSet,
     ServiceViewSet,
@@ -286,6 +367,7 @@ from .viewsets import (
     TunnelTerminationViewSet,
     TunnelViewSet,
     VirtualChassisViewSet,
+    VirtualDiskViewSet,
     VirtualMachineGroupViewSet,
     VirtualMachineViewSet,
     VirtualSwitchViewSet,
@@ -313,6 +395,10 @@ router.register(r"route-targets", RouteTargetViewSet, basename="route-target")
 router.register(r"sites",         SiteViewSet,        basename="site")
 router.register(r"regions",       RegionViewSet,      basename="region")
 router.register(r"locations",     LocationViewSet,    basename="location")
+router.register(r"location-types", LocationTypeViewSet, basename="location-type")
+router.register(r"area-types",    AreaTypeViewSet,    basename="area-type")
+router.register(r"sensitivity-labels", SensitivityLabelViewSet, basename="sensitivity-label")
+router.register(r"rooms",         RoomViewSet,        basename="room")
 router.register(r"config-contexts", ConfigContextViewSet, basename="config-context")
 router.register(r"export-templates", ExportTemplateViewSet, basename="export-template")
 router.register(r"config-bundles", ConfigBundleViewSet, basename="config-bundle")
@@ -334,12 +420,16 @@ router.register(r"provider-networks", ProviderNetworkViewSet, basename="provider
 router.register(r"circuit-types", CircuitTypeViewSet, basename="circuit-type")
 router.register(r"circuits",      CircuitViewSet,     basename="circuit")
 router.register(r"circuit-terminations", CircuitTerminationViewSet, basename="circuit-termination")
+router.register(r"support-contracts", SupportContractViewSet, basename="support-contract")
+router.register(r"support-coverage", SupportCoverageViewSet, basename="support-coverage")
 router.register(r"tunnel-terminations", TunnelTerminationViewSet, basename="tunnel-termination")
 router.register(r"l2vpns",        L2VPNViewSet,       basename="l2vpn")
 router.register(r"l2vpn-terminations", L2VPNTerminationViewSet, basename="l2vpn-termination")
 router.register(r"virtual-chassis", VirtualChassisViewSet, basename="virtual-chassis")
 router.register(r"power-panels",  PowerPanelViewSet,  basename="power-panel")
 router.register(r"power-feeds",   PowerFeedViewSet,   basename="power-feed")
+router.register(r"cooling-sources", CoolingSourceViewSet, basename="cooling-source")
+router.register(r"cooling-feeds", CoolingFeedViewSet, basename="cooling-feed")
 router.register(r"wireless-lan-groups", WirelessLANGroupViewSet, basename="wireless-lan-group")
 router.register(r"wireless-lans", WirelessLANViewSet, basename="wireless-lan")
 router.register(r"tunnel-groups", TunnelGroupViewSet, basename="tunnel-group")
@@ -347,6 +437,7 @@ router.register(r"ipsec-profiles", IPSecProfileViewSet, basename="ipsec-profile"
 router.register(r"tunnels",       TunnelViewSet,      basename="tunnel")
 router.register(r"tags",          TagViewSet,         basename="tag")
 router.register(r"site-markers",  SiteMarkerViewSet, basename="site-marker")
+router.register(r"site-map-outlines", SiteMapOutlineViewSet, basename="site-map-outline")
 router.register(r"statuses",      StatusViewSet,    basename="status")
 # Legacy alias - the page/API were renamed "statuses" (they cover every model,
 # not just IPs); old integrations keep working.
@@ -361,6 +452,7 @@ router.register(r"virtual-machines", VirtualMachineViewSet, basename="virtual-ma
 router.register(r"vm-groups", VirtualMachineGroupViewSet, basename="vm-group")
 router.register(r"virtual-switches", VirtualSwitchViewSet, basename="virtual-switch")
 router.register(r"vm-interfaces",  VMInterfaceViewSet, basename="vm-interface")
+router.register(r"virtual-disks",  VirtualDiskViewSet, basename="virtual-disk")
 router.register(r"racks",         RackViewSet,        basename="rack")
 router.register(r"rack-roles",    RackRoleViewSet,    basename="rack-role")
 router.register(r"rack-types",    RackTypeViewSet,    basename="rack-type")
@@ -372,6 +464,14 @@ router.register(r"cabinet-types", CabinetTypeViewSet, basename="cabinet-type")
 router.register(r"device-roles",  DeviceRoleViewSet,  basename="device-role")
 router.register(r"platform-groups", PlatformGroupViewSet, basename="platform-group")
 router.register(r"platforms",     PlatformViewSet,    basename="platform")
+router.register(r"applications", ApplicationViewSet, basename="application")
+router.register(r"installed-software", InstalledSoftwareViewSet, basename="installed-software")
+router.register(r"application-groups", ApplicationGroupViewSet, basename="application-group")
+router.register(r"application-group-assignments", ApplicationGroupAssignmentViewSet,
+                basename="application-group-assignment")
+router.register(r"application-flows", ApplicationFlowViewSet, basename="application-flow")
+router.register(r"application-flow-requirements", ApplicationFlowRequirementViewSet,
+                basename="application-flow-requirement")
 router.register(r"nat-rules",     NATRuleViewSet,     basename="natrule")
 # Routing - on this router (not a mounted app router) so bulk edit, planned
 # changes, CSV IO and the assistant's router walk all see the types.
@@ -392,7 +492,11 @@ router.register(r"routing/policy-rules", RoutingPolicyRuleViewSet,
 router.register(r"routing/keychains", RoutingKeychainViewSet,
                 basename="routingkeychain")
 router.register(r"routing/bfd-profiles", BFDProfileViewSet, basename="bfdprofile")
+router.register(r"routing/rpki-caches", RPKICacheViewSet, basename="rpkicache")
+router.register(r"routing/roas", ROAViewSet, basename="roa")
 router.register(r"routing/static-routes", StaticRouteViewSet, basename="staticroute")
+# `ip rule` rows; `routing/policy-rules` is the route-map rule endpoint.
+router.register(r"routing/ip-rules", PolicyRuleViewSet, basename="policyrule")
 router.register(r"routing/bgp-instances", BGPInstanceViewSet, basename="bgpinstance")
 router.register(r"routing/bgp-address-families", BGPAddressFamilyViewSet,
                 basename="bgpaddressfamily")
@@ -400,6 +504,7 @@ router.register(r"routing/redistributions", RedistributionViewSet,
                 basename="redistribution")
 router.register(r"routing/bgp-peer-groups", BGPPeerGroupViewSet, basename="bgppeergroup")
 router.register(r"routing/bgp-sessions", BGPSessionViewSet, basename="bgpsession")
+router.register(r"routing/bgp-neighbor-afs", BGPNeighborAFViewSet, basename="bgpneighboraf")
 router.register(r"routing/ospf-areas", OSPFAreaViewSet, basename="ospfarea")
 router.register(r"routing/ospf-instances", OSPFInstanceViewSet, basename="ospfinstance")
 router.register(r"routing/ospf-interfaces", OSPFInterfaceViewSet, basename="ospfinterface")
@@ -409,6 +514,8 @@ router.register(r"routing/eigrp-instances", EIGRPInstanceViewSet, basename="eigr
 router.register(r"routing/eigrp-interfaces", EIGRPInterfaceViewSet, basename="eigrpinterface")
 router.register(r"routing/vteps", VTEPViewSet, basename="vtep")
 router.register(r"routing/ethernet-segments", EthernetSegmentViewSet, basename="ethernetsegment")
+router.register(r"routing/ethernet-segment-members", EthernetSegmentMemberViewSet,
+                basename="ethernetsegmentmember")
 router.register(r"routing/ldp-instances", LDPInstanceViewSet, basename="ldpinstance")
 router.register(r"routing/vtep-memberships", VTEPMembershipViewSet, basename="vtepmembership")
 router.register(r"services",      ServiceViewSet,     basename="service")
@@ -422,6 +529,8 @@ router.register(r"console-ports", ConsolePortViewSet, basename="console-port")
 router.register(r"console-server-ports", ConsoleServerPortViewSet, basename="console-server-port")
 router.register(r"power-ports",   PowerPortViewSet,   basename="power-port")
 router.register(r"power-outlets", PowerOutletViewSet, basename="power-outlet")
+router.register(r"cooling-intakes", CoolingIntakeViewSet, basename="cooling-intake")
+router.register(r"cooling-outflows", CoolingOutflowViewSet, basename="cooling-outflow")
 router.register(r"aux-ports",     AuxPortViewSet,     basename="aux-port")
 router.register(r"antennas", AntennaViewSet, basename="antenna")
 router.register(r"interface-templates", InterfaceTemplateViewSet, basename="interface-template")
@@ -430,6 +539,8 @@ router.register(r"console-port-templates", ConsolePortTemplateViewSet, basename=
 router.register(r"console-server-port-templates", ConsoleServerPortTemplateViewSet, basename="console-server-port-template")
 router.register(r"power-port-templates", PowerPortTemplateViewSet, basename="power-port-template")
 router.register(r"power-outlet-templates", PowerOutletTemplateViewSet, basename="power-outlet-template")
+router.register(r"cooling-intake-templates", CoolingIntakeTemplateViewSet, basename="cooling-intake-template")
+router.register(r"cooling-outflow-templates", CoolingOutflowTemplateViewSet, basename="cooling-outflow-template")
 router.register(r"rear-port-templates", RearPortTemplateViewSet, basename="rear-port-template")
 router.register(r"front-port-templates", FrontPortTemplateViewSet, basename="front-port-template")
 router.register(r"aux-port-templates", AuxPortTemplateViewSet, basename="aux-port-template")
@@ -441,9 +552,18 @@ router.register(r"device-bays", DeviceBayViewSet, basename="device-bay")
 router.register(r"module-bay-templates", ModuleBayTemplateViewSet, basename="module-bay-template")
 router.register(r"module-bays", ModuleBayViewSet, basename="module-bay")
 router.register(r"module-types", ModuleTypeViewSet, basename="module-type")
+router.register(r"model-packs", ModelPackViewSet, basename="model-pack")
+router.register(r"accessory-types", AccessoryTypeViewSet, basename="accessory-type")
+router.register(r"port-parts", PortPartViewSet, basename="port-part")
+router.register(r"rack-kits", RackKitViewSet, basename="rack-kit")
+router.register(r"rack-pathways", RackPathwayViewSet, basename="rack-pathway")
+router.register(r"cable-ways", CableWayViewSet, basename="cable-way")
 router.register(r"topology-views", TopologyViewViewSet, basename="topology-view")
 router.register(r"floor-tile-types", FloorTileTypeViewSet, basename="floor-tile-type")
 router.register(r"floor-plans", FloorPlanViewSet, basename="floor-plan")
+router.register(r"floor-plan-stacks", FloorPlanStackViewSet, basename="floor-plan-stack")
+# The floor plan detail panels' layouts (tenant admins; api.panel_layouts).
+router.register(r"panel-layouts", PanelLayoutViewSet, basename="panel-layout")
 router.register(r"floor-plan-tiles", FloorPlanTileViewSet, basename="floor-plan-tile")
 router.register(r"floor-plan-trays", FloorPlanTrayViewSet, basename="floor-plan-tray")
 router.register(
@@ -454,10 +574,23 @@ router.register(
 router.register(
     r"floor-plan-walls", FloorPlanWallViewSet, basename="floor-plan-wall"
 )
+router.register(
+    r"floor-plan-areas", FloorPlanAreaViewSet, basename="floor-plan-area"
+)
+router.register(
+    r"floor-plan-labels", FloorPlanLabelViewSet, basename="floor-plan-label"
+)
 router.register(r"cable-routes", CableRouteViewSet, basename="cable-route")
 router.register(r"module-interface-templates", ModuleInterfaceTemplateViewSet, basename="module-interface-template")
+router.register(r"module-power-port-templates", ModulePowerPortTemplateViewSet, basename="module-power-port-template")
+router.register(r"module-rear-port-templates", ModuleRearPortTemplateViewSet, basename="module-rear-port-template")
+router.register(r"module-front-port-templates", ModuleFrontPortTemplateViewSet, basename="module-front-port-template")
 router.register(r"modules", ModuleViewSet, basename="module")
 router.register(r"cables",        CableViewSet,       basename="cable")
+# Device dependencies and their media catalog (#450).
+router.register(r"device-dependencies", DeviceDependencyViewSet,
+                basename="device-dependency")
+router.register(r"dependency-media", DependencyMediumViewSet, basename="dependency-medium")
 router.register(r"port-reservations", PortReservationViewSet, basename="port-reservation")
 router.register(r"fiber-settings", FiberSettingsViewSet, basename="fiber-settings")
 router.register(r"custom-fields", CustomFieldViewSet, basename="custom-field")
@@ -486,10 +619,15 @@ router.register(r"virt-networks", VirtNetworkViewSet, basename="virt-network")
 router.register(r"virt-placement-rules", VirtPlacementRuleViewSet,
                 basename="virt-placement-rule")
 router.register(r"deploy-runs",   DeployRunViewSet,   basename="deploy-run")
+router.register(r"deploy-pipelines", DeployPipelineViewSet, basename="deploy-pipeline")
+router.register(r"deploy-pipeline-runs", DeployPipelineRunViewSet,
+                basename="deploy-pipeline-run")
 router.register(r"config-states", DeviceConfigStateViewSet, basename="config-state")
 router.register(r"config-snapshots", DeviceConfigSnapshotViewSet, basename="config-snapshot")
 router.register(r"journal",       JournalEntryViewSet, basename="journal")
 router.register(r"compliance-rules", ComplianceRuleViewSet, basename="compliance-rule")
+router.register(r"eol/custom-products", EolCustomProductViewSet,
+                basename="eol-custom-product")
 router.register(r"users",         UserViewSet,        basename="user")
 router.register(r"groups",        GroupViewSet,       basename="group")
 router.register(r"object-permissions", ObjectPermissionViewSet, basename="object-permission")
@@ -501,10 +639,9 @@ router.register(r"tenant-ldap-group-mappings", TenantLDAPGroupMappingViewSet, ba
 urlpatterns = [
     # OpenAPI schema + interactive reference. /api/ lands on the docs so hitting
     # the API root gives the object-grouped reference, not the raw router index.
-    # Generating the schema walks every viewset and takes well over a minute
-    # on this API; it only changes with the code, so one copy an hour is
-    # plenty for the people who write templates against it.
-    path("schema/", cache_page(60 * 60)(SpectacularAPIView.as_view()), name="schema"),
+    # Generating the schema walks every viewset; the view caches one copy
+    # per release, after the permission check (schema_view.py).
+    path("schema/", CachedSpectacularAPIView.as_view(), name="schema"),
     path("docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="docs"),
     path("docs/redoc/", SpectacularRedocView.as_view(url_name="schema"), name="redoc"),
     path("", RedirectView.as_view(pattern_name="docs", permanent=False), name="api-root"),
@@ -518,9 +655,40 @@ urlpatterns = [
     path("presence/leave/", presence_leave, name="presence-leave"),
     path("presence/", presence_list, name="presence-list"),
     path("compliance/evaluate/", compliance_evaluate, name="compliance-evaluate"),
+    path("compliance/summary/", compliance_summary, name="compliance-summary"),
+    path("compliance/triage/", compliance_triage, name="compliance-triage"),
     path("compliance/object-types/", compliance_object_types, name="compliance-object-types"),
+    path("compliance/fields/", compliance_fields, name="compliance-fields"),
     path("compliance/devices/<uuid:device_id>/", compliance_device_status,
          name="compliance-device-status"),
+    path("eol/settings/", eol_settings, name="eol-settings"),
+    path("eol/refresh/", eol_refresh, name="eol-refresh"),
+    path("eol/import/", eol_import, name="eol-import"),
+    path("eol/products/", eol_products, name="eol-products"),
+    path("eol/products/<slug:source>/<str:name>/", eol_product, name="eol-product"),
+    path("eol/platforms/<uuid:platform_id>/", eol_platform_mapping,
+         name="eol-platform-mapping"),
+    path("vulnerabilities/settings/", vulnerability_settings,
+         name="vulnerability-settings"),
+    path("vulnerabilities/import/", vulnerability_import, name="vulnerability-import"),
+    path("vulnerabilities/sync/", vuln_browser.sync_start, name="vulnerability-sync"),
+    path("vulnerabilities/sync/<uuid:run_id>/", vulnerability_sync_run,
+         name="vulnerability-sync-run"),
+    path("vulnerabilities/sync/<uuid:run_id>/nvd/", vuln_browser.sync_nvd,
+         name="vulnerability-sync-nvd"),
+    path("vulnerabilities/sync/<uuid:run_id>/epss-plan/", vuln_browser.sync_epss_plan,
+         name="vulnerability-sync-epss-plan"),
+    path("vulnerabilities/sync/<uuid:run_id>/epss/", vuln_browser.sync_epss,
+         name="vulnerability-sync-epss"),
+    path("vulnerabilities/sync/<uuid:run_id>/osv-ids/", vuln_browser.sync_osv_ids,
+         name="vulnerability-sync-osv-ids"),
+    path("vulnerabilities/sync/<uuid:run_id>/osv/", vuln_browser.sync_osv,
+         name="vulnerability-sync-osv"),
+    path("vulnerabilities/sync/<uuid:run_id>/finish/", vuln_browser.sync_finish,
+         name="vulnerability-sync-finish"),
+    path("vulnerabilities/refresh/", vulnerability_refresh, name="vulnerability-refresh"),
+    path("vulnerabilities/cpe/search/", vulnerability_cpe_search,
+         name="vulnerability-cpe-search"),
     path("rbac/object-types/", rbac_object_types, name="rbac-object-types"),
     path("rbac/site-role/", create_site_role, name="rbac-site-role"),
     path("users/<int:user_id>/access-summary/", user_access_summary,
@@ -533,6 +701,30 @@ urlpatterns = [
          name="people-group-detail"),
     path("people/<int:pk>/", PersonDetail.as_view(), name="people-detail"),
     path("inventory/ansible/", ansible_inventory, name="inventory-ansible"),
+    path("sbom/", sbom, name="sbom"),
+    # The Lifecycle page (#436): end dates per device and VM, soonest first.
+    # The Inventory page (docs/dcim/stock.md): items and installed modules.
+    path("inventory/", InventoryViewSet.as_view({"get": "list"}), name="inventory-list"),
+    path("inventory/facets/", InventoryViewSet.as_view({"get": "table_facets"}),
+         name="inventory-facets"),
+    path("inventory/table-ids/", InventoryViewSet.as_view({"get": "table_ids"}),
+         name="inventory-table-ids"),
+    path("inventory/counts/", InventoryViewSet.as_view({"get": "counts"}),
+         name="inventory-counts"),
+    path("inventory/report/", inventory_report_view, name="inventory-report"),
+    path("inventory/report/<str:token>/", inventory_report_file_view,
+         name="inventory-report-file"),
+    # The Counts view's rail: the same rows, so the same facets.
+    path("inventory/counts/facets/", InventoryViewSet.as_view({"get": "counts_facets"}),
+         name="inventory-counts-facets"),
+    path("lifecycle/", LifecycleViewSet.as_view({"get": "list"}), name="lifecycle-overview"),
+    path("lifecycle/facets/", LifecycleViewSet.as_view({"get": "table_facets"}),
+         name="lifecycle-facets"),
+    path("lifecycle/table-ids/", LifecycleViewSet.as_view({"get": "table_ids"}),
+         name="lifecycle-table-ids"),
+    path("lifecycle/summary/", LifecycleViewSet.as_view({"get": "summary"}),
+         name="lifecycle-summary"),
+    path("lifecycle/versions/", software_versions_summary, name="lifecycle-versions"),
     path("virtual-machines/<uuid:pk>/render/", vm_render_view, name="vm-render"),
     # Generic round-trip export/import (any IO-capable object type).
     path("io/types/", io_types_view, name="io-types"),
@@ -552,20 +744,46 @@ urlpatterns = [
     # CSP violation report sink (unauthenticated; the browser posts here per the
     # Content-Security-Policy report-uri set at the nginx edge).
     path("csp-report/", csp_report, name="csp-report"),
+    # Status LED states for the 3D room, the viewers and LED overlays.
+    path("device-leds/", device_leds_view, name="device-leds"),
     path("topology/", topology_view, name="topology"),
     path("routing/topology/bgp/", bgp_topology_view, name="routing-topology-bgp"),
     path("topology/logical/", topology_logical_view, name="topology-logical"),
+    # The Dependencies layer (#450).
+    path("topology/dependencies/", topology_dependencies_view,
+         name="topology-dependencies"),
     path("topology/summary/", topology_summary_view, name="topology-summary"),
     # The Diagram as a PDF (WeasyPrint); ?print=1 answers with a short-lived link.
     path("topology/export/pdf/", topology_pdf_view, name="topology-export-pdf"),
     path("topology/export/pdf/<str:token>/", topology_pdf_file_view,
          name="topology-export-pdf-file"),
+    # The topology report: the drawing above plus cover, chapters and tables.
+    path("topology/report/", topology_report_view, name="topology-report"),
+    path("topology/report/job/<str:token>/", topology_report_job_view,
+         name="topology-report-job"),
+    path("topology/report/job/<str:token>/file/", topology_report_job_file_view,
+         name="topology-report-job-file"),
+    path("topology/report/<str:token>/", topology_report_file_view,
+         name="topology-report-file"),
+    # Any diagram as a PDF, by kind (#163); the topology paths above are the
+    # same views.
+    path("diagram/export/pdf/", topology_pdf_view, name="diagram-export-pdf"),
+    path("diagram/export/pdf/<str:token>/", topology_pdf_file_view,
+         name="diagram-export-pdf-file"),
     path("customization/meta/", customization_meta, name="customization-meta"),
     path("customization/object-labels/", object_labels, name="customization-object-labels"),
     path("oui/status/", oui_status, name="oui-status"),
     path("oui/import/", oui_import, name="oui-import"),
     path("oui/import/<uuid:run_id>/", oui_import_run, name="oui-import-run"),
-    path("macs/", mac_list_view, name="macs"),
+    path("port-utilization/", PortUtilizationViewSet.as_view({"get": "list"}),
+         name="port-utilization"),
+    path("port-utilization/facets/", PortUtilizationViewSet.as_view({"get": "table_facets"}),
+         name="port-utilization-facets"),
+    path("port-utilization/table-ids/", PortUtilizationViewSet.as_view({"get": "table_ids"}),
+         name="port-utilization-table-ids"),
+    path("macs/", MacListViewSet.as_view({"get": "list"}), name="macs"),
+    path("macs/facets/", MacListViewSet.as_view({"get": "table_facets"}), name="macs-facets"),
+    path("macs/table-ids/", MacListViewSet.as_view({"get": "table_ids"}), name="macs-table-ids"),
     path("macs/bulk-remove/", mac_bulk_remove_view, name="macs-bulk-remove"),
     # Ahead of the router so it wins over the mac-addresses detail route.
     path(
@@ -579,6 +797,21 @@ urlpatterns = [
     path("list-fields/", list_fields_view, name="list-fields"),
     path("monitoring/", include("monitoring.api_urls")),
     path("zabbix/", include("zabbix.api_urls")),
+    path("oxidized/", include("oxidized.api_urls")),
+    # Configs a person stores on a device (integrations.stored_configs).
+    path("devices/<uuid:device_id>/stored-configs/", DeviceConfigVersionsView.as_view(),
+         name="device-stored-configs"),
+    path("devices/<uuid:device_id>/stored-configs/diff/",
+         DeviceConfigVersionDiffView.as_view(), name="device-stored-config-diff"),
+    path("devices/<uuid:device_id>/stored-configs/<uuid:version_id>/",
+         DeviceConfigVersionView.as_view(), name="device-stored-config"),
+    path("prtg/", include("prtg.api_urls")),
+    # Device profiles: /api/device-profiles/ and /api/device-profile-assignments/.
+    path("", include("profiles.api_urls")),
+    # Vulnerability mappings, matches, policy and per-object lists (#451).
+    path("", include("vulnerabilities.api_urls")),
+    # Built-in discovery: profiles, runs, per-host packages (#451 B2).
+    path("", include("discovery.api_urls")),
     path("planning/", include("planning.api_urls")),
     path("outpost/", include("monitoring.outpost_urls")),
     # Background job queue admin (RQ introspection) - gated on jobs.manage.
@@ -630,6 +863,11 @@ urlpatterns = [
     path("auth/sso/<slug:slug>/acs/", sso_acs, name="sso-acs"),
     path("auth/sso/<slug:slug>/metadata/", sso_metadata, name="sso-metadata"),
     path("auth/set-password/", set_password_api, name="auth-set-password"),
+    # Self-service password change (session + CSRF) and reset by email (#492).
+    path("auth/password/change/", password_change_api, name="auth-password-change"),
+    path("auth/password-reset/", password_reset_request_api, name="auth-password-reset"),
+    path("auth/password-reset/confirm/", password_reset_confirm_api,
+         name="auth-password-reset-confirm"),
     path("auth/mfa/verify/", mfa_verify_api, name="auth-mfa-verify"),
     path("auth/mfa/resend/", mfa_resend_api, name="auth-mfa-resend"),
     path("auth/mfa/totp/setup/", totp_setup_api, name="auth-totp-setup"),
@@ -680,8 +918,16 @@ urlpatterns = [
          name="tenant-settings-email-test"),
     path("tenant-settings/digest/test/", tenant_settings_mod.tenant_test_digest,
          name="tenant-settings-digest-test"),
+    path("tenant-settings/report-cover/", tenant_settings_mod.tenant_report_cover,
+         name="tenant-settings-report-cover"),
     # First-run onboarding wizard state (any tenant member; core/tenant_settings).
     path("onboarding/", tenant_settings_mod.onboarding_state, name="onboarding"),
+    # First-time setup wizard and the getting-started list (core/setup.py).
+    path("setup/", core_setup.setup_state, name="setup"),
+    path("setup/complete/", core_setup.setup_complete, name="setup-complete"),
+    path("setup/checklist/", core_setup.setup_checklist, name="setup-checklist"),
+    path("setup/checklist/dismiss/", core_setup.setup_checklist_dismiss,
+         name="setup-checklist-dismiss"),
     # Per-SITE settings (email v1) - site-admin gated, see core.site_settings.
     path("sites/<uuid:site_id>/settings/", site_settings_mod.site_settings,
          name="site-settings"),
@@ -712,10 +958,14 @@ urlpatterns = [
     # In-app updates - current version + available releases (users.manage).
     path("health/", deployment.health, name="health"),
     path("system/info/", deployment.system_info, name="system-info"),
+    path("system/sbom/", deployment.system_sbom, name="system-sbom"),
     path("system/updates/", deployment.system_updates, name="system-updates"),
     path("system/upgrade-notes/", deployment.upgrade_notes, name="system-upgrade-notes"),
     path("system/upgrade-notes/ack/", deployment.upgrade_notes_ack,
          name="system-upgrade-notes-ack"),
+    # Release highlights for the signed-in user (core.whats_new).
+    path("whats-new/", whats_new_api.whats_new_state, name="whats-new"),
+    path("whats-new/seen/", whats_new_api.whats_new_seen, name="whats-new-seen"),
     path("system/upgrade/", upgrade.system_upgrade, name="system-upgrade"),
     path("system/upgrade/upload/", upgrade.system_upgrade_upload,
          name="system-upgrade-upload"),
@@ -737,10 +987,20 @@ urlpatterns = [
          name="tenant-ldap-groups"),
     path("prefs/dashboard/", dashboard_prefs.dashboard_pref,
          name="dashboard-pref"),
+    path("prefs/sidebar/default/", sidebar_prefs.sidebar_default,
+         name="sidebar-pref-default"),
     path("prefs/columns/", column_prefs.column_prefs_bulk, name="column-prefs-bulk"),
     path("prefs/columns/<slug:table_id>/", column_prefs.column_pref,
          name="column-pref"),
     path("prefs/columns/<slug:table_id>/default/",
          column_prefs.column_pref_default, name="column-pref-default"),
+    path("prefs/presets/", layout_presets.presets, name="layout-presets"),
+    path("prefs/presets/<uuid:pk>/", layout_presets.preset_detail,
+         name="layout-preset"),
+    path("prefs/presets/<uuid:pk>/reset/", layout_presets.preset_reset,
+         name="layout-preset-reset"),
+    # Signed by the target's secret, not a session: see integrations.script_targets.
+    path("deploy-runs/<uuid:run_id>/result/", DeployResultView.as_view(),
+         name="deploy-run-result"),
     *router.urls,
 ]

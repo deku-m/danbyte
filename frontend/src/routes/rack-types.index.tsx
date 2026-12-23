@@ -5,7 +5,8 @@ import { useCallback, useMemo, useState } from "react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
-import type { Paginated, RackType } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import type { RackType } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import {
   AlertDialog,
@@ -24,13 +25,14 @@ import { TableActions } from "@/components/table-actions"
 import { useMe } from "@/lib/use-me"
 import { apiErrorToast } from "@/lib/api-toast"
 import { DeviceTypeImportDialog } from "@/components/device-type-import-dialog"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/rack-types/")({
   component: RackTypesPage,
 })
 
 function RackTypesPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<RackType | null>(null)
   const { canDo, humanIds } = useMe()
   const canAdd = canDo("racktype", "add")
@@ -43,7 +45,7 @@ function RackTypesPage() {
   const query = useQuery({
     queryKey: ["rack-types", q],
     queryFn: () =>
-      api<Paginated<RackType>>(
+      apiAll<RackType>(
         `/api/rack-types/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -73,26 +75,26 @@ function RackTypesPage() {
         onChange: setQ,
         placeholder: "Filter by name, manufacturer…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/rack-types/new">Add rack type</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="racktype" />
-          {canAdd && (
-            <>
-              {/* The NetBox library's rack-types folder, through the same
-                  import the device types use. */}
-              {canImport && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setImporting(true)}
-                >
-                  Import from library
-                </Button>
-              )}
-              <Button size="sm" asChild>
-                <Link to="/rack-types/new">Add rack type</Link>
-              </Button>
-            </>
+          {/* The NetBox library's rack-types folder, through the same
+              import the device types use. */}
+          {canAdd && canImport && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setImporting(true)}
+            >
+              Import from library
+            </Button>
           )}
         </>
       }

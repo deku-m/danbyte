@@ -162,7 +162,7 @@ find "$UPG_ROOT" -mindepth 1 -maxdepth 1 -type d ! -name recover -exec chmod 700
 
 # Facts only the running release can answer, with its own code and .env.
 cp -p "$HERE/dbtool.py" "$WORK/dbtool.py" || fail "cannot write to $WORK"
-DANBYTE_UPGRADE_MAIL="$WORK/mail.json" run 300 "$PY" "$WORK/dbtool.py" probe \
+DANBYTE_UPGRADE_MAIL="$WORK/mail.json" DANBYTE_UPGRADE_SRC="$SRC" run 300 "$PY" "$WORK/dbtool.py" probe \
   || fail "the running release could not be inspected: $(tail_out)" true
 probe() { sed -n "s/^$1=//p" "$OUT" | tail -n 1; }
 P_DB_SIZE=$(probe db_size); P_DB_ROLLBACK=$(probe db_rollback); P_DB_WHY=$(probe db_rollback_why)
@@ -170,6 +170,15 @@ P_REDIS=$(probe redis); P_HELD=$(probe held); P_PLUGINS=$(probe pip_plugins); P_
 [ "$P_REDIS" = 1 ] || fail "Redis does not answer: $(probe redis_error)" true
 [ -z "$P_HELD" ] || fail "the site is held by something else: $P_HELD" true
 j_set db_rollback "${P_DB_ROLLBACK:-0}"
+# Prefixes whose cidr is not an address (#501): migration api.0265 rewrites
+# the ones the API would accept and stops on the rest, so stop here first.
+P_PFX_FIX=$(probe prefix_repair); P_PFX_BAD=$(probe prefix_unrepairable)
+if [ "${P_PFX_BAD:-0}" != 0 ]; then
+  fail "$P_PFX_BAD prefix(es) hold a cidr that is not a network, which the upgrade will not guess or delete; nothing was changed. Give each a valid CIDR in Danbyte (or delete it there), then upgrade again: $(probe prefix_unrepairable_rows)"
+fi
+[ "${P_PFX_FIX:-0}" = 0 ] \
+  || warn "$P_PFX_FIX prefix cidr(s) with spaces or a netmask are rewritten to CIDR form by migration api.0265; the upgrade log lists each one"
+[ -z "$(probe prefix_error)" ] || warn "the prefix cidr survey failed: $(probe prefix_error)"
 if [ "$KIND" = bundle ]; then
   _newpy=$("$SRC/vendor/python/bin/python3" -c 'import sys;print("%d.%d" % sys.version_info[:2])' 2>/dev/null)
   [ -n "$_newpy" ] || fail "the bundle's Python does not run on this host"
@@ -238,6 +247,10 @@ if [ "$KIND" = git ]; then
   # shellcheck disable=SC2016
   run 1800 sh -c 'cd "$1" && npm run build' _ "$SRC/frontend" \
     || fail "frontend build failed: $(tail_out)" true
+  # A release with requirements.lock installs exactly its pins, each file
+  # checked against its sha256 (#451); an older target, its floors.
+  REQ=requirements.txt; HASHES=""
+  [ -f "$SRC/requirements.lock" ] && { REQ=requirements.lock; HASHES=--require-hashes; }
   UV=""
   for _u in "$(command -v uv 2>/dev/null)" "$HOME/.local/bin/uv" "$HOME/.cargo/bin/uv" "$APP/.venv/bin/uv"; do
     [ -n "$_u" ] && [ -x "$_u" ] && { UV="$_u"; break; }
@@ -247,11 +260,13 @@ if [ "$KIND" = git ]; then
     # the install during the downtime needs nothing new.
     run 600 "$UV" venv -q --python "$PY" "$WORK/depcheck" \
       || fail "a scratch virtualenv could not be made: $(tail_out)" true
-    run 1800 "$UV" pip install -q --python "$WORK/depcheck/bin/python" -r "$SRC/requirements.txt" \
+    # shellcheck disable=SC2086  # $HASHES is one flag or none
+    run 1800 "$UV" pip install -q --python "$WORK/depcheck/bin/python" $HASHES -r "$SRC/$REQ" \
       || fail "the new dependencies could not be resolved: $(tail_out)" true
     rm -rf "$WORK/depcheck"
   elif [ -x "$APP/.venv/bin/pip" ]; then
-    run 1800 "$APP/.venv/bin/pip" download -q -d "$WORK/wheels" -r "$SRC/requirements.txt" \
+    # shellcheck disable=SC2086
+    run 1800 "$APP/.venv/bin/pip" download -q -d "$WORK/wheels" $HASHES -r "$SRC/$REQ" \
       || fail "the new dependencies could not be downloaded: $(tail_out)" true
   else
     fail "no uv or pip to install the dependencies with"
@@ -323,6 +338,7 @@ fi
 if ! grep -qE '^DANBYTE_LOG_DIR=' "$APP/.env" && [ -d /var/log/danbyte ] && [ -w /var/log/danbyte ]; then
   printf '\nDANBYTE_LOG_DIR=/var/log/danbyte\n' >>"$APP/.env"
 fi
+dropins_save || fail "could not keep a copy of the unit drop-ins"
 run 300 make -s -C "$APP" link-units || fail "the new unit files could not be linked: $(tail_out)"
 link_snapshot "$STATE_DIR/links-after"
 LC_ALL=C comm -13 "$STATE_DIR/links-before" "$STATE_DIR/links-after" >"$STATE_DIR/new-links"
@@ -335,10 +351,12 @@ step_begin deps 55
 j_set deps_started 1
 if [ "$KIND" = git ]; then
   if [ -n "$UV" ]; then
-    run 1800 "$UV" pip install -q --python "$PY" -r "$APP/requirements.txt" \
+    # shellcheck disable=SC2086
+    run 1800 "$UV" pip install -q --python "$PY" $HASHES -r "$APP/$REQ" \
       || fail "dependency install failed: $(tail_out)"
   else
-    run 1800 "$APP/.venv/bin/pip" install -q --find-links "$WORK/wheels" -r "$APP/requirements.txt" \
+    # shellcheck disable=SC2086
+    run 1800 "$APP/.venv/bin/pip" install -q --find-links "$WORK/wheels" $HASHES -r "$APP/$REQ" \
       || fail "dependency install failed: $(tail_out)"
   fi
 else
@@ -432,6 +450,12 @@ if [ -d "$APP/staticfiles" ]; then
     [ "$_c" != 403 ] || warn "nginx answers HTTP 403 for /static/: it cannot read $APP/staticfiles (every folder above it needs o+x)"
   fi
 fi
+# nginx serves the frontend's build files from disk too (#485); one it
+# cannot read still comes from the frontend server, only slower.
+if [ -d "$APP/frontend/dist/client" ]; then
+  chmod -R u=rwX,go=rX "$APP/frontend/dist/client" 2>/dev/null \
+    || warn "some frontend build files could not be made readable for the web server"
+fi
 # Private uploads are served only through Django since 0.16.12 (#227).
 for _d in documents image-attachments floor-plans oui-imports outpost-releases script-outputs; do
   [ -d "$APP/media/$_d" ] && chmod -R o-rwx "$APP/media/$_d" 2>/dev/null
@@ -469,7 +493,9 @@ if [ -n "$_serve" ]; then
   wait_health "${DANBYTE_UPGRADE_HEALTH_WAIT:-120}" "$VERSION" || fail "the new release did not answer healthy: $HEALTH"
   _h=$(app_hosts | awk '{print $1}')
   _c=$(http_code "http://127.0.0.1:8000/admin/login/" -H "Host: $_h" -H 'X-Forwarded-Proto: https' -H "@$WORK/probe.hdr")
-  [ "$_c" = 200 ] || fail "the admin login page answered HTTP $_c"
+  # 302: it hands off to the app's sign-in. A 400 here is a host or proxy
+  # setting the new release refuses.
+  case "$_c" in 200|302) ;; *) fail "the admin login page answered HTTP $_c" ;; esac
 fi
 # shellcheck disable=SC2086
 start_units 0 $_ui || fail "the frontend units did not start"

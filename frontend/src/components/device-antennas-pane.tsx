@@ -3,7 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { Pencil, Trash2 } from "lucide-react"
 
-import { api, type Antenna, type Paginated } from "@/lib/api"
+import { api, type Antenna } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -20,6 +21,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { ScrollFrame } from "@/components/table-scroll"
 import { Section } from "@/components/ui/section"
 import { QueryError } from "@/components/query-error"
 import {
@@ -46,7 +48,7 @@ import { PlanStaged, useSaveObject } from "@/lib/save-object"
 export function useDeviceAntennas(deviceId: string) {
   return useQuery({
     queryKey: ["device-antennas", deviceId],
-    queryFn: () => api<Paginated<Antenna>>(`/api/antennas/?device=${deviceId}`),
+    queryFn: () => apiAll<Antenna>(`/api/antennas/?device=${deviceId}`),
   })
 }
 
@@ -160,7 +162,7 @@ export function DeviceAntennasPane({ deviceId }: { deviceId: string }) {
       ) : q.isLoading ? (
         <p className="p-4 text-sm text-muted-foreground">Loading…</p>
       ) : (
-        <div className="overflow-x-auto">
+        <ScrollFrame>
           <Table>
             <TableHeader>
               <TableRow>
@@ -185,7 +187,7 @@ export function DeviceAntennasPane({ deviceId }: { deviceId: string }) {
               ))}
             </TableBody>
           </Table>
-        </div>
+        </ScrollFrame>
       )}
       {editing && (
         <AntennaDialog

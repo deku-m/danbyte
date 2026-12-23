@@ -4,16 +4,18 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type IPSecProfile, type Paginated } from "@/lib/api"
+import { type IPSecProfile } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { numidColumn } from "@/components/cells/numid"
 import { RowActions } from "@/components/row-actions"
 import { IPSecProfileDeleteDialog } from "@/components/ipsec-profile-delete-dialog"
 import { IPSecProfileBulkBar } from "@/components/ipsec-profile-bulk-bar"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/ipsec-profiles/")({
   component: IPSecProfilesPage,
@@ -22,14 +24,14 @@ export const Route = createFileRoute("/ipsec-profiles/")({
 function IPSecProfilesPage() {
   const { canDo } = useMe()
   const canAdd = canDo("ipsecprofile", "add")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<IPSecProfile | null>(null)
   const [selectedRows, setSelectedRows] = useState<IPSecProfile[]>([])
   const { humanIds } = useMe()
 
   const query = useQuery({
     queryKey: ["ipsec-profiles"],
-    queryFn: () => api<Paginated<IPSecProfile>>("/api/ipsec-profiles/"),
+    queryFn: () => apiAll<IPSecProfile>("/api/ipsec-profiles/"),
   })
 
   const allRows = query.data?.results ?? []
@@ -52,7 +54,7 @@ function IPSecProfilesPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  } = useUrlTableFilters(columns, rows)
 
   return (
     <ListPageShell
@@ -64,14 +66,16 @@ function IPSecProfilesPage() {
         filters: { snapshot, restore, activeCount },
       }}
       search={{ value: q, onChange: setQ, placeholder: "Filter profiles…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/ipsec-profiles/new">Add profile</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="ipsecprofile" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/ipsec-profiles/new">Add profile</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

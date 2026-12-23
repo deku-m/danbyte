@@ -41,6 +41,33 @@ def clean_display_timezone(value: str) -> str:
     return canonical
 
 
+def clean_vector_url(value: str) -> str:
+    """One https TileJSON or style URL with a host, no credentials and no
+    tile placeholders; blank stays blank (the default source)."""
+    from urllib.parse import urlsplit
+
+    value = (value or "").strip()
+    if not value:
+        return ""
+    try:
+        parts = urlsplit(value)
+        parts.port  # noqa: B018 - raises on a port that is not a number
+    except ValueError:
+        raise serializers.ValidationError("Not a valid URL.") from None
+    if parts.scheme != "https":
+        raise serializers.ValidationError("Vector source URL must be https://.")
+    if not parts.hostname or parts.username or parts.password:
+        raise serializers.ValidationError(
+            "Give a host, without a user name or password in the URL."
+        )
+    if re.search(r"[{}<>\"'\\\s]", value):
+        raise serializers.ValidationError(
+            "One TileJSON or style URL, without {z}/{x}/{y} placeholders "
+            "(e.g. https://tiles.example.com/shortbread/tilejson.json)."
+        )
+    return value
+
+
 class DeploymentSettingsSerializer(serializers.ModelSerializer):
     # Write-only secret; never serialised back. A blank value on update leaves
     # the stored password untouched (so the form needn't re-enter it).
@@ -104,6 +131,7 @@ class DeploymentSettingsSerializer(serializers.ModelSerializer):
             "vault_addr",
             "vault_mount",
             "vault_verify_tls",
+            "vault_allow_http",
             "vault_token",
             "vault_token_set",
             "azure_vault_url",
@@ -116,6 +144,10 @@ class DeploymentSettingsSerializer(serializers.ModelSerializer):
             "map_tile_attribution",
             "map_satellite_url",
             "map_satellite_attribution",
+            "map_basemap",
+            "map_vector_url",
+            "map_vector_attribution",
+            "map_label_language",
             "enhanced_site_separation",
             "allow_site_settings",
             "allow_site_editor_delegation",
@@ -150,24 +182,19 @@ class DeploymentSettingsSerializer(serializers.ModelSerializer):
             "update_window_start",
             "update_window_end",
             "upgrade_notes_done",
+            "whats_new_enabled",
             "updated_at",
         ]
         read_only_fields = ["updated_at", "config_drift_last_run", "favicon_url",
                         "login_logo_url", "upgrade_notes_done"]
 
+    # Same-origin paths: an absolute URL built from the request loses a
+    # non-443 port behind nginx (#557).
     def get_favicon_url(self, obj) -> str | None:
-        if not obj.favicon:
-            return None
-        url = obj.favicon.url
-        request = self.context.get("request")
-        return request.build_absolute_uri(url) if request else url
+        return obj.favicon.url if obj.favicon else None
 
     def get_login_logo_url(self, obj) -> str | None:
-        if not obj.login_logo:
-            return None
-        url = obj.login_logo.url
-        request = self.context.get("request")
-        return request.build_absolute_uri(url) if request else url
+        return obj.login_logo.url if obj.login_logo else None
 
     def validate_ssrf_allowlist(self, value):
         """Each entry must parse as an address/CIDR - a typo that silently
@@ -209,6 +236,51 @@ class DeploymentSettingsSerializer(serializers.ModelSerializer):
 
     def validate_map_satellite_url(self, value):
         return self.validate_map_tile_url(value)
+
+    def validate_map_vector_url(self, value):
+        """Blank = the OSMF Shortbread tiles. Otherwise one https URL of a
+        TileJSON or a MapLibre style. The browser fetches it, not the server,
+        so the SSRF guard is not the rule here; scheme and host are (#467)."""
+        return clean_vector_url(value)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if "vault_addr" in attrs or "vault_allow_http" in attrs:
+            from monitoring.secret_store_vault import vault_addr_problem
+
+            inst = self.instance
+            addr = attrs.get("vault_addr", getattr(inst, "vault_addr", "") or "")
+            allow = attrs.get("vault_allow_http", getattr(inst, "vault_allow_http", False))
+            addr = (addr or "").strip()
+            if addr:
+                problem = vault_addr_problem(addr, allow_http=bool(allow))
+                if problem:
+                    raise serializers.ValidationError({"vault_addr": problem})
+        return attrs
+
+    def validate_azure_vault_url(self, value):
+        """Blank = not configured. Otherwise https only: the bearer token and
+        the secret values travel to it (#512)."""
+        from monitoring.secret_store_azure import https_url_problem
+
+        value = (value or "").strip()
+        if value:
+            problem = https_url_problem(value, "Key Vault URL")
+            if problem:
+                raise serializers.ValidationError(problem)
+        return value
+
+    def validate_azure_authority(self, value):
+        """Blank = the public cloud. Otherwise https only: the client secret
+        is posted to it (#512)."""
+        from monitoring.secret_store_azure import https_url_problem
+
+        value = (value or "").strip()
+        if value:
+            problem = https_url_problem(value, "Sign-in endpoint")
+            if problem:
+                raise serializers.ValidationError(problem)
+        return value
 
     def validate_display_timezone(self, value):
         return clean_display_timezone(value)
@@ -273,7 +345,9 @@ def _require_manage(request):
     responses=OpenApiResponse(
         response=OpenApiTypes.OBJECT,
         description="Registered providers: kind, label, description, and the "
-        "settings fields each one needs (text | password | checkbox).",
+        "settings fields each one needs (text | password | checkbox); plus "
+        "monitoring_keys, how many MONITORING_SECRET_KEY entries are configured; "
+        "and secret_counts, how many managed secrets each store holds.",
     ),
 )
 @api_view(["GET"])
@@ -281,9 +355,26 @@ def _require_manage(request):
 def secret_store_providers_view(request):
     if not _require_manage(request):
         return Response({"detail": "users.manage required."}, status=403)
-    from monitoring.secret_store import secret_store_providers
+    from django.core.exceptions import ImproperlyConfigured
 
-    return Response({"providers": [p.payload() for p in secret_store_providers()]})
+    from monitoring.secret_store import secret_store_providers
+    from monitoring.secrets import monitoring_keys
+
+    # How many MONITORING_SECRET_KEY entries are configured (#493) - a count
+    # only, never a key, so an operator can see a rotation is in progress.
+    try:
+        key_count = len(monitoring_keys())
+    except ImproperlyConfigured:
+        key_count = 0
+    from monitoring.secret_refs import secret_counts
+
+    return Response({
+        "providers": [p.payload() for p in secret_store_providers()],
+        "monitoring_keys": key_count,
+        # How many managed secrets each store holds (#511) - counts only, so
+        # the card can warn before a switch leaves them in the old store.
+        "secret_counts": secret_counts(),
+    })
 
 
 @extend_schema(
@@ -495,6 +586,9 @@ DEVICE_FIELD_VISIBILITY_DEFAULTS = {
     "location": True,
     "cluster": False,
     "airflow": False,
+    # A device's own cooling method (#434). Off by default like airflow: the
+    # type's method is what most estates set, and racks check it either way.
+    "cooling_method": False,
     # The site map is a first-class surface - coordinates default to visible
     # so a device can be placed without a settings hunt. (Deployments that
     # stored an explicit False keep their choice; stored values win.)
@@ -528,6 +622,7 @@ FLOORPLAN_POPOVER_FIELDS = [
     # ── live state (already polled; no fetch) ──
     "utilization",
     "power",
+    "cooling",
     "weight",
     "device_count",
     "rail_count",
@@ -587,10 +682,18 @@ TOPOLOGY_CARD_FIELDS = [
     "device_type",
     "manufacturer",
     "platform",
+    "software_version",
+    "warranty_end",
     "role",
+    "description",
+    "cluster",  # printed only while the cluster device field is shown
+    "virtual_chassis",  # the stack's name and the member's position
+    "region",  # the site's region
     "site",
     "location",
+    "room",
     "rack",
+    "cabinet",  # and the DIN rail
     "tags",
 ]
 TOPOLOGY_CARD_PILLS = ("status", "monitor")
@@ -605,10 +708,11 @@ TOPOLOGY_CARD_MAX_SCOPES = 500
 
 
 class DeviceFieldVisibilitySerializer(serializers.Serializer):
-    """Exposes the 6 optional device-field visibility booleans.
+    """Exposes the optional device-field visibility booleans
+    (``DEVICE_FIELD_VISIBILITY_DEFAULTS``).
 
     On read, stored values are merged over the documented defaults. On write,
-    only the 6 known keys are persisted back to ``device_field_visibility``;
+    only the known keys are persisted back to ``device_field_visibility``;
     unknown keys are ignored.
     """
 
@@ -616,6 +720,7 @@ class DeviceFieldVisibilitySerializer(serializers.Serializer):
     location = serializers.BooleanField(required=False)
     cluster = serializers.BooleanField(required=False)
     airflow = serializers.BooleanField(required=False)
+    cooling_method = serializers.BooleanField(required=False)
     latitude = serializers.BooleanField(required=False)
     longitude = serializers.BooleanField(required=False)
 
@@ -1151,6 +1256,50 @@ def system_info(request):
 
 
 @extend_schema(
+    summary="Download Danbyte's own SBOM (CycloneDX 1.6 JSON)",
+    tags=["deployment"],
+    request=None,
+    responses={
+        (200, "application/vnd.cyclonedx+json"): OpenApiResponse(
+            response=OpenApiTypes.BINARY,
+            description="The SBOM this release shipped with, as an attachment.",
+        ),
+        404: OpenApiResponse(description="This install has no SBOM (a source checkout)."),
+    },
+)
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def system_sbom(request):
+    """Danbyte's own software bill of materials: every Python and npm package
+    this release runs on, with version, licence and supplier. The release
+    bundle and the container image ship it; it is served as shipped, never
+    generated here, so it describes the build rather than a modified tree.
+    Same gate as ``system_info``: exact versions are useful reconnaissance."""
+    if not _require_manage(request):
+        return Response({"detail": "users.manage required."}, status=403)
+    from django.http import FileResponse
+
+    from danbyte import __version__
+
+    from .version import sbom_path
+
+    path = sbom_path()
+    try:
+        fh = path.open("rb")
+    except OSError:
+        return Response(
+            {"detail": "This install has no SBOM. Release bundles and container "
+             "images ship one; on a source checkout run `make sbom`."},
+            status=404,
+        )
+    resp = FileResponse(fh, as_attachment=True, filename=f"danbyte-{__version__}.cdx.json",
+                        content_type="application/vnd.cyclonedx+json")
+    resp["Cache-Control"] = "no-store"
+    resp["X-Content-Type-Options"] = "nosniff"
+    return resp
+
+
+@extend_schema(
     summary="Available release versions and whether an update exists",
     tags=["deployment"],
     request=None,
@@ -1194,17 +1343,20 @@ def upgrade_notes_ack(request):
 @permission_classes([IsAuthenticated])
 def system_updates(request):
     """Current version + the release repo's versions (with changelog), and
-    whether a newer one exists. Read-only; ``users.manage`` only."""
+    whether a newer one exists. Read-only; ``users.manage`` only.
+
+    Answers from the cached release list only (#478, ``core.update_check``):
+    a cold cache answers ``checking`` and enqueues one background refresh, so
+    a page load never waits on the release repo."""
     if not _require_manage(request):
         return Response({"detail": "users.manage required."}, status=403)
 
-    from .github import list_releases
+    from . import update_check
     from .version import DEFAULT_RELEASE_REPO, compare_versions, is_newer, system_version
 
     cur = system_version()
     dep = DeploymentSettings.load()
     repo = dep.release_repo_url or DEFAULT_RELEASE_REPO
-    token = (dep.secrets or {}).get("release_repo_token", "")
     # Airgapped: never reach the release repo. Report the current version only;
     # bundles are uploaded and applied manually.
     if dep.disable_update_check:
@@ -1213,26 +1365,32 @@ def system_updates(request):
             "update_available": False, "disabled": True,
             "badge_hidden": dep.hide_update_badge,
         })
-    try:
-        releases = list_releases(repo, token)
-    except Exception as e:  # noqa: BLE001 - surface a friendly reason
+    entry = update_check.cached(dep)
+    if entry is None:
+        update_check.request_refresh(dep)
         return Response({
             "current": cur, "repo_url": repo, "releases": [],
-            "update_available": False, "error": str(e),
+            "update_available": False, "checking": True,
+            "badge_hidden": dep.hide_update_badge,
         })
+    releases = [dict(r) for r in entry.get("releases", [])]
     if dep.update_channel == "stable":
         releases = [r for r in releases if not r["prerelease"]]
     for r in releases:
         # Same release, pre-release suffix included: 0.17.0-dev1 is not 0.17.0.
         r["is_current"] = compare_versions(r["tag"], cur["version"]) == 0
     update_available = any(is_newer(r["tag"], cur["version"]) for r in releases)
-    return Response({
+    out = {
         "current": cur,
         "repo_url": repo,
         "releases": releases,
         "update_available": update_available,
         "badge_hidden": dep.hide_update_badge,
-    })
+        "checked_at": entry.get("checked_at"),
+    }
+    if entry.get("error"):
+        out["error"] = entry["error"]
+    return Response(out)
 
 
 @extend_schema(
@@ -1269,10 +1427,10 @@ def deployment_test_email(request):
             connection=conn,
         ).send(fail_silently=False)
     except Exception as exc:  # noqa: BLE001 - surface the SMTP error to the admin
-        from core.email import describe_smtp_error
+        from core.email import describe_smtp_error, smtp_error_text
 
         return Response(
-            {"ok": False, "detail": describe_smtp_error(exc), "error": str(exc)},
+            {"ok": False, "detail": describe_smtp_error(exc), "error": smtp_error_text(exc)},
             status=502,
         )
     return Response({"ok": True, "to": to})
@@ -1317,7 +1475,9 @@ def email_template_html(request, key: str):
         return Response({"detail": "Unknown template."}, status=404)
     _subject, html, _text = render_sample(key)
     resp = HttpResponse(inline_logo_for_preview(html), content_type="text/html; charset=utf-8")
-    # Framed by the settings page only; nothing in it runs.
+    # The settings page fetches this and shows it in a sandboxed srcdoc frame
+    # with the same policy inlined (#401). The headers still lock the URL down
+    # when it is opened or framed directly.
     resp["Content-Security-Policy"] = "default-src 'none'; img-src data:; style-src 'unsafe-inline'"
     resp["X-Frame-Options"] = "SAMEORIGIN"
     return resp

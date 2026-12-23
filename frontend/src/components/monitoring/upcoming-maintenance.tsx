@@ -2,7 +2,8 @@ import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { Wrench, Zap } from "lucide-react"
 
-import { api, type MaintenanceEvent, type Paginated } from "@/lib/api"
+import { type MaintenanceEvent } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { useDateFormat } from "@/lib/datetime"
 import { StatusBadge } from "@/components/status-badge"
 
@@ -23,7 +24,7 @@ export function UpcomingMaintenancePanel({
   const q = useQuery({
     queryKey: ["maintenance-events", "for", objectType, objectId],
     queryFn: () =>
-      api<Paginated<MaintenanceEvent>>(
+      apiAll<MaintenanceEvent>(
         `/api/monitoring/maintenance-events/?open=1&object_type=${objectType}&object_id=${objectId}`
       ),
     staleTime: 60_000,
@@ -53,8 +54,12 @@ export function UpcomingMaintenancePanel({
             </Link>
             <StatusBadge status={e.status} />
             <span className="num text-[11px] whitespace-nowrap text-muted-foreground">
-              {formatDateTime(e.starts_at)}
-              {e.ends_at ? ` → ${formatDateTime(e.ends_at)}` : ""}
+              {e.recurrence_summary || (
+                <>
+                  {formatDateTime(e.starts_at)}
+                  {e.ends_at ? ` → ${formatDateTime(e.ends_at)}` : ""}
+                </>
+              )}
             </span>
           </li>
         ))}

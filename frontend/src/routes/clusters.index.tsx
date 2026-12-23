@@ -4,7 +4,8 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Cluster, type Paginated } from "@/lib/api"
+import { type Cluster } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable } from "@/components/data-table"
 import { buildClusterColumns } from "@/components/columns/cluster-columns"
@@ -12,10 +13,11 @@ import {
   AvailabilityFramePicker,
   useSlaStatus,
 } from "@/components/monitoring/sla-status"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { ClusterDeleteDialog } from "@/components/cluster-delete-dialog"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/clusters/")({ component: ClustersPage })
 
@@ -24,13 +26,13 @@ function ClustersPage() {
   const canAdd = canDo("cluster", "add")
   const canEdit = canDo("cluster", "change")
   const canDelete = canDo("cluster", "delete")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<Cluster | null>(null)
 
   const query = useQuery({
     queryKey: ["clusters", q],
     queryFn: () =>
-      api<Paginated<Cluster>>(
+      apiAll<Cluster>(
         `/api/clusters/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -68,7 +70,7 @@ function ClustersPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, allRows)
+  } = useUrlTableFilters(columns, allRows)
 
   return (
     <ListPageShell
@@ -84,15 +86,17 @@ function ClustersPage() {
         onChange: setQ,
         placeholder: "Filter by name, description…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/clusters/new">Add cluster</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <AvailabilityFramePicker value={sla.frame} onChange={sla.setFrame} />
           <TableActions ioType="cluster" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/clusters/new">Add cluster</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

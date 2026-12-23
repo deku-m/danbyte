@@ -175,8 +175,13 @@ describe("DrawingExportMenu", () => {
       svg: SVG,
       paper: { size: "a3", orientation: "landscape" },
     })
-    // The server titles the sheet; the PDF has its own fonts.
-    expect(build).toHaveBeenCalledWith({ fonts: [], heading: false })
+    // The server titles the sheet; the PDF has its own fonts. The drawing
+    // knows its paper, to pick its detail from the scale.
+    expect(build).toHaveBeenCalledWith({
+      fonts: [],
+      heading: false,
+      paper: { size: "a3", orientation: "landscape" },
+    })
     expect(clicks[0].getAttribute("href")).toBe(`${LINK}?download=1`)
     expect(clicks[0].download).toBe(`r12-elevation-${day()}.pdf`)
     // Remembered, and shown where Print uses it.
@@ -188,6 +193,23 @@ describe("DrawingExportMenu", () => {
     expect(
       (await screen.findByRole("menuitem", { name: /^Print/ })).textContent
     ).toContain("A3 landscape")
+  })
+
+  it("leaves the SVG out when asked, and posts more with the PDF", async () => {
+    answer(ok)
+    menu({ svg: false, pdfExtra: () => ({ legend: { items: [] } }) })
+    open()
+    await screen.findByRole("menuitem", { name: "PNG" })
+    expect(screen.queryByRole("menuitem", { name: "SVG" })).toBeNull()
+    fireEvent.click(await screen.findByRole("menuitem", { name: "PDF…" }))
+    await screen.findByRole("dialog")
+    fireEvent.click(screen.getByRole("button", { name: "Download" }))
+    await waitFor(() => expect(clicks).toHaveLength(1))
+    expect(posted[0].body).toEqual({
+      legend: { items: [] },
+      svg: SVG,
+      paper: { size: "a4", orientation: "portrait" },
+    })
   })
 
   it("prints on the paper last chosen, in a tab opened by the click", async () => {

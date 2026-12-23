@@ -4,7 +4,8 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Paginated, type Zone } from "@/lib/api"
+import { type Zone } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
 import { ListPageShell } from "@/components/list-page-shell"
@@ -14,12 +15,12 @@ import { LocalityBadge } from "@/components/locality-badge"
 import {
   FilterRail,
   FacetGroup,
-  toggleInSet,
   type FacetOption,
 } from "@/components/filter-rail"
 import { ZoneDeleteDialog } from "@/components/zone-delete-dialog"
 import { RowActions } from "@/components/row-actions"
 import { useMe, objCan } from "@/lib/use-me"
+import { useUrlSearch, toggled, useKnown, useUrlSet } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/zones/")({ component: ZonesPage })
 
@@ -30,26 +31,18 @@ function ZonesPage() {
   const canAdd = canDo("zone", "add")
   const canEdit = canDo("zone", "change")
   const canDelete = canDo("zone", "delete")
-  const [q, setQ] = useState("")
-  const [scopeFilter, setScopeFilter] = useState<Set<string>>(new Set())
+  const [q, setQ] = useUrlSearch()
+  const [scopeFilterRaw, setScopeFilter] = useUrlSet("scope")
   const [deleting, setDeleting] = useState<Zone | null>(null)
 
   const query = useQuery({
     queryKey: ["zones", q],
     queryFn: () =>
-      api<Paginated<Zone>>(
+      apiAll<Zone>(
         `/api/zones/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
   const allRows = query.data?.results ?? []
-
-  const rows = useMemo(
-    () =>
-      allRows.filter(
-        (z) => scopeFilter.size === 0 || scopeFilter.has(scopeOf(z))
-      ),
-    [allRows, scopeFilter]
-  )
 
   const facets = useMemo(() => {
     const c: Record<string, number> = {}
@@ -59,6 +52,15 @@ function ZonesPage() {
       { value: "local", label: "Local", count: c["local"] ?? 0 },
     ].filter((o) => o.count) as FacetOption[]
   }, [allRows])
+  // A value no row carries (a stale link) is ignored.
+  const scopeFilter = useKnown(scopeFilterRaw, facets)
+  const rows = useMemo(
+    () =>
+      allRows.filter(
+        (z) => scopeFilter.size === 0 || scopeFilter.has(scopeOf(z))
+      ),
+    [allRows, scopeFilter]
+  )
 
   const handleDelete = useCallback((z: Zone) => setDeleting(z), [])
   const columns = useMemo<ColumnDef<Zone>[]>(
@@ -76,19 +78,21 @@ function ZonesPage() {
             label="Scope"
             options={facets}
             selected={scopeFilter}
-            onToggle={(v) => toggleInSet(scopeFilter, v, setScopeFilter)}
+            onToggle={(v) => setScopeFilter((s) => toggled(s, v))}
           />
         </FilterRail>
       }
       search={{ value: q, onChange: setQ, placeholder: "Filter…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/zones/new">Add zone</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="zone" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/zones/new">Add zone</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

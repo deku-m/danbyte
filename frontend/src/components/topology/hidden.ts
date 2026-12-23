@@ -1,6 +1,7 @@
 import type { TopoEdge, TopologyGraph } from "@/lib/api"
 import { emptyHidden, normalizeHidden } from "@/components/hidden-objects"
 import type { HiddenSet } from "@/components/hidden-objects"
+import { isSiteCircuit } from "./edge-style"
 
 /** What the map's eye toggles have switched off: site names, location
  * names, role names, link families, single node ids and single lines
@@ -43,9 +44,20 @@ export const NO_ROLE = "No role"
 export const DISCOVERED = "Discovered"
 /** The link family BGP sessions are listed and hidden under. */
 export const BGP_SESSIONS = "BGP sessions"
+/** The link family device dependencies are listed and hidden under
+ * (#450). A stored key in `kinds`, like DISCOVERED. */
+export const DEPENDENCIES = "Dependencies"
 /** The link family of cables with no cable type. A stored key, like
  * DISCOVERED. */
 export const UNTYPED = "Untyped"
+/** The provider networks and the circuits to them (#466): one eye takes
+ * the nodes and their lines off together. A stored key in `kinds`, like
+ * DISCOVERED. */
+export const PROVIDER_NETWORKS = "Provider networks"
+/** The circuits between two of your sites, drawn device to device (or
+ * card to card): one eye takes every such line off. A stored key in
+ * `kinds`, like DISCOVERED. */
+export const CIRCUITS = "Circuits"
 
 /** A link family as the page names it: LLDP neighbours are "LLDP" and
  * untyped cables "No type", while the stored keys stay as saved views and
@@ -62,6 +74,7 @@ export function familyLabel(family: string): string {
 export function linkFamily(e: TopoEdge): string | null {
   if (e.type === "ghost") return DISCOVERED
   if (e.type === "bgp") return BGP_SESSIONS
+  if (e.type === "dependency") return DEPENDENCIES
   if (e.type === "cable" || !e.type) return e.data?.cable_type || UNTYPED
   return null
 }
@@ -74,6 +87,8 @@ export function nodeHidden(
   h: TopoHidden
 ): boolean {
   if (h.devices.includes(n.id)) return true
+  // A provider network has no site, location or role of its own.
+  if (n.type === "provider_network") return h.kinds.includes(PROVIDER_NETWORKS)
   if (n.type === "group") {
     const kind = (n.data as { kind?: string }).kind
     return kind === "site"
@@ -92,6 +107,10 @@ export function nodeHidden(
 /** Whether a line is off the map: hidden on its own, or its family is. */
 export function edgeHidden(e: TopoEdge, h: TopoHidden): boolean {
   if (h.edges.includes(e.id)) return true
+  if (e.type === "circuit")
+    return h.kinds.includes(
+      isSiteCircuit(e.data) ? CIRCUITS : PROVIDER_NETWORKS
+    )
   const fam = linkFamily(e)
   return fam !== null && h.kinds.includes(fam)
 }

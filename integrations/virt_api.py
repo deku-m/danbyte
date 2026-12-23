@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from api.models import VRF, Location, Site
 from api.serializers import (
     StatusMiniSerializer,
+    TenantScopedModelSerializer,
     TenantScopedPrimaryKeyRelatedField,
 )
 from api.viewsets import TenantScopedViewSet
@@ -65,7 +66,8 @@ class VirtNetworkSerializer(serializers.ModelSerializer):
     class Meta:
         model = VirtNetwork
         fields = ["id", "name", "ext_key", "vlan", "vswitch", "vswitch_name",
-                  "vrf", "vrf_id", "vms", "last_seen_at"]
+                  "vrf", "vrf_id", "vms", "sdn_zone", "sdn_alias", "sdn_tag",
+                  "last_seen_at"]
         # Everything else mirrors the hypervisor; the VRF is Danbyte's call.
         read_only_fields = [f for f in fields if f != "vrf_id"]
 
@@ -162,6 +164,8 @@ class VirtNetworkViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     but which routing context a network's addresses belong to is Danbyte's
     call, so PATCH is allowed for that one field.
     """
+    # Unambiguous id aliases (core.query_params).
+    query_param_aliases = {"vm_id": "vm", "virtual_machine_id": "vm"}
 
     integration_keys = ("virtualization",)
     tenant_field = "source__tenant"
@@ -222,6 +226,8 @@ class VirtChangeSerializer(serializers.ModelSerializer):
 
 class VirtChangeViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     """Read + accept/ignore. Rows are only ever created by the sync engine."""
+    # Unambiguous id aliases (core.query_params).
+    query_param_aliases = {"vm_id": "vm", "virtual_machine_id": "vm"}
 
     integration_keys = ("virtualization",)
     tenant_field = "source__tenant"
@@ -268,7 +274,7 @@ class VirtChangeViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         return Response({"ok": True})
 
 
-class VirtPlacementRuleSerializer(serializers.ModelSerializer):
+class VirtPlacementRuleSerializer(TenantScopedModelSerializer):
     """A rule mapping the hypervisor's own structure to a Site."""
 
     scope_display = serializers.CharField(

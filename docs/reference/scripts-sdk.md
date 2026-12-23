@@ -21,7 +21,7 @@ work.
 
 | Call | Does |
 |---|---|
-| `db.list(type, **filters)` | Every matching object, following pagination. Filters are the query parameters the UI uses, e.g. `db.list("devices", site="aarhus", status="active")`. `limit=` caps the result. |
+| `db.list(type, **filters)` | Every matching object, following pagination 1,000 rows a request, so the API's page cap never cuts it short. Filters are the query parameters the UI uses, e.g. `db.list("devices", site="aarhus", status="active")`. `limit=` caps the result. |
 | `db.get(type, id)` | One object by id. |
 | `db.create(type, data)` | Create, returning the new object. |
 | `db.update(type, id, data)` | Partial update, returning the object. |
@@ -42,6 +42,17 @@ except ApiError as exc:
     raise
 ```
 
+A `429` (more large pages in flight than the run's token may have, see
+[Pagination](api.md#pagination)) is retried after the server's
+`Retry-After` before it reaches you as an `ApiError`.
+
+A filter the list does not know is an error from 0.20: `db.list("ips",
+device_id=…, foo=1)` raises `ApiError` with status `400`, naming `foo`, the
+filters the list takes and a `hint` for the one you probably meant (in 0.19
+it was ignored, and `db.list("ips", device_id=…)` once answered every
+address because the filter is `device`). Pass `strict=0` to have an unknown
+filter ignored instead; see [Unknown query parameters](api.md#unknown-query-parameters).
+
 ## `run` - the run
 
 | Call | Does |
@@ -51,7 +62,7 @@ except ApiError as exc:
 | `run.log(*parts)` | A timestamped line in the run log, flushed at once. Plain `print` works too. |
 | `run.fail(message)` | End the run as failed with that message, no traceback. |
 | `run.output(name, content)` | Write a file for download. Text or bytes. |
-| `run.output_csv(name, rows, fields=None)` | A CSV from dicts or sequences. The header comes from `fields`, or the first row's keys. |
+| `run.output_csv(name, rows, fields=None)` | A CSV from dicts or sequences. The header comes from `fields`, or the first row's keys. A cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading apostrophe, so it opens as text in a spreadsheet. |
 | `run.output_json(name, data)` | A JSON file, pretty-printed. |
 | `run.id` | This run's id. |
 

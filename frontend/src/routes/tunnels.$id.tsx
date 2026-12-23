@@ -1,7 +1,6 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Pencil, Trash2 } from "lucide-react"
 import { lazy, Suspense, useCallback, useState } from "react"
 import { toast } from "sonner"
 
@@ -26,9 +25,11 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { ScrollFrame } from "@/components/table-scroll"
 import { TagList } from "@/components/cells/tag-list"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
-import { KvCard, dash, type KvRow } from "@/components/kv-card"
+import { CopyButton, KvCard, dash, type KvRow } from "@/components/kv-card"
 import { Loading } from "@/components/loading"
 import { QueryError } from "@/components/query-error"
 import { StatusBadge } from "@/components/status-badge"
@@ -86,32 +87,23 @@ function Body({ tunnel: t }: { tunnel: Tunnel }) {
       backLabel="Tunnels"
       title={t.name}
       presence={{ type: "tunnel", id: t.id }}
-      actions={
-        <>
-          {canDo("tunnel", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/tunnels/$id/edit" params={{ id: t.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("tunnel", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(t)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canDo("tunnel", "change") && (
+          <EditButton to="/tunnels/$id/edit" params={{ id: t.id }} />
+        )
+      }
+      remove={
+        canDo("tunnel", "delete") && (
+          <DeleteButton onClick={() => setDeleting(t)} />
+        )
       }
       hero={
         <DetailHero
           title={t.name}
           badges={<StatusBadge status={t.status} />}
-          tags={t.tags.length > 0 && <TagList tags={t.tags} />}
+          tags={
+            t.tags.length > 0 && <TagList tags={t.tags} listTo="/tunnels" />
+          }
           description={t.description}
         />
       }
@@ -284,6 +276,7 @@ function TerminationsTab({
   const [dialogOpen, setDialogOpen] = useState(false)
   const [editing, setEditing] = useState<TunnelTermination | null>(null)
   const [deleting, setDeleting] = useState<TunnelTermination | null>(null)
+  const wg = t.encapsulation === "wireguard"
 
   const del = useMutation({
     mutationFn: () =>
@@ -321,13 +314,15 @@ function TerminationsTab({
           No terminations on this tunnel yet.
         </p>
       ) : (
-        <div className="overflow-hidden rounded-lg border border-border">
+        <ScrollFrame className="rounded-lg border border-border">
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>Role</TableHead>
                 <TableHead className="w-full">Endpoint</TableHead>
                 <TableHead>Outside IP</TableHead>
+                {wg && <TableHead>Listen port</TableHead>}
+                {wg && <TableHead>Public key</TableHead>}
                 {canEdit && <TableHead className="w-20" />}
               </TableRow>
             </TableHeader>
@@ -353,6 +348,26 @@ function TerminationsTab({
                       dash
                     )}
                   </TableCell>
+                  {wg && (
+                    <TableCell className="py-2 font-mono text-[13px]">
+                      {term.endpoint_port &&
+                      term.endpoint_port !== term.listen_port
+                        ? `${term.listen_port ?? "–"} → ${term.endpoint_port}`
+                        : (term.listen_port ?? dash)}
+                    </TableCell>
+                  )}
+                  {wg && (
+                    <TableCell className="py-2">
+                      {term.public_key ? (
+                        <span className="inline-flex items-center gap-1 font-mono text-[13px]">
+                          {term.public_key.slice(0, 10)}…
+                          <CopyButton value={term.public_key} />
+                        </span>
+                      ) : (
+                        dash
+                      )}
+                    </TableCell>
+                  )}
                   {canEdit && (
                     <TableCell className="py-1 text-right">
                       <RowActions
@@ -369,11 +384,12 @@ function TerminationsTab({
               ))}
             </TableBody>
           </Table>
-        </div>
+        </ScrollFrame>
       )}
 
       <TunnelTerminationDialog
         tunnelId={t.id}
+        encapsulation={t.encapsulation}
         termination={editing}
         open={dialogOpen}
         onOpenChange={(o) => {

@@ -12,8 +12,8 @@ import {
   type NotificationMe,
   type NotificationMeRow,
   type NotificationSubscription,
-  type Paginated,
 } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { usePeople, usePeopleGroups } from "@/lib/people"
 import { useMe } from "@/lib/use-me"
 import { Button } from "@/components/ui/button"
@@ -30,7 +30,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { FormCheckbox, FormSelect } from "@/components/forms"
+import { FormCheckbox, FormSelect, FormCombobox } from "@/components/forms"
 import { usePageTitle } from "@/lib/page-title"
 
 export const Route = createFileRoute("/notifications")({
@@ -312,9 +312,7 @@ function AdminTab() {
   const subsQ = useQuery({
     queryKey: ["subscriptions"],
     queryFn: () =>
-      api<Paginated<NotificationSubscription>>(
-        "/api/monitoring/subscriptions/"
-      ),
+      apiAll<NotificationSubscription>("/api/monitoring/subscriptions/"),
   })
   const delM = useMutation({
     mutationFn: (id: string) =>
@@ -438,8 +436,7 @@ function AddSubscriptionDialog({
 
   const channelsQ = useQuery({
     queryKey: ["channels"],
-    queryFn: () =>
-      api<Paginated<NotificationChannel>>("/api/monitoring/channels/"),
+    queryFn: () => apiAll<NotificationChannel>("/api/monitoring/channels/"),
   })
   // Tenant members, not /api/users/: adding a subscription is not user
   // administration.
@@ -492,7 +489,7 @@ function AddSubscriptionDialog({
               prefix's Monitoring tab.
             </div>
           ) : (
-            <FormSelect
+            <FormCombobox
               label="Channel"
               value={channel}
               onChange={setChannel}
@@ -501,6 +498,8 @@ function AddSubscriptionDialog({
                 value: c.id,
                 label: c.name,
               }))}
+              searchPlaceholder="Search channels…"
+              emptyText="No channels."
             />
           )}
           <FormSelect
@@ -513,7 +512,7 @@ function AddSubscriptionDialog({
             ]}
           />
           {kind === "group" ? (
-            <FormSelect
+            <FormCombobox
               label="Group"
               value={group}
               onChange={setGroup}
@@ -522,9 +521,11 @@ function AddSubscriptionDialog({
                 value: String(g.id),
                 label: g.name,
               }))}
+              searchPlaceholder="Search groups…"
+              emptyText="No groups."
             />
           ) : (
-            <FormSelect
+            <FormCombobox
               label="User"
               value={user}
               onChange={setUser}
@@ -533,6 +534,8 @@ function AddSubscriptionDialog({
                 value: String(u.id),
                 label: u.email ? `${u.username} · ${u.email}` : u.username,
               }))}
+              searchPlaceholder="Search users…"
+              emptyText="No users."
             />
           )}
           <FormCheckbox

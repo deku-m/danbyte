@@ -9,6 +9,7 @@ the map.
 """
 from __future__ import annotations
 
+from django.db.models import Prefetch, Q
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework.decorators import api_view, permission_classes
@@ -17,9 +18,11 @@ from rest_framework.response import Response
 
 from auth_api import rbac
 from core.models import DeploymentSettings
+from core.tags import TAGS, TAGS_ATTR, tags_of
 
 from .models import CableRoute, Device, Site, SiteMarker
-from .site_map_links import LinkFigures, include_capacity
+from .site_map_links import LinkFigures, include_capacity, include_dependencies
+from .topology_provider import provider_circuits
 from .views import _get_active_tenant
 
 # ``?include=capacity`` on the two line endpoints (#246) - api.site_map_links.
@@ -31,7 +34,9 @@ CAPACITY_PARAMETER = OpenApiParameter(
         "`capacity`: each line also carries `capacity` (its speed and where the "
         "figure came from, or null), `links` (the end-to-end links it carries, "
         "the first 50, each with the device, port and speed at either end) and "
-        "`link_count`."
+        "`link_count`. `dependencies` (connections only): the response also "
+        "carries `dependencies`, the device dependency lines (#450). Both: "
+        "`capacity,dependencies`."
     ),
 )
 
@@ -58,24 +63,60 @@ ESRI_SAT_ATTRIBUTION = (
 )
 
 
-def effective_tiles() -> dict:
+# The OpenStreetMap Foundation's vector tiles (Shortbread 1.1), the default
+# vector source (#467). Same donated-service caveat as the raster tiles:
+# https://operations.osmfoundation.org/policies/vector/ asks for the
+# attribution and no bulk download; the browser only fetches what it shows.
+OSM_VECTOR_URL = "https://vector.openstreetmap.org/shortbread_v1/tilejson.json"
+
+
+def label_language(ds, user=None, tenant=None) -> str:
+    """The vector basemap's label language for this user: their preference,
+    else the deployment default. Always a MAP_LABEL_CHOICES key."""
+    from auth_api import user_prefs
+
+    keys = {k for k, _ in DeploymentSettings.MAP_LABEL_CHOICES}
+    if user is not None:
+        mine = user_prefs.get(user, "map_label_language", tenant=tenant)
+        if mine in keys:
+            return mine
+    return ds.map_label_language if ds.map_label_language in keys else "en"
+
+
+def effective_tiles(user=None, tenant=None) -> dict:
+    """The basemap config the browser uses: the raster street tiles (also the
+    fallback of a browser without WebGL), satellite, and the vector source
+    with the user's label language when ``basemap`` is vector."""
     ds = DeploymentSettings.load()
     url = (ds.map_tile_url or "").strip()
     sat_url = (ds.map_satellite_url or "").strip()
+    vec_url = (ds.map_vector_url or "").strip()
     satellite = {
         "url": sat_url or ESRI_SAT_URL,
         "attribution": (ds.map_satellite_attribution or "")
         if sat_url else ESRI_SAT_ATTRIBUTION,
     }
-    if url:
-        return {
-            "url": url,
-            "attribution": ds.map_tile_attribution or "",
-            "osm_default": False,
-            "satellite": satellite,
-        }
-    return {"url": OSM_TILE_URL, "attribution": OSM_ATTRIBUTION,
-            "osm_default": True, "satellite": satellite}
+    vector = {
+        "url": vec_url or OSM_VECTOR_URL,
+        "attribution": (ds.map_vector_attribution or "") if vec_url else OSM_ATTRIBUTION,
+        "osm_default": not vec_url,
+    }
+    out = {
+        "url": url or OSM_TILE_URL,
+        "attribution": (ds.map_tile_attribution or "") if url else OSM_ATTRIBUTION,
+        "osm_default": not url,
+        "satellite": satellite,
+        "basemap": ds.map_basemap if ds.map_basemap in ("raster", "vector") else "raster",
+        "vector": vector,
+        "labels": label_language(ds, user, tenant),
+    }
+    return out
+
+
+def street_attribution(tiles: dict) -> str:
+    """The credit of the street basemap a capture was drawn from."""
+    return tiles["vector"]["attribution"] if tiles.get("basemap") == "vector" \
+        else tiles["attribution"]
 
 
 @extend_schema(
@@ -99,18 +140,17 @@ def site_map(request):
     if tenant is None:
         return Response({"detail": "No active tenant."}, status=400)
 
-    from django.db.models import Count
+    from .visible_counts import path_count_expr
 
+    # A site's counts are of the devices and floor plans the caller may view
+    # (#438, #453), as the site's own tabs list them.
     sites_qs = (
         rbac.restrict_queryset(
             Site.objects.filter(tenant=tenant),
             request.user, tenant, "site", "view",
         )
         .select_related("region")
-        .annotate(
-            _devices=Count("device", distinct=True),
-            _floor_plans=Count("locations__floor_plans", distinct=True),
-        )
+        .annotate(_devices=path_count_expr(request, Device, "site"))
         .order_by("name")
     )
     # One editable-set query for the whole map instead of a per-row check.
@@ -148,17 +188,52 @@ def site_map(request):
     # First few floor plans per site - the popover offers them as direct
     # jump-offs (the map → floorplan drill-down, like the plugin's
     # floorplan_link tiles).
+    # Plans made from the Site map keep the box they span: the map draws
+    # it as the plan's footprint (api/floor_plan_geo.py).
+    # The levels of an aligned floor plan (a building) share one box: they
+    # make one footprint, named after the floor plan, that opens its ground
+    # level. Other floors keep a footprint each.
+    from .floor_plan_geo import footprint, has_anchor
+    from .floor_stacks import ground_floor
+
     plans_by_site: dict = {}
+    plan_counts: dict = {}
+    plan_footprints: list = []
+    buildings: dict = {}
     for fp in (
-        FloorPlan.objects.filter(tenant=tenant)
-        .select_related("location")
+        rbac.restrict_queryset(
+            FloorPlan.objects.filter(tenant=tenant),
+            request.user, tenant, "floorplan", "view",
+        )
+        .select_related("location", "stack")
         .order_by("name")
     ):
-        plans_by_site.setdefault(fp.location.site_id, [])
-        if len(plans_by_site[fp.location.site_id]) < 5:
-            plans_by_site[fp.location.site_id].append(
+        if has_anchor(fp):
+            if fp.stack_id and fp.stack.aligned:
+                if fp.stack_id not in buildings:
+                    buildings[fp.stack_id] = []
+                    plan_footprints.append(fp.stack_id)
+                buildings[fp.stack_id].append(fp)
+            else:
+                plan_footprints.append(footprint(fp))
+        site_id = fp.site_id or (fp.location.site_id if fp.location_id else None)
+        plans_by_site.setdefault(site_id, [])
+        plan_counts[site_id] = plan_counts.get(site_id, 0) + 1
+        if len(plans_by_site[site_id]) < 5:
+            plans_by_site[site_id].append(
                 {"id": str(fp.id), "name": fp.name}
             )
+
+    for i, entry in enumerate(plan_footprints):
+        if not isinstance(entry, dict):
+            levels = sorted(buildings[entry],
+                            key=lambda f: (f.floor_order, f.name, str(f.pk)))
+            ground = ground_floor(levels)
+            plan_footprints[i] = {
+                **footprint(ground),
+                "name": ground.stack.name,
+                "levels": [f.name for f in levels],
+            }
 
     sites = [
         {
@@ -173,7 +248,7 @@ def site_map(request):
                 if s.region_id else None
             ),
             "device_count": s._devices,
-            "floor_plan_count": s._floor_plans,
+            "floor_plan_count": plan_counts.get(s.id, 0),
             "floor_plans": plans_by_site.get(s.id, []),
             "check": worst_status(site_checks.get(s.id, [])),
             "can_edit": s.id in editable,
@@ -188,7 +263,7 @@ def site_map(request):
         )
         .filter(latitude__isnull=False, longitude__isnull=False)
         .select_related("role", "site", "status", "device_type", "primary_ip")
-        .prefetch_related("tags")
+        .prefetch_related(TAGS)
     )
     dev_filt = rbac.row_filter(request.user, tenant, "device", "change")
     if dev_filt is None:
@@ -228,11 +303,12 @@ def site_map(request):
             "tags": [
                 {"id": t.id, "name": t.name, "slug": t.slug,
                  "color": t.color, "text_color": t.text_color}
-                for t in d.tags.all()
+                for t in tags_of(d)
             ],
             "custom_fields": d.custom_fields or {},
+            # A same-origin path keeps a non-443 port (#557).
             "front_image": (
-                request.build_absolute_uri(d.device_type.front_image.url)
+                d.device_type.front_image.url
                 if d.device_type_id and d.device_type.front_image
                 else None
             ),
@@ -257,9 +333,27 @@ def site_map(request):
         for d in devices_qs
     ]
 
-    # Free markers - the whole tenant's; the marker vocabulary (tile types /
-    # device roles) is tenant data, so no per-row RBAC beyond tenancy (the
-    # same contract as floor-plan tiles).
+    # Free markers - the ones the caller may view, as the marker list
+    # narrows them. A marker's device the caller may not view is not named:
+    # ``device`` null, ``device_hidden`` true (#453).
+    marker_rows = list(
+        rbac.restrict_queryset(
+            SiteMarker.objects.filter(tenant=tenant),
+            request.user, tenant, "sitemarker", "view",
+        )
+        .select_related(
+            "tile_type", "role_type", "device",
+            "device__role", "device__site", "device__status",
+            "device__device_type", "device__primary_ip",
+        )
+        .prefetch_related(Prefetch("device__tags", to_attr=TAGS_ATTR))
+    )
+    marker_devices = rbac.ViewableRows(request.user, tenant)
+    marker_devices.prime("device", {m.device_id for m in marker_rows})
+
+    def marker_device_hidden(m):
+        return m.device_id is not None and not marker_devices.may_view("device", m.device_id)
+
     markers = [
         {
             "id": str(m.id),
@@ -267,7 +361,11 @@ def site_map(request):
             "longitude": float(m.longitude),
             "label": m.label,
             "description": m.description,
-            "device": device_info(m.device) if m.device_id else None,
+            "device": (
+                device_info(m.device)
+                if m.device_id and not marker_device_hidden(m) else None
+            ),
+            "device_hidden": marker_device_hidden(m),
             "type": {
                 "id": str(m.type_obj.id),
                 "name": m.type_obj.name,
@@ -283,13 +381,7 @@ def site_map(request):
             }
             if (m.fov_distance_m and (m.fov_ptz or m.fov_deg)) else None,
         }
-        for m in SiteMarker.objects.filter(tenant=tenant)
-        .select_related(
-            "tile_type", "role_type", "device",
-            "device__role", "device__site", "device__status",
-            "device__device_type", "device__primary_ip",
-        )
-        .prefetch_related("device__tags")
+        for m in marker_rows
     ]
 
     # Region boundaries - OSM-sourced polygons shaded under the markers.
@@ -308,12 +400,35 @@ def site_map(request):
     ]
 
     return Response({
-        "tiles": effective_tiles(),
+        "tiles": effective_tiles(request.user, tenant),
         "sites": sites,
         "devices": devices,
         "markers": markers,
         "regions": regions,
+        "plan_footprints": plan_footprints,
     })
+
+
+def _viewable_links(user, tenant, links) -> list:
+    """The hops of ``links`` whose cable ``user`` may view - the scope of
+    ``/api/cables/`` (#453). A line, its strand walk and its figures are
+    made of these only. A superuser keeps every hop without a query."""
+    if getattr(user, "is_superuser", False):
+        return links
+    from .cable_scope import viewable_cable_ids
+
+    ok = viewable_cable_ids(user, tenant, {hop[0].id for hop in links})
+    return [hop for hop in links if hop[0].id in ok]
+
+
+def _site_ref(site):
+    """A placed site as a line's end names it."""
+    return {
+        "id": str(site.id),
+        "name": site.name,
+        "latitude": float(site.latitude),
+        "longitude": float(site.longitude),
+    }
 
 
 def _termination_site_id(term):
@@ -362,7 +477,9 @@ def _termination_site_id(term):
 def site_map_connections(request):
     """Site-to-site connection edges for the map - derived, never modeled:
 
-    - **circuits**: both A/Z terminations at placed sites;
+    - **circuits**: both A/Z terminations at placed sites - or one at a
+      placed site and the other on a provider network, drawn to that
+      network's marker (``provider_networks``, #466);
     - **tunnels**: terminations resolved to a site through their device
       interface, or through a VM interface's VM (its own site, else its
       cluster's, else its host's). Two distinct placed sites → one edge; a
@@ -371,26 +488,18 @@ def site_map_connections(request):
     - **cables**: physical links whose endpoint devices sit at different
       placed sites, aggregated per site pair (a bundle is one edge).
 
-    Each kind is independently RBAC-scoped, and the embedded sites are
-    intersected with the caller's site-view set. ``?include=capacity`` adds
+    Each kind is independently RBAC-scoped - cables to the ones
+    ``/api/cables/`` lists the caller, also for the capacity walk - and the
+    embedded sites are intersected with the caller's site-view set.
+    ``?include=capacity`` adds
     each edge's speed and the links behind it (``api.site_map_links``).
     """
     from .models import Circuit, Tunnel
-    from .topology_views import _physical_links
+    from .topology_views import _links_around, _physical_links
 
     tenant = _get_active_tenant(request)
     if tenant is None:
         return Response({"detail": "No active tenant."}, status=400)
-
-    # Every cable hop of the tenant, loaded once: the cable lines below, and
-    # with ?include=capacity what each circuit is cabled to and where each
-    # trunk's strands come out.
-    cable_view = rbac.row_filter(request.user, tenant, "cable", "view")
-    links = _physical_links(tenant) if cable_view is not None else []
-    figures = (
-        LinkFigures(request.user, tenant, links, cable_view=cable_view is not None)
-        if include_capacity(request) else None
-    )
 
     visible_sites = {
         s.id: s
@@ -399,14 +508,52 @@ def site_map_connections(request):
             request.user, tenant, "site", "view",
         ).filter(latitude__isnull=False, longitude__isnull=False)
     }
+    # Circuits from a placed site to a provider network (#466): a line from
+    # each site to the network's own marker. Every other edge joins two
+    # placed sites the caller can see - with fewer there is nothing else to
+    # draw, and no reason to load a cable (#417).
+    pn_rows = (
+        provider_circuits(request.user, tenant, sites=visible_sites)
+        if visible_sites else []
+    )
+    two_sites = len(visible_sites) >= 2
+    # The Dependencies layer (#450): its own lines, asked for beside these.
+    extra: dict = {}
+    if include_dependencies(request):
+        from .dependency_maps import site_map_lines
 
-    def site_ref(site):
-        return {
-            "id": str(site.id),
-            "name": site.name,
-            "latitude": float(site.latitude),
-            "longitude": float(site.longitude),
-        }
+        extra["dependencies"] = site_map_lines(
+            request.user, tenant, visible_sites, _site_ref,
+        )
+    if not two_sites and not pn_rows:
+        return Response({"connections": [], "provider_networks": [], **extra})
+
+    # The cable hops, loaded once: the cable lines below, and with
+    # ?include=capacity what each circuit is cabled to and where each trunk's
+    # strands come out - that walk keeps the whole tenant. A plain cable line
+    # only needs the cables with an end at a placed site.
+    cable_view = rbac.row_filter(request.user, tenant, "cable", "view")
+    capacity = include_capacity(request)
+    if cable_view is None:
+        links = []
+    elif capacity:
+        links = _physical_links(tenant)
+    elif not two_sites:
+        links = []
+    else:
+        links = _links_around(
+            tenant,
+            Device.objects.filter(tenant=tenant, site_id__in=list(visible_sites))
+            .values("id"),
+            through_panels=False,
+        )
+    links = _viewable_links(request.user, tenant, links)
+    figures = (
+        LinkFigures(request.user, tenant, links, cable_view=cable_view is not None)
+        if capacity else None
+    )
+
+    site_ref = _site_ref
 
     def status_ref(status):
         return {"name": status.name, "color": status.color} if status else None
@@ -420,7 +567,7 @@ def site_map_connections(request):
             request.user, tenant, "circuit", "view",
         )
         .select_related("provider", "type", "status")
-        .prefetch_related("terminations__site")
+        .prefetch_related("terminations__site", "terminations__vm_interface__vm")
     )
     for c in circuits:
         ends = {t.term_side: t for t in c.terminations.all()}
@@ -450,6 +597,11 @@ def site_map_connections(request):
         if figures is not None:
             edge.update(figures.circuit(c, a, z))
         edges.append(edge)
+
+    # ── circuits to a provider network ──────────────────────────────────
+    networks = _provider_network_lines(
+        pn_rows, visible_sites, site_ref, status_ref, figures, edges
+    )
 
     # ── tunnels ──────────────────────────────────────────────────────────
     tunnels = (
@@ -550,7 +702,98 @@ def site_map_connections(request):
                 edge.update(figures.cables(entry["hops"], site_a_id=entry["a"]))
             edges.append(edge)
 
-    return Response({"connections": edges})
+    return Response({"connections": edges, "provider_networks": networks, **extra})
+
+
+#: How far (degrees) a provider network's marker sits off the one site it
+#: serves, at the least - and how far apart two networks' markers step.
+PN_OFFSET_DEG = 0.05
+
+
+def _place_networks(rows, visible_sites) -> dict:
+    """``{network id: (lat, lng)}``: each provider network at the centroid
+    of the placed sites it serves, moved north when that lands on (or next
+    to) one of them - a network serving one site, say - and east of any
+    network already there. Deterministic: networks in name order."""
+    import math
+
+    served: dict = {}
+    for r in rows:
+        served.setdefault(r.network.id, (r.network, set()))[1].add(r.site_term.site_id)
+    out: dict = {}
+    taken: list = []
+    for pn, sids in sorted(
+        served.values(), key=lambda v: (v[0].name.lower(), str(v[0].id))
+    ):
+        pts = [
+            (float(visible_sites[s].latitude), float(visible_sites[s].longitude))
+            for s in sids
+        ]
+        lat = sum(p[0] for p in pts) / len(pts)
+        lng = sum(p[1] for p in pts) / len(pts)
+        dist = [math.hypot(lat - p[0], lng - p[1]) for p in pts]
+        step = max(max(dist) * 0.25, PN_OFFSET_DEG)
+        if min(dist) < step:
+            lat = min(lat + step, 85.0)
+        while any(math.hypot(lat - a, lng - b) < step / 2 for a, b in taken):
+            lng += step
+        taken.append((lat, lng))
+        out[pn.id] = (round(lat, 6), round(lng, 6))
+    return out
+
+
+def _provider_network_lines(rows, visible_sites, site_ref, status_ref, figures,
+                            edges) -> list:
+    """Append a line per circuit from its site to its provider network's
+    marker to ``edges``; return the markers - each network with its place,
+    the sites it serves and its circuits."""
+    from .topology_provider import circuit_color, network_ref
+
+    if not rows:
+        return []
+    places = _place_networks(rows, visible_sites)
+    networks: dict = {}
+    for r in rows:
+        c, pn, site = r.circuit, r.network, visible_sites[r.site_term.site_id]
+        lat, lng = places[pn.id]
+        entry = networks.setdefault(pn.id, {
+            **network_ref(pn), "latitude": lat, "longitude": lng,
+            "site_ids": [], "circuits": [],
+        })
+        if str(site.id) not in entry["site_ids"]:
+            entry["site_ids"].append(str(site.id))
+        status = status_ref(c.status if c.status_id else None)
+        entry["circuits"].append({
+            "id": str(c.id),
+            "cid": c.cid,
+            "site": {"id": str(site.id), "name": site.name},
+            "type": c.type.name if c.type_id else None,
+            "status": status,
+            "color": circuit_color(c),
+            "commit_rate_kbps": c.commit_rate_kbps,
+        })
+        edge = {
+            "id": f"circuit:{c.id}",
+            "kind": "circuit",
+            "name": c.cid,
+            "site_a": site_ref(site),
+            # The network's marker stands in for the far site.
+            "site_z": {"id": f"pn:{pn.id}", "name": pn.name,
+                       "latitude": lat, "longitude": lng},
+            "provider_network": {"id": str(pn.id), "name": pn.name},
+            "color": circuit_color(c),
+            "status": status,
+            "meta": {
+                "provider": c.provider.name if c.provider_id else None,
+                "type": c.type.name if c.type_id else None,
+                "commit_rate_kbps": c.commit_rate_kbps,
+                "provider_network": pn.name,
+            },
+        }
+        if figures is not None:
+            edge.update(figures.circuit(c, r.site_term, r.pn_term))
+        edges.append(edge)
+    return sorted(networks.values(), key=lambda n: (n["name"].lower(), n["id"]))
 
 
 def _routes_by_cable(tenant) -> dict:
@@ -574,7 +817,7 @@ def _routes_by_cable(tenant) -> dict:
             description=(
                 "Every cable with both endpoints resolvable to a coordinate "
                 "(device coords, else site coords), as a drawable segment; "
-                "RBAC: cable/view and both endpoint devices viewable. With "
+                "RBAC: cables the caller may view and both endpoint devices viewable. With "
                 "`include=capacity`, each cable also carries `capacity`, `links` "
                 "and `link_count`."
             ),
@@ -591,11 +834,11 @@ def site_map_cables(request):
 
     Endpoint resolution per side: the device's own lat/lng if set, else its
     site's lat/lng (campus OSP within one site still draws). A cable is
-    dropped when either side can't resolve. RBAC: ``cable``/``view``.
-    ``?include=capacity`` adds each cable's speed and the end-to-end links
+    dropped when either side can't resolve. RBAC: the cables ``/api/cables/``
+    lists the caller, both ends on devices they may view. ``?include=capacity`` adds each cable's speed and the end-to-end links
     its strands carry (``api.site_map_links``).
     """
-    from .topology_views import _physical_links
+    from .topology_views import _links_around, _physical_links
 
     tenant = _get_active_tenant(request)
     if tenant is None:
@@ -629,11 +872,35 @@ def site_map_cables(request):
         sp = site_pt.get(dev.site_id)
         return (sp[0], sp[1]) if sp else None
 
+    # The devices a line can end on: viewable, and placed on their own or
+    # through their site. None → nothing draws, so no cable is loaded (#417).
+    placed = (
+        rbac.restrict_queryset(
+            Device.objects.filter(tenant=tenant),
+            request.user, tenant, "device", "view",
+        )
+        .filter(
+            Q(latitude__isnull=False, longitude__isnull=False)
+            | Q(site_id__in=list(site_pt))
+        )
+        .values("id")
+    )
+    if not placed.exists():
+        return Response({"cables": []})
+
     routes_by_cable = _routes_by_cable(tenant)
-    links = _physical_links(tenant)
+    capacity = include_capacity(request)
+    # A line's two ends are its cable's own ends, so the cables touching a
+    # placed device are every one that can draw. The capacity walk follows
+    # strands through panels anywhere and keeps the whole-tenant load.
+    links = (
+        _physical_links(tenant) if capacity
+        else _links_around(tenant, placed, through_panels=False)
+    )
+    links = _viewable_links(request.user, tenant, links)
     figures = (
         LinkFigures(request.user, tenant, links, cable_view=True, devices=viewable_devs)
-        if include_capacity(request) else None
+        if capacity else None
     )
     out = []
     seen = set()

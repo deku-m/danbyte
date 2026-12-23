@@ -1,15 +1,14 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
-import { Pencil, Trash2 } from "lucide-react"
-import { Suspense, lazy, useCallback, useState } from "react"
+import { Suspense, useCallback, useState } from "react"
 
 import { api } from "@/lib/api"
 import type { Cabinet } from "@/lib/api"
 import { cabinetTypeLabel } from "@/lib/cabinets"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { useMe } from "@/lib/use-me"
-import { Button } from "@/components/ui/button"
 import { ColorBadge } from "@/components/cells/color-badge"
+import { RoomCell } from "@/components/cells/room-cell"
 import { TagList } from "@/components/cells/tag-list"
 import { CustomFieldValues } from "@/components/custom-field-display"
 import { KvCard, dash, mono } from "@/components/kv-card"
@@ -26,19 +25,21 @@ import {
 } from "@/components/cabinet-devices"
 import { CabinetPlateSection } from "@/components/cabinet-plate-section"
 import { CabinetRailActions } from "@/components/cabinet-rail-actions"
-import { CabinetSyncTypeButton } from "@/components/cabinet-sync-type-button"
+import { useCabinetSyncType } from "@/components/cabinet-sync-type-button"
 import { SegmentedTabs } from "@/components/segmented-tabs"
 import { ShowOnFloorPlan } from "@/components/show-on-floor-plan"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
+import { lazyChunk } from "@/lib/lazy-chunk"
 
 export const Route = createFileRoute("/cabinets/$id")({
   component: CabinetDetail,
 })
 
 // The 3D view of the plate - three.js and all, in its own chunk.
-const CabinetScene = lazy(() => import("@/components/cabinet-scene"))
+const CabinetScene = lazyChunk(() => import("@/components/cabinet-scene"))
 
 const VIZ = ["2d", "3d"] as const
 type Viz = (typeof VIZ)[number]
@@ -70,6 +71,7 @@ function Body({ cabinet: c }: { cabinet: Cabinet }) {
   const nav = useNavigate()
   const [deleting, setDeleting] = useState<Cabinet | null>(null)
   const openDelete = useCallback(() => setDeleting(c), [c])
+  const syncType = useCabinetSyncType(c)
   const goBack = useCallback(() => nav({ to: "/cabinets" }), [nav])
 
   return (
@@ -78,28 +80,15 @@ function Body({ cabinet: c }: { cabinet: Cabinet }) {
       backLabel="Cabinets"
       title={c.name}
       presence={{ type: "cabinet", id: c.id }}
-      actions={
-        <>
-          <ShowOnFloorPlan cabinetId={c.id} />
-          <CabinetSyncTypeButton cabinet={c} />
-          {canDo("cabinet", "change") && (
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/cabinets/$id/edit" params={{ id: c.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("cabinet", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={openDelete}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
-        </>
+      edit={
+        canDo("cabinet", "change") && (
+          <EditButton to="/cabinets/$id/edit" params={{ id: c.id }} />
+        )
+      }
+      actions={<ShowOnFloorPlan cabinetId={c.id} />}
+      more={syncType.item}
+      remove={
+        canDo("cabinet", "delete") && <DeleteButton onClick={openDelete} />
       }
       hero={
         <DetailHero
@@ -108,7 +97,9 @@ function Body({ cabinet: c }: { cabinet: Cabinet }) {
           subtitle={
             c.facility_id && <span className="font-mono">{c.facility_id}</span>
           }
-          tags={c.tags.length > 0 && <TagList tags={c.tags} />}
+          tags={
+            c.tags.length > 0 && <TagList tags={c.tags} listTo="/cabinets" />
+          }
           description={c.description}
         />
       }
@@ -143,6 +134,7 @@ function Body({ cabinet: c }: { cabinet: Cabinet }) {
         onOpenChange={(o) => !o && setDeleting(null)}
         onDeleted={goBack}
       />
+      {syncType.dialog}
     </DetailShell>
   )
 }
@@ -196,6 +188,7 @@ function CabinetOverview({ cabinet: c }: { cabinet: Cabinet }) {
         dash
       ),
     },
+    { label: "Room", value: <RoomCell room={c.room} /> },
     {
       label: "Role",
       value: c.role ? (

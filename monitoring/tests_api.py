@@ -55,6 +55,16 @@ class MonitoringApiTests(APITestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("params", r.json())
 
+    def test_template_accepts_a_registered_kind_outside_the_enum(self):
+        r = self._make_template(name="zbx", kind="zabbix")
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(r.json()["kind"], "zabbix")
+
+    def test_template_refuses_an_unregistered_kind(self):
+        r = self._make_template(name="nope", kind="nope")
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("kind", r.json())
+
     def test_template_crud_and_secret_write_only(self):
         r = self._make_template(
             name="ssh", kind="tcp", params={"port": 22},
@@ -289,9 +299,16 @@ class BulkStatusPostTests(MonitoringApiTests):
         self.assertEqual(r.status_code, 200, r.content)
 
     def test_post_still_bounded(self):
+        # The roll-up is set-based, so the bound is the SLA endpoint's 5,000
+        # rather than the old 500 (#430).
         import uuid
 
-        ids = [str(uuid.uuid4()) for _ in range(501)]
+        ids = [str(uuid.uuid4()) for _ in range(600)]
+        r = self.client.post(
+            "/api/monitoring/status/", {"prefixes": ids}, format="json"
+        )
+        self.assertEqual(r.status_code, 200, r.content)
+        ids = [str(uuid.uuid4()) for _ in range(5001)]
         r = self.client.post(
             "/api/monitoring/status/", {"prefixes": ids}, format="json"
         )

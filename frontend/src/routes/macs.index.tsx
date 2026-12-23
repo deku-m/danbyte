@@ -1,20 +1,16 @@
-import { createFileRoute, Link } from "@tanstack/react-router"
+import { createFileRoute } from "@tanstack/react-router"
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
-import { useMemo, useState } from "react"
+import { useId, useMemo, useState } from "react"
 
 import { api } from "@/lib/api"
-import type {
-  MacEntry,
-  MacSightingPage,
-  MacSightingRow,
-  Paginated,
-  Tag,
-} from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
+import type { MacEntry, MacSightingPage, MacSightingRow } from "@/lib/api"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { DataTable, selectionColumn } from "@/components/data-table"
-import { TagList } from "@/components/cells/tag-list"
-import { useTableFilters } from "@/components/table-filters"
+import { buildMacColumns } from "@/components/columns/mac-columns"
+import { wireFacetColumns } from "@/components/table-filters"
 import { ListPageShell } from "@/components/list-page-shell"
 import { TableActions } from "@/components/table-actions"
 import { MacBulkBar } from "@/components/mac-bulk-bar"
@@ -32,6 +28,7 @@ import { SegmentedTabs } from "@/components/segmented-tabs"
 import { FilterRail } from "@/components/filter-rail"
 import { EmptyState } from "@/components/empty-state"
 import { Combobox } from "@/components/ui/combobox"
+import { CaptionControl } from "@/components/ui/field-control"
 import { Input } from "@/components/ui/input"
 import {
   Select,
@@ -41,13 +38,11 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { buildLearnedMacColumns } from "@/components/columns/learned-mac-columns"
+import { useUrlSearch } from "@/lib/url-filters"
+import { useServerList } from "@/lib/server-list"
 
-interface MacList {
-  count: number
-  results: MacEntry[]
-}
-
-/** A list row keyed by its MAC, so a tick stays on the address it was put on. */
+/** A list row keyed by its MAC (the server's `id`, trimmed and lower case),
+ * so a tick stays on the address it was put on. */
 type MacRow = MacEntry & { id: string }
 
 /** The list's URL: the tab, and the Learned tab's filters and page - declared
@@ -163,14 +158,13 @@ function LearnedMacs() {
   })
   const sites = useQuery({
     queryKey: ["sites-picker"],
-    queryFn: () =>
-      api<Paginated<{ id: string; name: string }>>("/api/sites/?picker=1"),
+    queryFn: () => apiAll<{ id: string; name: string }>("/api/sites/?picker=1"),
     staleTime: 5 * 60_000,
   })
   const devices = useQuery({
     queryKey: ["devices-picker", ...(site ? ["site", site] : [])],
     queryFn: () =>
-      api<Paginated<{ id: string; name: string }>>(
+      apiAll<{ id: string; name: string }>(
         `/api/devices/?picker=1${site ? `&site=${site}` : ""}`
       ),
     staleTime: 5 * 60_000,
@@ -298,14 +292,37 @@ function RailFilter({
   label: string
   children: React.ReactNode
 }) {
+  // The heading names the picker under it (#461).
+  const labelId = useId()
   return (
     <div>
-      <h3 className="mb-1.5 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+      <h3
+        id={labelId}
+        className="mb-1.5 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase"
+      >
         {label}
       </h3>
-      {children}
+      <CaptionControl labelId={labelId}>{children}</CaptionControl>
     </div>
   )
+}
+
+/** The recorded MAC list's facets, counted and filtered by the server
+ * (`/api/macs/facets/`, #527). */
+const MAC_FACETS = [
+  "vendor",
+  "location",
+  "interfaces",
+  "ips",
+  "tags",
+  "description",
+]
+
+/** The stored summary behind the list: still building after an upgrade, or
+ * catching up with recent writes. */
+interface MacListSummary {
+  building: boolean
+  updating: boolean
 }
 
 function RecordedMacs() {
@@ -318,73 +335,48 @@ function RecordedMacs() {
     canDo("interface", "change") ||
     canDo("vminterface", "change") ||
     canDo("ipaddress", "change")
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [adding, setAdding] = useState(false)
   const [ranges, setRanges] = useState(false)
   const [selected, setSelected] = useState<MacRow[]>([])
 
-  const query = useQuery({
-    queryKey: ["macs"],
-    queryFn: () => api<MacList>("/api/macs/"),
+  // One page at a time from the server, searched, sorted and counted there.
+  const facetColumns = useMemo(() => buildMacColumns<MacRow>(), [])
+  const list = useServerList<MacRow>({
+    endpoint: "/api/macs/",
+    queryKey: "macs",
+    columns: facetColumns,
+    facets: MAC_FACETS,
+    savedViews: "macaddress",
   })
-
-  const allRows = useMemo<MacRow[]>(
-    () => (query.data?.results ?? []).map((m) => ({ ...m, id: m.mac })),
-    [query.data]
-  )
-  const rows = useMemo(() => {
-    const needle = q.trim().toLowerCase()
-    if (!needle) return allRows
-    return allRows.filter((m) => {
-      if (m.mac.toLowerCase().includes(needle)) return true
-      if (m.vendor?.name.toLowerCase().includes(needle)) return true
-      if (
-        m.interfaces.some(
-          (i) =>
-            i.name.toLowerCase().includes(needle) ||
-            i.device.name.toLowerCase().includes(needle)
-        )
-      )
-        return true
-      if (
-        m.vm_interfaces.some(
-          (i) =>
-            i.name.toLowerCase().includes(needle) ||
-            i.vm.name.toLowerCase().includes(needle)
-        )
-      )
-        return true
-      if (m.objects.some((o) => o.description.toLowerCase().includes(needle)))
-        return true
-      return m.ips.some((ip) => ip.ip_address.toLowerCase().includes(needle))
-    })
-  }, [allRows, q])
-
+  const { selectedValues, toggleValue } = list
   const columns = useMemo<ColumnDef<MacRow>[]>(
     () =>
-      canRemove
-        ? [selectionColumn<MacRow>(), ...buildColumns()]
-        : buildColumns(),
-    [canRemove]
+      wireFacetColumns(
+        canRemove
+          ? [selectionColumn<MacRow>(), ...buildMacColumns<MacRow>()]
+          : buildMacColumns<MacRow>(),
+        selectedValues,
+        toggleValue
+      ),
+    [canRemove, selectedValues, toggleValue]
   )
-  const {
-    rail,
-    filteredRows,
-    snapshot,
-    restore,
-    activeCount,
-    columns: wiredColumns,
-  } = useTableFilters(columns, rows)
+  const summary = (list.query.data as { summary?: MacListSummary } | undefined)
+    ?.summary
+  // A row ticked by "Select all" on another page is only its id - its MAC.
+  const picked = useMemo(
+    () => selected.map((r) => (r.mac ? r : { ...r, mac: r.id })),
+    [selected]
+  )
+  const empty =
+    !!list.query.data && list.total === 0 && !list.search && !list.activeCount
 
   return (
     <ListPageShell
       title="MAC addresses"
-      count={query.data ? filteredRows.length : undefined}
-      rail={rail}
-      savedViews={{
-        objectType: "macaddress",
-        filters: { snapshot, restore, activeCount },
-      }}
+      count={list.query.data ? list.total : undefined}
+      rail={list.rail}
+      savedViews={list.savedViews}
       search={{
         value: q,
         onChange: setQ,
@@ -403,204 +395,42 @@ function RecordedMacs() {
           )}
         </>
       }
-      query={query}
+      summary={
+        summary?.building && (
+          <p className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Badge variant="warning">Building</Badge>
+            The list is still being built - some MACs are not in it yet.
+          </p>
+        )
+      }
+      query={list.query}
     >
       {/* The table stays mounted while a search or filter matches nothing,
           so rows filtered away leave the selection as on the other lists. */}
-      {allRows.length === 0 ? (
+      {empty ? (
         <p className="text-sm text-muted-foreground">
           No MAC addresses yet - set a MAC on an interface, or pair one with an
           IP, and it shows up here.
         </p>
       ) : (
         <DataTable
-          data={filteredRows}
-          columns={wiredColumns}
+          data={list.rows}
+          columns={columns}
+          {...list.tableProps}
           onSelectedRowsChange={canRemove ? setSelected : undefined}
           selectedRows={selected}
           flexColumn="description"
           tableId="macs"
+          exportName="macs"
+          exportTitle="MAC addresses"
         />
       )}
       <MacBulkBar
-        selected={allRows.length ? selected : []}
+        selected={empty ? [] : picked}
         onCleared={() => setSelected([])}
       />
       <MacObjectDialog open={adding} onOpenChange={setAdding} />
       <OuiRangesDialog open={ranges} onOpenChange={setRanges} />
     </ListPageShell>
   )
-}
-
-/** All distinct non-empty object descriptions, joined - so a row that matched a
- * search on any object's description always shows the matched text. */
-function allDescriptions(m: MacEntry): string {
-  const seen = new Set<string>()
-  for (const o of m.objects) if (o.description) seen.add(o.description)
-  return [...seen].join(" · ")
-}
-
-/** Union of tags across a MAC's objects, de-duplicated by id. */
-function unionTags(m: MacEntry): Tag[] {
-  const seen = new Map<number, Tag>()
-  for (const o of m.objects) for (const t of o.tags) seen.set(t.id, t)
-  return [...seen.values()]
-}
-
-function buildColumns(): ColumnDef<MacRow>[] {
-  return [
-    {
-      id: "mac",
-      header: "MAC address",
-      cell: ({ row }) => (
-        <Link
-          to="/macs/$mac"
-          params={{ mac: row.original.mac }}
-          className="link font-mono text-[13px] font-medium"
-        >
-          {row.original.mac}
-        </Link>
-      ),
-    },
-    {
-      id: "vendor",
-      header: "Vendor",
-      cell: ({ row }) =>
-        row.original.vendor ? (
-          <span
-            className={
-              row.original.vendor.source === "local"
-                ? "text-xs text-muted-foreground"
-                : "text-xs"
-            }
-          >
-            {row.original.vendor.name}
-          </span>
-        ) : (
-          <span className="text-muted-foreground">-</span>
-        ),
-      meta: {
-        facet: {
-          kind: "enum",
-          label: "Vendor",
-          get: (r: MacEntry) => r.vendor?.name ?? "__none__",
-          formatValue: (v) => ({ label: v === "__none__" ? "Unknown" : v }),
-        },
-      },
-    },
-    {
-      id: "interfaces",
-      header: "Interfaces",
-      cell: ({ row }) => {
-        const ifs = row.original.interfaces
-        const vifs = row.original.vm_interfaces
-        if (ifs.length === 0 && vifs.length === 0)
-          return <span className="text-muted-foreground">-</span>
-        return (
-          <div className="flex flex-wrap items-center gap-1">
-            {ifs.map((i) => (
-              <Link
-                key={i.id}
-                to="/interfaces/$id"
-                params={{ id: i.id }}
-                className="link rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px]"
-              >
-                {i.device.name}:{i.name}
-              </Link>
-            ))}
-            {vifs.map((i) => (
-              <Link
-                key={i.id}
-                to="/virtual-machines/$id"
-                params={{ id: i.vm.id }}
-                search={{ tab: "components" }}
-                className="link rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px]"
-              >
-                {i.vm.name}:{i.name}
-              </Link>
-            ))}
-          </div>
-        )
-      },
-      meta: {
-        facet: {
-          kind: "enum",
-          label: "Interface",
-          get: (r: MacEntry) =>
-            r.interfaces.length > 0 || r.vm_interfaces.length > 0
-              ? "yes"
-              : "no",
-          formatValue: (v) => ({
-            label: v === "yes" ? "Has interface" : "No interface",
-          }),
-        },
-      },
-    },
-    {
-      id: "ips",
-      header: "Paired IPs",
-      cell: ({ row }) => {
-        const ips = row.original.ips
-        if (ips.length === 0)
-          return <span className="text-muted-foreground">-</span>
-        return (
-          <div className="flex flex-wrap items-center gap-1">
-            {ips.map((ip) => (
-              <Link
-                key={ip.id}
-                to="/ips/$id"
-                params={{ id: ip.id }}
-                className="link rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px]"
-              >
-                {ip.ip_address}
-              </Link>
-            ))}
-          </div>
-        )
-      },
-      meta: {
-        facet: {
-          kind: "enum",
-          label: "IP",
-          get: (r: MacEntry) => (r.ips.length > 0 ? "yes" : "no"),
-          formatValue: (v) => ({
-            label: v === "yes" ? "Has IP" : "No IP",
-          }),
-        },
-      },
-    },
-    {
-      id: "tags",
-      header: "Tags",
-      cell: ({ row }) => {
-        const tags = unionTags(row.original)
-        if (tags.length === 0)
-          return <span className="text-muted-foreground">-</span>
-        return <TagList tags={tags} inline />
-      },
-    },
-    {
-      id: "description",
-      header: "Description",
-      accessorFn: (r) => allDescriptions(r),
-      cell: ({ row }) => {
-        const desc = row.getValue<string>("description")
-        return desc ? (
-          <span className="text-[13px]">{desc}</span>
-        ) : (
-          <span className="text-muted-foreground">-</span>
-        )
-      },
-      meta: {
-        facet: {
-          kind: "enum",
-          label: "MAC object",
-          get: (r: MacEntry) => (r.objects.length > 0 ? "yes" : "no"),
-          formatValue: (v) => ({
-            label: v === "yes" ? "Has object" : "No object",
-          }),
-        },
-      },
-    },
-  ]
 }

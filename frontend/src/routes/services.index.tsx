@@ -4,20 +4,22 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type Paginated, type Service } from "@/lib/api"
+import { type Service } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { DataTable } from "@/components/data-table"
 import { buildServiceColumns } from "@/components/columns/service-columns"
 import { ServiceDeleteDialog } from "@/components/service-delete-dialog"
 import { ServiceFormDialog } from "@/components/services-pane"
 import { ListPageShell } from "@/components/list-page-shell"
 import { Button } from "@/components/ui/button"
-import { useTableFilters } from "@/components/table-filters"
+import { useUrlTableFilters } from "@/components/table-filters"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/services/")({ component: ServicesPage })
 
 function ServicesPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<Service | null>(null)
   const { canDo, humanIds } = useMe()
   const canDelete = canDo("service", "delete")
@@ -27,7 +29,7 @@ function ServicesPage() {
   const query = useQuery({
     queryKey: ["services-list", q],
     queryFn: () =>
-      api<Paginated<Service>>(
+      apiAll<Service>(
         `/api/services/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -56,7 +58,7 @@ function ServicesPage() {
     restore,
     activeCount,
     columns: wiredColumns,
-  } = useTableFilters(columns, allRows)
+  } = useUrlTableFilters(columns, allRows)
 
   return (
     <ListPageShell
@@ -72,14 +74,16 @@ function ServicesPage() {
         onChange: setQ,
         placeholder: "Filter by name, description…",
       }}
+      add={
+        canAdd && (
+          <Button size="sm" onClick={() => setAdding(true)}>
+            Add service
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="service" />
-          {canAdd && (
-            <Button size="sm" onClick={() => setAdding(true)}>
-              Add service
-            </Button>
-          )}
         </>
       }
       query={query}

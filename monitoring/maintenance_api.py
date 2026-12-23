@@ -7,14 +7,18 @@ denormalised onto the impact so site separation keeps working after the fact.
 """
 from __future__ import annotations
 
+from datetime import UTC
+
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
+from django.utils.dateparse import parse_datetime
 from rest_framework import serializers, status
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 
-from api.serializers import StatusSerializerMixin
+from api.bulk_edit import BulkEditMixin, BulkEditSpec
+from api.serializers import StatusSerializerMixin, TenantScopedModelSerializer
 from api.viewsets import TenantScopedViewSet
 
 from .models import (
@@ -24,7 +28,7 @@ from .models import (
 )
 
 
-class EventImpactSerializer(serializers.ModelSerializer):
+class EventImpactSerializer(TenantScopedModelSerializer):
     class Meta:
         model = EventImpact
         fields = [
@@ -53,7 +57,7 @@ class EventImpactSerializer(serializers.ModelSerializer):
         return attrs
 
 
-class MaintenanceEventSerializer(StatusSerializerMixin, serializers.ModelSerializer):
+class MaintenanceEventSerializer(StatusSerializerMixin, TenantScopedModelSerializer):
     """Status is a row from the tenant's /statuses catalog - nested on read,
     ``status_id`` on write, exactly like every other statusable model."""
 
@@ -62,6 +66,13 @@ class MaintenanceEventSerializer(StatusSerializerMixin, serializers.ModelSeriali
     )
     impacts = EventImpactSerializer(many=True, read_only=True)
     is_open = serializers.BooleanField(read_only=True)
+    recurrence_weekdays = serializers.ListField(
+        child=serializers.IntegerField(min_value=0, max_value=6), required=False,
+    )
+    recurrence_start_time = serializers.TimeField(
+        required=False, allow_null=True, format="%H:%M",
+    )
+    recurrence_summary = serializers.SerializerMethodField()
 
     class Meta:
         model = MaintenanceEvent
@@ -69,10 +80,76 @@ class MaintenanceEventSerializer(StatusSerializerMixin, serializers.ModelSeriali
             "id", "kind", "status", "status_id", "name", "description",
             "provider", "provider_name", "external_ref",
             "starts_at", "ends_at", "etr",
+            "recurrence", "recurrence_weekdays", "recurrence_start_time",
+            "recurrence_duration", "timezone", "recurrence_summary",
             "raw_email", "impacts", "is_open",
             "created_at", "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
+
+    def get_recurrence_summary(self, obj) -> str:
+        """``Every day 21:55-07:00 until 27 Nov``; blank for a one-off."""
+        rule = obj.rule
+        return rule.summary() if rule is not None else ""
+
+    def _validate_recurrence(self, attrs, kind):
+        from datetime import timedelta
+
+        from core.timezones import resolve_timezone
+
+        from .recurrence import FREQUENCIES, MAX_DURATION, MIN_DURATION, WEEKLY
+
+        current = self.instance
+
+        def get(f, default=None):
+            return attrs.get(f, getattr(current, f, default))
+
+        freq = get("recurrence", "") or ""
+        if not freq:
+            # One-off: nothing of a rule is kept.
+            attrs.update(recurrence="", recurrence_weekdays=[],
+                         recurrence_start_time=None, recurrence_duration=None)
+            return
+        if freq not in FREQUENCIES:
+            raise serializers.ValidationError({"recurrence": "None, daily or weekly."})
+        if kind != MaintenanceEventKind.MAINTENANCE:
+            raise serializers.ValidationError(
+                {"recurrence": "Only maintenance repeats; an outage is a one-off."}
+            )
+        if get("recurrence_start_time") is None:
+            raise serializers.ValidationError(
+                {"recurrence_start_time": "A repeating window needs a start time."}
+            )
+        minutes = get("recurrence_duration")
+        if not minutes:
+            raise serializers.ValidationError(
+                {"recurrence_duration": "A repeating window needs a duration."}
+            )
+        if not MIN_DURATION <= timedelta(minutes=minutes) <= MAX_DURATION:
+            raise serializers.ValidationError(
+                {"recurrence_duration": "Between 5 minutes and 24 hours."}
+            )
+        days = sorted(set(get("recurrence_weekdays") or []))
+        if freq == WEEKLY and not days:
+            raise serializers.ValidationError(
+                {"recurrence_weekdays": "Pick at least one day."}
+            )
+        attrs["recurrence_weekdays"] = days if freq == WEEKLY else []
+        zone = resolve_timezone(get("timezone", "") or "")
+        if zone is None:
+            raise serializers.ValidationError(
+                {"timezone": "Not a time zone this server knows (e.g. Europe/Copenhagen)."}
+            )
+        if not zone:
+            # Fixed at save, so a later change of the tenant's display zone
+            # does not move the windows.
+            from api.views import _get_active_tenant
+            from core.effective_settings import effective_datetime_values
+
+            request = self.context.get("request")
+            tenant = _get_active_tenant(request) if request is not None else None
+            zone = effective_datetime_values(tenant)["timezone"] if tenant else "UTC"
+        attrs["timezone"] = zone
 
     def validate(self, attrs):
         current = self.instance
@@ -92,9 +169,12 @@ class MaintenanceEventSerializer(StatusSerializerMixin, serializers.ModelSeriali
                               "events - add the type on the status, or pick "
                               "another (Settings → Statuses)."}
             )
+        self._validate_recurrence(attrs, kind)
+        recurring = bool(attrs.get("recurrence"))
         if kind == MaintenanceEventKind.MAINTENANCE:
             # A maintenance window has a planned end; ETR is outage vocabulary.
-            if ends is None:
+            # A repeating one may run until somebody changes it.
+            if ends is None and not recurring:
                 raise serializers.ValidationError(
                     {"ends_at": "A maintenance window needs an end."}
                 )
@@ -107,13 +187,24 @@ class MaintenanceEventSerializer(StatusSerializerMixin, serializers.ModelSeriali
         return attrs
 
 
-class MaintenanceEventViewSet(TenantScopedViewSet):
+class MaintenanceEventViewSet(BulkEditMixin, TenantScopedViewSet):
     queryset = (
         MaintenanceEvent.objects.select_related("provider", "status")
         .prefetch_related("impacts")
         .order_by("-starts_at")
     )
     serializer_class = MaintenanceEventSerializer
+    # The window, kind and impacts belong to one event: not bulk edits. A
+    # status runs through the serializer's checks for each row, as a PATCH.
+    bulk_edit = BulkEditSpec(fields=("status_id", "description"), tags=False)
+
+    def after_bulk_update(self, pks, updates):
+        """A new status may start or retire the window's alert silence, as
+        a single edit's ``perform_update`` does."""
+        if "status_id" not in updates:
+            return
+        for event in MaintenanceEvent.objects.filter(pk__in=pks).select_related("status"):
+            event.sync_silence()
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -150,13 +241,42 @@ class MaintenanceEventViewSet(TenantScopedViewSet):
             qs = qs.filter(starts_at__lte=now).filter(
                 Q(ends_at__gte=now) | Q(ends_at__isnull=True)
             )
-        return qs
+            # A recurring event is open only inside an occurrence, not across
+            # its whole validity span.
+            moment = parse_datetime(str(now))
+            if moment is not None:
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=UTC)
+                idle = [
+                    e.pk for e in MaintenanceEvent.objects.filter(
+                        pk__in=qs.exclude(recurrence="").values("pk")
+                    ) if e.rule is not None and e.rule.at(moment) is None
+                ]
+                if idle:
+                    qs = qs.exclude(pk__in=idle)
+        # An event lists only the impacts on objects the caller may view.
+        from api.views import _get_active_tenant
+        from audit.api import scope_generic_links
+
+        impacts = scope_generic_links(
+            self.request, EventImpact.objects.filter(tenant=_get_active_tenant(self.request))
+        )
+        return qs.prefetch_related(None).prefetch_related(Prefetch("impacts", queryset=impacts))
 
     def perform_create(self, serializer):
-        serializer.save(
-            tenant=self._tenant_or_403(), created_by=self.request.user
-        )
-        serializer.instance.sync_silence()
+        # ``impacts`` may come along on a create - the derived impact of a
+        # power or cooling source's Affected tab (#434) - and is written
+        # exactly as ``ingest`` writes a parser's, in the same transaction.
+        data = self.request.data
+        impacts = data.get("impacts") if isinstance(data, dict) else None
+        if impacts is not None and not isinstance(impacts, list):
+            raise ValidationError({"impacts": "A list of impacts."})
+        tenant = self._tenant_or_403()
+        with transaction.atomic():
+            event = serializer.save(tenant=tenant, created_by=self.request.user)
+            if impacts:
+                _write_impacts(self.request, tenant, event, impacts)
+        event.sync_silence()
 
     def perform_update(self, serializer):
         super().perform_update(serializer)
@@ -237,30 +357,12 @@ class MaintenanceEventViewSet(TenantScopedViewSet):
                 **({} if existing else {"created_by": request.user}),
             )
             if impacts is not None:
-                from audit.api import _can_view_object, _object_site_id
-                from auth_api.object_types import label_for
+                # Replace only the impacts the caller may see: a site-limited
+                # token must not drop another site's objects from the event.
+                from audit.api import scope_generic_links
 
-                event.impacts.all().delete()
-                for row in impacts:
-                    label = label_for(str(row.get("object_type", "")))
-                    oid = row.get("object_id")
-                    if label is None or not oid:
-                        raise ValidationError(
-                            {"impacts": "Each impact needs object_type and object_id."}
-                        )
-                    if not _can_view_object(request, label, str(oid)):
-                        raise PermissionDenied(
-                            "Impact on an object this token cannot view."
-                        )
-                    EventImpact.objects.create(
-                        tenant=tenant,
-                        event=event,
-                        object_type=label,
-                        object_id=oid,
-                        object_site_id=_object_site_id(label, str(oid)),
-                        level=row.get("level", "outage"),
-                        note=str(row.get("note", ""))[:255],
-                    )
+                scope_generic_links(request, event.impacts.all()).delete()
+                _write_impacts(request, tenant, event, impacts)
             event.sync_silence()
 
         return Response(
@@ -286,7 +388,26 @@ class EventImpactViewSet(TenantScopedViewSet):
             if label is None:
                 return qs.none()
             qs = qs.filter(object_type=label, object_id=p["object_id"])
-        return qs
+        # Only impacts on objects the caller may view, row- and site-scoped
+        # whatever the separation setting.
+        from audit.api import scope_generic_links
+
+        return scope_generic_links(self.request, qs)
+
+    def _check_current_target(self, instance):
+        from audit.api import _can_view_object
+
+        if not _can_view_object(self.request, instance.object_type, str(instance.object_id)):
+            raise NotFound("Not found.")
+
+    def perform_update(self, serializer):
+        inst = serializer.instance
+        self._check_current_target(inst)
+        new_type = serializer.validated_data.get("object_type", inst.object_type)
+        new_id = serializer.validated_data.get("object_id", inst.object_id)
+        if str(new_type) != str(inst.object_type) or str(new_id) != str(inst.object_id):
+            raise PermissionDenied("An impact can't be moved to another object.")
+        super().perform_update(serializer)
 
     def perform_create(self, serializer):
         from audit.api import _can_view_object, _object_site_id
@@ -305,9 +426,43 @@ class EventImpactViewSet(TenantScopedViewSet):
         serializer.instance.event.sync_silence()
 
     def perform_destroy(self, instance):
+        self._check_current_target(instance)
         event = instance.event
         super().perform_destroy(instance)
         event.sync_silence()
+
+
+def _write_impacts(request, tenant, event, impacts) -> None:
+    """Add ``impacts`` (``[{object_type, object_id, level?, note?}]``) to
+    ``event`` - each object first passing the caller's own view RBAC. Shared
+    by ``ingest`` and a create that brings its impacts along."""
+    from audit.api import _can_view_object, _object_site_id
+    from auth_api.object_types import label_for
+
+    levels = {v for v, _ in EventImpact._meta.get_field("level").choices or ()}
+    for row in impacts:
+        if not isinstance(row, dict):
+            raise ValidationError({"impacts": "Each impact is an object."})
+        label = label_for(str(row.get("object_type", "")))
+        oid = row.get("object_id")
+        if label is None or not oid:
+            raise ValidationError(
+                {"impacts": "Each impact needs object_type and object_id."}
+            )
+        level = row.get("level", "outage")
+        if levels and level not in levels:
+            raise ValidationError({"impacts": f"Unknown impact level {level!r}."})
+        if not _can_view_object(request, label, str(oid)):
+            raise PermissionDenied("Impact on an object this token cannot view.")
+        EventImpact.objects.create(
+            tenant=tenant,
+            event=event,
+            object_type=label,
+            object_id=oid,
+            object_site_id=_object_site_id(label, str(oid)),
+            level=level,
+            note=str(row.get("note", ""))[:255],
+        )
 
 
 def _looks_like_uuid(value) -> bool:

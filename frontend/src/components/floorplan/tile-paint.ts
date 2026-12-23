@@ -15,6 +15,7 @@ import type {
   FloorTileRackState,
   PortCountRow,
   Rack,
+  RackCooling,
   RackPower,
   StatusMini,
 } from "@/lib/api"
@@ -23,8 +24,12 @@ import {
   CAPACITY_NONE_HEX,
   capacityColor,
   capacityRatio,
+  rackCoolingRatio,
   rackPowerRatio,
 } from "@/lib/rack-capacity"
+
+import { inkOn, solidBorder, solidFill } from "./tile-face"
+import type { TileTheme } from "./tile-face"
 
 /** What the plan colours its racks by. `type` is the plan as it always
  * looked: every tile in its type's colour. */
@@ -32,6 +37,7 @@ export const COLOR_BY = [
   "type",
   "space",
   "power",
+  "cooling",
   "ports",
   "panel_ports",
   "role",
@@ -44,17 +50,27 @@ export const COLOR_BY_LABEL: Record<ColorBy, string> = {
   type: "Type",
   space: "Space",
   power: "Power",
+  cooling: "Cooling",
   ports: "Ports",
   panel_ports: "Panel ports",
   role: "Rack role",
   status: "Status",
 }
 
-/** The choices that read how full a rack is, on the 80 / 95 % scale. */
-export type CapacityMetric = "space" | "power" | "ports" | "panel_ports"
+/** The choices that read how full a rack is, on the tenant's capacity levels. */
+export type CapacityMetric =
+  "space" | "power" | "cooling" | "ports" | "panel_ports"
+
+const CAPACITY_METRICS: readonly ColorBy[] = [
+  "space",
+  "power",
+  "cooling",
+  "ports",
+  "panel_ports",
+]
 
 export function isCapacityMetric(c: ColorBy): c is CapacityMetric {
-  return c === "space" || c === "power" || c === "ports" || c === "panel_ports"
+  return CAPACITY_METRICS.includes(c)
 }
 
 /** The stored choice (`plan.state.color_by`), anything unknown read as
@@ -63,11 +79,30 @@ export function readColorBy(raw: unknown): ColorBy {
   return COLOR_BY.includes(raw as ColorBy) ? (raw as ColorBy) : "type"
 }
 
-/** A tile's own colour: its override, else its type's, else its role's. */
+/** A tile's own colour: its override, else its type's, else its role's -
+ * and a tile with no type of its own, its linked object's role as it is
+ * now. */
 export function tileFill(
-  t: Pick<FloorPlanTile, "color" | "tile_type" | "role_type">
+  t: Pick<FloorPlanTile, "color" | "tile_type" | "role_type"> & {
+    linked?: FloorPlanTile["linked"]
+  }
 ): string {
-  return t.color || t.tile_type?.color || t.role_type?.color || "#a1a1aa"
+  return (
+    t.color ||
+    t.tile_type?.color ||
+    t.role_type?.color ||
+    t.linked?.role?.color ||
+    "#a1a1aa"
+  )
+}
+
+/** The icon a tile with no type of its own takes from its linked object:
+ * the device's own or its type's, else its role's, or "". */
+export function tileRoleIcon(
+  t: Pick<FloorPlanTile, "tile_type" | "role_type" | "linked">
+): string {
+  if (t.tile_type || t.role_type) return ""
+  return t.linked?.icon || t.linked?.role?.icon || ""
 }
 
 /** Monitoring worst-status → the tile's stroke. */
@@ -77,22 +112,25 @@ export const CHECK_COLOR: Record<string, string> = {
   degraded: "#f59e0b",
 }
 
-/** What a rack tile's colouring reads: its units and power - the live
- * poll's where the poll has them - and, from the plan's racks, its port
+/** What a rack tile's colouring reads: its units, power and cooling - the
+ * live poll's where the poll has them - and, from the plan's racks, its port
  * figures, role and status. A field the plan has not loaded is undefined. */
 export interface RackFigures {
   used_units: number
   u_height: number
   power: RackPower
+  /** Heat against cooling capacity (#434). */
+  cooling?: RackCooling | null
   ports?: PortCountRow | null
   panel_ports?: PortCountRow | null
   role?: { name: string; color: string } | null
   status?: StatusMini | null
 }
 
-/** A rack's figures: the plan's rack row, its units and power refreshed by
- * the tile's live state (polled every 30 s). Either may be missing - a rack
- * you cannot view has live figures only. Null when there is neither. */
+/** A rack's figures: the plan's rack row, its units, power and cooling
+ * refreshed by the tile's live state (polled every 30 s). Either may be
+ * missing - a rack you cannot view has live figures only. Null when there
+ * is neither. */
 export function rackFigures(
   rack: Rack | null | undefined,
   live: FloorTileRackState | null | undefined
@@ -103,6 +141,7 @@ export function rackFigures(
     u_height: live?.u_height ?? rack?.u_height ?? 0,
     power: live?.power ??
       rack?.power ?? { available_w: 0, allocated_w: 0, maximum_w: 0 },
+    cooling: live?.cooling ?? rack?.cooling,
     ports: rack?.ports,
     panel_ports: rack?.panel_ports,
     role: rack?.role,
@@ -111,7 +150,7 @@ export function rackFigures(
 }
 
 /** How full a rack is on one measure, 0-1 (above 1 when over); null when
- * there is nothing to measure against - no feed, no ports. */
+ * there is nothing to measure against - no feed, no capacity, no ports. */
 export function metricRatio(
   fig: RackFigures,
   metric: CapacityMetric
@@ -121,6 +160,8 @@ export function metricRatio(
       return capacityRatio(fig.used_units, fig.u_height)
     case "power":
       return rackPowerRatio(fig.power)
+    case "cooling":
+      return fig.cooling ? rackCoolingRatio(fig.cooling) : null
     case "ports":
       return portsRatio(fig.ports)
     case "panel_ports":
@@ -161,6 +202,11 @@ export interface TilePaintInput {
   selected?: boolean
   /** Outside the rack table's filter: the plan fades it. */
   dimmed?: boolean
+  /** Display > Tile icons: a solid fill with a contrast ink (tile-face.ts)
+   * instead of the pale tint. */
+  solid?: boolean
+  /** The page the solid tile stands on. */
+  theme?: TileTheme
 }
 
 /** One tile's paint. Positions and sizes stay `TileShape`'s. */
@@ -185,6 +231,13 @@ export interface TilePaint {
   muted: boolean
   /** The whole tile's opacity: faded when decommissioning or filtered out. */
   opacity: number
+  /** Solid (Display > Tile icons): the ink its glyph, name, marks and
+   * figure take on the fill; null on a pale tile, which draws them in the
+   * page's own text colour. */
+  ink: string | null
+  /** The capacity bar's share: the measure's level colour - the ink where
+   * the tile is already filled with that colour, so it never vanishes. */
+  barColor: string | null
 }
 
 /** Fill strength of a tile coloured by what it says about its rack. */
@@ -196,8 +249,9 @@ export const STATE_FILL_OPACITY = 0.35
  * - **Type** (the default) is the plan as it always looked: the tile's own
  *   colour, heavier when it links an object, a rack's space bar along its
  *   foot.
- * - **Space, Power, Ports, Panel ports** fill a rack's tile with its level
- *   on the 80 / 95 % scale, grey for no data, and write the figure on it.
+ * - **Space, Power, Cooling, Ports, Panel ports** fill a rack's tile with its
+ *   level on the tenant's capacity levels, grey for no data, and write the
+ *   figure on it.
  * - **Rack role, Status** fill it with the role's or the status's own
  *   colour, grey for none, and keep the space bar.
  *
@@ -211,6 +265,8 @@ export function tilePaint({
   check = null,
   selected = false,
   dimmed = false,
+  solid = false,
+  theme = "light",
 }: TilePaintInput): TilePaint {
   const alarmColor = check ? CHECK_COLOR[check] : undefined
   const alarm = !!alarmColor
@@ -253,6 +309,37 @@ export function tilePaint({
     }
   }
 
+  // Solid: the colour as a block, its ink by contrast. A tile the
+  // colouring is not about stays pale - it recedes so the racks read.
+  if (solid && !muted) {
+    const own =
+      colorBy !== "type" ||
+      !!(
+        tile.color ||
+        tile.tile_type?.color ||
+        tile.role_type?.color ||
+        tile.linked?.role?.color
+      )
+    const block = solidFill(fill, { linked: !!tile.linked, theme, own })
+    const ink = inkOn(block)
+    return {
+      fill: block,
+      fillOpacity: 1,
+      stroke:
+        alarmColor ??
+        (selected ? "var(--foreground)" : solidBorder(block, theme)),
+      strokeOpacity: 1,
+      strokeWidth: selected || alarm ? 2 : 1,
+      alarm,
+      figure,
+      muted,
+      opacity,
+      ink,
+      // On a tile filled with the measure's own colour, the bar is ink.
+      barColor: figure ? (colorBy === "type" ? figure.color : ink) : null,
+    }
+  }
+
   return {
     fill,
     fillOpacity,
@@ -263,6 +350,8 @@ export function tilePaint({
     figure,
     muted,
     opacity,
+    ink: null,
+    barColor: figure?.color ?? null,
   }
 }
 

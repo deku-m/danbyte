@@ -1,4 +1,4 @@
-import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
+import { createFileRoute, useNavigate } from "@tanstack/react-router"
 import {
   keepPreviousData,
   useMutation,
@@ -7,7 +7,14 @@ import {
 } from "@tanstack/react-query"
 import { useMemo, useState } from "react"
 import type { ColumnDef } from "@tanstack/react-table"
-import { FileDown, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react"
+import {
+  FileDown,
+  MessageSquarePlus,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from "lucide-react"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
@@ -17,6 +24,7 @@ import type {
   SlaCheckGroup,
   SlaExclusion,
   SlaFiguresResponse,
+  SlaIncident,
   SlaMember,
   SlaMemberFigure,
   SlaPeriodSummary,
@@ -36,6 +44,7 @@ import { Button } from "@/components/ui/button"
 import { TimeCell } from "@/components/cells/time-ago"
 import { ConfirmDialog } from "@/components/confirm-dialog"
 import { SlaEmailReport } from "@/components/monitoring/sla-email-report"
+import { EditButton, DeleteButton } from "@/components/action-ribbon"
 import {
   DetailHero,
   DetailShell,
@@ -55,6 +64,18 @@ import {
   fmtSla,
 } from "@/components/monitoring/sla-figure"
 import { SlaAnalysisView } from "@/components/monitoring/sla-analysis"
+import { SlaReportSchedules } from "@/components/monitoring/sla-report-schedules"
+import { SlaTemplateLine } from "@/components/monitoring/sla-templates"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import {
+  SlaDownByCause,
+  SlaFollowUpDialog,
+} from "@/components/monitoring/sla-follow-up"
 import { SlaGroupDialog } from "@/components/monitoring/sla-group-dialog"
 import {
   SlaExclusionDialog,
@@ -97,6 +118,7 @@ type Tab =
   | "groups"
   | "incidents"
   | "exclusions"
+  | "schedules"
   | "revisions"
   | "history"
 
@@ -145,7 +167,7 @@ function Body({ a }: { a: SlaAgreement }) {
     onSuccess: () => {
       toast.success(`Deleted ${a.name}`)
       qc.invalidateQueries({ queryKey: ["sla-agreements"] })
-      nav({ to: "/monitoring", search: { view: "sla", status: "all" } })
+      nav({ to: "/monitoring/sla" })
     },
     onError: (e) => apiErrorToast(e),
   })
@@ -171,11 +193,15 @@ function Body({ a }: { a: SlaAgreement }) {
 
   return (
     <DetailShell
-      backTo="/monitoring"
-      backSearch={{ view: "sla", status: "all" }}
+      backTo="/monitoring/sla"
       backLabel="SLAs"
       title={a.name}
       presence={{ type: "slaagreement", id: a.id }}
+      edit={
+        canDo("slaagreement", "change") && (
+          <EditButton to="/monitoring/sla/$id/edit" params={{ id: a.id }} />
+        )
+      }
       actions={
         <>
           {canDo("slaagreement", "change") && a.status === "active" && (
@@ -189,24 +215,12 @@ function Body({ a }: { a: SlaAgreement }) {
               {recompute.isPending ? "Recomputing…" : "Recompute"}
             </Button>
           )}
-          {canDo("slaagreement", "change") && (
-            <Button size="sm" variant="outline" asChild>
-              <Link to="/monitoring/sla/$id/edit" params={{ id: a.id }}>
-                <Pencil className="h-3.5 w-3.5" /> Edit
-              </Link>
-            </Button>
-          )}
-          {canDo("slaagreement", "delete") && (
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-destructive hover:text-destructive"
-              onClick={() => setDeleting(true)}
-            >
-              <Trash2 className="h-3.5 w-3.5" /> Delete
-            </Button>
-          )}
         </>
+      }
+      remove={
+        canDo("slaagreement", "delete") && (
+          <DeleteButton onClick={() => setDeleting(true)} />
+        )
       }
       hero={
         <DetailHero
@@ -226,6 +240,9 @@ function Body({ a }: { a: SlaAgreement }) {
               <span>
                 {fmtSla(Number(a.target_pct))} · {PERIOD_LABEL[a.period]}
               </span>
+              {a.template_detail && (
+                <SlaTemplateLine agreement={a} onSynced={refreshAll} />
+              )}
             </>
           }
           description={a.description}
@@ -262,6 +279,7 @@ function Body({ a }: { a: SlaAgreement }) {
         { value: "groups", label: "Check groups", count: a.group_count },
         { value: "incidents", label: "Incidents" },
         { value: "exclusions", label: "Exclusions" },
+        { value: "schedules", label: "Schedules" },
         { value: "revisions", label: "Revisions" },
         { value: "history", label: "Change log" },
       ]}
@@ -300,6 +318,22 @@ function Body({ a }: { a: SlaAgreement }) {
                     <FileDown className="h-3.5 w-3.5" /> CSV
                   </a>
                 </Button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="sm" variant="outline">
+                      <FileDown className="h-3.5 w-3.5" /> Metrics
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-max">
+                    {(["csv", "json"] as const).map((f) => (
+                      <DropdownMenuItem key={f} asChild>
+                        <a href={`${base}/metrics/?file=${f}`} download>
+                          Every period, {f.toUpperCase()}
+                        </a>
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
                 {canDo("slaagreement", "change") && (
                   <SlaEmailReport
                     base={base}
@@ -341,18 +375,21 @@ function Body({ a }: { a: SlaAgreement }) {
       </DetailTab>
 
       <DetailTab value="incidents">
-        <DataTable
-          columns={slaIncidentColumns()}
-          data={figures.data?.incidents ?? []}
-          tableId="sla-incidents"
-          exportName={`sla-incidents-${a.name}`}
-          exportTitle="SLA incidents"
-          flexColumn="members"
+        <Incidents
+          agreement={a}
+          figures={figures.data}
+          onChanged={() =>
+            qc.invalidateQueries({ queryKey: ["sla-figures", a.id] })
+          }
         />
       </DetailTab>
 
       <DetailTab value="exclusions">
         <Exclusions agreement={a} figures={figures.data} onChanged={changed} />
+      </DetailTab>
+
+      <DetailTab value="schedules">
+        <SlaReportSchedules agreementId={a.id} />
       </DetailTab>
 
       <DetailTab value="revisions">
@@ -487,6 +524,8 @@ function Members({
         exportName={`sla-members-${a.name}`}
         exportTitle="SLA members"
         flexColumn="name"
+        searchable
+        searchPlaceholder="Search members…"
       />
       <SlaMemberDialog
         agreementId={a.id}
@@ -583,6 +622,68 @@ function Groups({
         group={editing && editing !== "new" ? editing : undefined}
         open={editing !== null}
         onOpenChange={(o) => !o && setEditing(null)}
+        onSaved={onChanged}
+      />
+    </div>
+  )
+}
+
+function Incidents({
+  agreement: a,
+  figures,
+  onChanged,
+}: {
+  agreement: SlaAgreement
+  figures: SlaFiguresResponse | undefined
+  onChanged: () => void
+}) {
+  const { canDo } = useMe()
+  const [following, setFollowing] = useState<SlaIncident | null>(null)
+  const canEdit = canDo("slaagreement", "change")
+  const columns = useMemo<ColumnDef<SlaIncident>[]>(() => {
+    const cols = slaIncidentColumns()
+    if (!canEdit) return cols
+    return [
+      ...cols,
+      {
+        id: "actions",
+        enableSorting: false,
+        header: "",
+        cell: ({ row }) => (
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="Follow up"
+            onClick={() => setFollowing(row.original)}
+          >
+            <MessageSquarePlus className="h-3.5 w-3.5" />
+          </Button>
+        ),
+      },
+    ]
+  }, [canEdit])
+  const causes = figures?.by_cause ?? []
+  return (
+    <div className="space-y-4">
+      {causes.some((c) => c.cause) && (
+        <Section title="Down time by cause">
+          <SlaDownByCause rows={causes} />
+        </Section>
+      )}
+      <DataTable
+        columns={columns}
+        data={figures?.incidents ?? []}
+        tableId="sla-incidents"
+        exportName={`sla-incidents-${a.name}`}
+        exportTitle="SLA incidents"
+        flexColumn="members"
+        searchable
+        searchPlaceholder="Search incidents…"
+      />
+      <SlaFollowUpDialog
+        agreementId={a.id}
+        incident={following}
+        onOpenChange={(o) => !o && setFollowing(null)}
         onSaved={onChanged}
       />
     </div>

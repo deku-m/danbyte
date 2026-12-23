@@ -124,10 +124,28 @@ SCHEDULE: tuple[ScheduledTask, ...] = (
         label="Enqueue due Zabbix inventory, provisioning and host-status syncs",
     ),
     ScheduledTask(
+        unit="danbyte-extmon-sync",
+        commands=("extmon_sync",),
+        every=MINUTE,
+        label="Enqueue due external monitoring passes (PRTG status reads)",
+    ),
+    ScheduledTask(
+        unit="danbyte-oxidized-sync",
+        commands=("oxidized_sync",),
+        every=MINUTE,
+        label="Enqueue due automatic Oxidized node syncs",
+    ),
+    ScheduledTask(
         unit="danbyte-discover",
         commands=("discover_subnets",),
         every=5 * MINUTE,
         label="Discover live addresses in monitored prefixes",
+    ),
+    ScheduledTask(
+        unit="danbyte-snmp-poll",
+        commands=("dispatch_snmp_polls",),
+        every=5 * MINUTE,
+        label="Enqueue scheduled SNMP polls that are due",
     ),
     ScheduledTask(
         unit="danbyte-utilization",
@@ -155,10 +173,19 @@ SCHEDULE: tuple[ScheduledTask, ...] = (
         label="Renew ACME certificates due for renewal",
     ),
     ScheduledTask(
+        unit="danbyte-update-check",
+        commands=("update_check",),
+        at=("00:50", "06:50", "12:50", "18:50"),
+        label="Refresh the cached release list the update check reads",
+    ),
+    ScheduledTask(
         unit="danbyte-prune",
-        commands=("prune_check_results", "prune_changelog", "housekeeping"),
+        commands=(
+            "prune_check_results", "prune_changelog", "prune_stored_configs", "housekeeping",
+        ),
         at=("04:17",),
-        label="Retention - old check results, changelog rows and stale files",
+        label="Retention - old check results, changelog rows, stored device configs "
+              "and stale files",
     ),
     ScheduledTask(
         unit="danbyte-backups",
@@ -168,27 +195,46 @@ SCHEDULE: tuple[ScheduledTask, ...] = (
     ),
     ScheduledTask(
         unit="danbyte-scripts",
-        commands=("run_scripts",),
+        commands=("run_scripts", "sweep_deploy_pipelines"),
         every=MINUTE,
-        label="Run scheduled scripts that are due",
+        label="Run scheduled scripts that are due; time out waiting pipeline steps",
     ),
     ScheduledTask(
         unit="danbyte-search-reindex",
-        commands=("rebuild_search_index",),
+        commands=("rebuild_search_index", "list_summaries"),
         at=("03:40",),
-        label="Rebuild the global search index",
+        label="Rebuild the global search index; build and reconcile the list summaries",
     ),
     ScheduledTask(
         unit="danbyte-cleanup",
-        commands=("cleanup_stale_ips",),
+        commands=("cleanup_stale_ips", "reconcile_flow_requirements"),
         at=("04:42",),
-        label="Retire stale discovered IPs",
+        label="Retire stale discovered IPs; re-resolve application flow requirements",
     ),
     ScheduledTask(
         unit="danbyte-document-linkcheck",
         commands=("document_linkcheck",),
         at=("05:15",),
         label="Check document links still resolve",
+    ),
+    ScheduledTask(
+        unit="danbyte-eol-refresh",
+        commands=("eol_refresh",),
+        at=("05:35",),
+        label="Refresh end-of-life data (when turned on)",
+    ),
+    ScheduledTask(
+        unit="danbyte-vuln-refresh",
+        commands=("vuln_refresh", "vuln_maintenance"),
+        at=("05:50",),
+        label="Fetch vulnerability data (when turned on in server mode); expire "
+              "exceptions and purge old resolved matches",
+    ),
+    ScheduledTask(
+        unit="danbyte-inventory",
+        commands=("inventory_dispatch",),
+        every=15 * MINUTE,
+        label="Queue due package-inventory runs (when discovery is turned on)",
     ),
     ScheduledTask(
         unit="danbyte-certificate-expiry",

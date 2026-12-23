@@ -8,7 +8,9 @@ context). Point an Ansible inventory plugin / `-i` script at it and playbooks
 render + push - credentials stay in the runner, never in Danbyte.
 
 Each host's ``danbyte.kind`` is ``device`` or ``virtual_machine``, and the
-``all_devices`` / ``all_vms`` groups let a play target one or the other. Host
+``all_devices`` / ``all_vms`` groups let a play target one or the other. Each
+host lists its application groups and installed applications (#436), and
+every assigned group is an ``app_group_<slug>`` inventory group. Host
 names are expected unique across devices and VMs (Ansible requires it); on the
 rare collision the device wins and the VM is skipped.
 """
@@ -27,6 +29,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from auth_api.rbac import restrict_queryset
+from core.tags import TAGS, tags_of
 
 from .config_context import render_config_context
 from .natural import natural
@@ -60,9 +63,51 @@ def _iface_dict(iface) -> dict:
             if iface.vlan_id else None
         ),
         "ip_addresses": [_ip_dict(ip) for ip in iface.ip_addresses.all()],
-        "tags": [t.slug for t in iface.tags.all()],
+        "tags": [t.slug for t in tags_of(iface)],
         "custom_fields": iface.custom_fields or {},
     }
+
+
+def _software_prefetches() -> list:
+    """The installs and application-group assignments a host's vars list
+    (#436), joined once for the whole fleet."""
+    from django.db.models import Prefetch
+
+    from .models import ApplicationGroupAssignment, InstalledSoftware
+
+    return [
+        Prefetch(
+            "installed_software",
+            queryset=InstalledSoftware.objects.select_related("application", "group")
+            .order_by(natural("application__name"), "version"),
+        ),
+        Prefetch(
+            "application_group_assignments",
+            queryset=ApplicationGroupAssignment.objects.select_related("group")
+            .order_by("group__slug"),
+        ),
+    ]
+
+
+def _software_vars(host) -> dict:
+    """``application_groups`` (slugs) and ``applications`` - what a runner
+    reads to set the host up."""
+    return {
+        "application_groups": [a.group.slug for a in host.application_group_assignments.all()],
+        "applications": [
+            {
+                "name": i.application.name,
+                "slug": i.application.slug,
+                "version": i.version or None,
+                "group": i.group.slug if i.group_id else None,
+            }
+            for i in host.installed_software.all()
+        ],
+    }
+
+
+def _software_groups(host) -> list[str]:
+    return [_grp("app_group", a.group.slug) for a in host.application_group_assignments.all()]
 
 
 def with_inventory_relations(qs):
@@ -76,7 +121,7 @@ def with_inventory_relations(qs):
     iface_qs = (
         Interface.objects.select_related("vlan", "vrf")
         .prefetch_related(
-            "tags",
+            TAGS,
             Prefetch(
                 "ip_addresses",
                 queryset=IPAddress.objects.select_related("prefix").order_by("ip_address"),
@@ -87,7 +132,7 @@ def with_inventory_relations(qs):
     return qs.select_related(
         "site", "site__region", "role", "platform",
         "primary_ip", "device_type", "device_type__manufacturer",
-    ).prefetch_related("tags", Prefetch("interfaces", queryset=iface_qs))
+    ).prefetch_related(TAGS, Prefetch("interfaces", queryset=iface_qs), *_software_prefetches())
 
 
 def device_hostvars(d, *, providers: bool = True) -> dict:
@@ -112,13 +157,14 @@ def device_hostvars(d, *, providers: bool = True) -> dict:
                 d.device_type.manufacturer.name
                 if d.device_type_id and d.device_type.manufacturer_id else None
             ),
-            "tags": [t.slug for t in d.tags.all()],
+            "tags": [t.slug for t in tags_of(d)],
             # User-defined custom fields, keyed by field name. A playbook can
             # read e.g. ``danbyte.custom_fields.install_btop`` to gate a task.
             "custom_fields": d.custom_fields or {},
             # The device's interfaces (name/type/mtu/mac/vlan/assigned IPs),
             # so network plays can iterate ``danbyte.interfaces``.
             "interfaces": [_iface_dict(i) for i in d.interfaces.all()],
+            **_software_vars(d),
         },
         "config_context": render_config_context(d)["rendered"],
     }
@@ -144,13 +190,14 @@ def device_groups(d) -> list[str]:
     if d.platform_id:
         groups.append(_grp("platform", d.platform.slug))
     groups.append(_grp("status", d.status.slug if d.status_id else "none"))
-    for t in d.tags.all():
+    for t in tags_of(d):
         groups.append(_grp("tag", t.slug))
     # Each boolean custom field that's ON becomes a ``cf_<name>`` group, so a
     # playbook can target ``hosts: cf_install_btop`` instead of a ``when:``.
     for key, val in (d.custom_fields or {}).items():
         if val is True:
             groups.append(_grp("cf", key))
+    groups.extend(_software_groups(d))
     return groups
 
 
@@ -168,7 +215,7 @@ def _vm_iface_dict(iface) -> dict:
             if iface.vlan_id else None
         ),
         "ip_addresses": [_ip_dict(ip) for ip in iface.ip_addresses.all()],
-        "tags": [t.slug for t in iface.tags.all()],
+        "tags": [t.slug for t in tags_of(iface)],
         "custom_fields": iface.custom_fields or {},
     }
 
@@ -183,7 +230,7 @@ def with_vm_inventory_relations(qs):
     iface_qs = (
         VMInterface.objects.select_related("vlan")
         .prefetch_related(
-            "tags",
+            TAGS,
             Prefetch(
                 "ip_addresses",
                 queryset=IPAddress.objects.select_related("prefix").order_by("ip_address"),
@@ -194,7 +241,7 @@ def with_vm_inventory_relations(qs):
     return qs.select_related(
         "site", "site__region", "role", "platform", "status",
         "cluster", "cluster__group", "primary_ip", "device",
-    ).prefetch_related("tags", Prefetch("interfaces", queryset=iface_qs))
+    ).prefetch_related(TAGS, Prefetch("interfaces", queryset=iface_qs), *_software_prefetches())
 
 
 def vm_hostvars(vm) -> dict:
@@ -219,9 +266,10 @@ def vm_hostvars(vm) -> dict:
             "vcpus": vm.vcpus,
             "memory_mb": vm.memory_mb,
             "disk_gb": vm.disk_gb,
-            "tags": [t.slug for t in vm.tags.all()],
+            "tags": [t.slug for t in tags_of(vm)],
             "custom_fields": vm.custom_fields or {},
             "interfaces": [_vm_iface_dict(i) for i in vm.interfaces.all()],
+            **_software_vars(vm),
         },
         "config_context": render_config_context(vm)["rendered"],
     }
@@ -247,11 +295,12 @@ def vm_groups(vm) -> list[str]:
         if vm.cluster.group_id:
             groups.append(_grp("cluster_group", vm.cluster.group.name))
     groups.append(_grp("status", vm.status.slug if vm.status_id else "none"))
-    for t in vm.tags.all():
+    for t in tags_of(vm):
         groups.append(_grp("tag", t.slug))
     for key, val in (vm.custom_fields or {}).items():
         if val is True:
             groups.append(_grp("cf", key))
+    groups.extend(_software_groups(vm))
     return groups
 
 
@@ -302,8 +351,10 @@ def vm_groups(vm) -> list[str]:
         description=(
             "Standard Ansible inventory-script JSON: `_meta.hostvars` per device "
             "and VM (danbyte metadata incl. `kind`, interfaces, custom fields, "
+            "`application_groups` and `applications`, "
             "merged config context, ansible_host) plus site/region/role/platform/"
-            "status/tag groups, cluster/cluster-group for VMs, and all_devices/"
+            "status/tag groups, `app_group_<slug>` groups, cluster/cluster-group for VMs, "
+            "and all_devices/"
             "all_vms."
         ),
     ),

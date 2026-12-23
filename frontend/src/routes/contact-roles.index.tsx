@@ -4,7 +4,8 @@ import { useQuery } from "@tanstack/react-query"
 import { type ColumnDef } from "@tanstack/react-table"
 import { useCallback, useMemo, useState } from "react"
 
-import { api, type ContactRole, type Paginated } from "@/lib/api"
+import { type ContactRole } from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { Button } from "@/components/ui/button"
 import { DataTable, SortHeader, selectionColumn } from "@/components/data-table"
 import { ListPageShell } from "@/components/list-page-shell"
@@ -13,11 +14,12 @@ import { timeAgoColumn } from "@/components/cells/time-ago"
 import { ContactRoleDeleteDialog } from "@/components/contact-role-delete-dialog"
 import { RowActions } from "@/components/row-actions"
 import { useMe } from "@/lib/use-me"
+import { useUrlSearch } from "@/lib/url-filters"
 
 export const Route = createFileRoute("/contact-roles/")({ component: ListPage })
 
 function ListPage() {
-  const [q, setQ] = useState("")
+  const [q, setQ] = useUrlSearch()
   const [deleting, setDeleting] = useState<ContactRole | null>(null)
   const { canDo, humanIds } = useMe()
   const canAdd = canDo("contactrole", "add")
@@ -27,7 +29,7 @@ function ListPage() {
   const query = useQuery({
     queryKey: ["contact-roles", q],
     queryFn: () =>
-      api<Paginated<ContactRole>>(
+      apiAll<ContactRole>(
         `/api/contact-roles/?${new URLSearchParams({ search: q }).toString()}`
       ),
   })
@@ -44,14 +46,16 @@ function ListPage() {
       title="Contact roles"
       count={query.data ? rows.length : undefined}
       search={{ value: q, onChange: setQ, placeholder: "Filter…" }}
+      add={
+        canAdd && (
+          <Button size="sm" asChild>
+            <Link to="/contact-roles/new">Add role</Link>
+          </Button>
+        )
+      }
       actions={
         <>
           <TableActions ioType="contactrole" />
-          {canAdd && (
-            <Button size="sm" asChild>
-              <Link to="/contact-roles/new">Add role</Link>
-            </Button>
-          )}
         </>
       }
       query={query}

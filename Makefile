@@ -19,10 +19,10 @@ SHARED_SERVICES := danbyte-workers danbyte-fastlane danbyte-docs
 SERVICES       := $(DEV_SERVICES) $(SHARED_SERVICES)
 # Timer-driven oneshots (monitoring beat). Each has a .service + a .timer; the
 # timer is what gets enabled. Not part of `up`/`down` (they're not long-running).
-TIMERS         := danbyte-dispatch danbyte-materialise danbyte-prune danbyte-utilization danbyte-alert-maintenance danbyte-discover danbyte-cleanup danbyte-drift-dispatch danbyte-auto-upgrade danbyte-drive-outposts danbyte-digest danbyte-hardware danbyte-certificate-expiry danbyte-acme-renew danbyte-document-linkcheck danbyte-task-reminders danbyte-external-sync danbyte-zabbix-sync danbyte-search-reindex danbyte-backups danbyte-scripts danbyte-rollups danbyte-sla danbyte-sla-burn
+TIMERS         := danbyte-dispatch danbyte-materialise danbyte-prune danbyte-utilization danbyte-alert-maintenance danbyte-discover danbyte-cleanup danbyte-drift-dispatch danbyte-auto-upgrade danbyte-drive-outposts danbyte-digest danbyte-hardware danbyte-certificate-expiry danbyte-acme-renew danbyte-document-linkcheck danbyte-task-reminders danbyte-external-sync danbyte-zabbix-sync danbyte-extmon-sync danbyte-search-reindex danbyte-backups danbyte-scripts danbyte-rollups danbyte-sla danbyte-sla-burn danbyte-snmp-poll danbyte-eol-refresh danbyte-vuln-refresh danbyte-oxidized-sync danbyte-update-check danbyte-inventory
 PY             := $(PROJECT_DIR)/.venv/bin/python
 
-.PHONY: help install-services link-units print-timers uninstall-services reload admin-link install-tls-unit uninstall-tls-unit host-sync root-tree-only \
+.PHONY: help install-services link-units unit-hardening unit-hardening-status print-timers uninstall-services reload admin-link install-tls-unit uninstall-tls-unit host-sync root-tree-only \
         up down restart status logs logs-file \
         mockups-up mockups-down mockups-restart mockups-logs \
         docs-up docs-down docs-restart docs-logs docs-build schema \
@@ -30,10 +30,10 @@ PY             := $(PROJECT_DIR)/.venv/bin/python
         backend-up backend-down backend-restart backend-logs \
         workers-up workers-down workers-restart workers-logs \
         fastlane-up fastlane-down fastlane-restart fastlane-logs \
-        migrate makemigrations superuser bootstrap seed-demo seed-fabric shell test check \
+        migrate makemigrations superuser bootstrap seed-demo seed-fabric seed-floorplan-demo seed-building-demo shell test test-fast test-timings check \
         collectstatic install-prod-services prod-up prod-down prod-restart prod-logs \
         proxy-cert proxy-install proxy-reload proxy-uninstall \
-        linger service-user
+        linger service-user cad-tools sbom lock lock-upgrade lock-check
 
 help:
 	@echo "Danbyte dev shortcuts"
@@ -57,7 +57,10 @@ help:
 	@echo "    make logs      Tail journalctl for all"
 	@echo ""
 	@echo "  Django"
-	@echo "    make migrate / makemigrations / superuser / shell / test / check"
+	@echo "    make migrate / makemigrations / superuser / shell / test / test-fast / check"
+	@echo "    make cad-tools  Build LibreDWG's dwg2dxf into vendor/cad (DWG floor plans)"
+	@echo "    make sbom       Write Danbyte's own CycloneDX SBOM to sbom.cdx.json"
+	@echo "    make lock       Regenerate requirements.lock (hashes) from requirements.txt"
 	@echo ""
 	@echo "  Reverse proxy (everything on https/443)"
 	@echo "    make proxy-install     One-time: nginx + self-signed cert + config"
@@ -93,6 +96,7 @@ install-services:
 		echo "  linked $$s.service + $$s.timer" ; \
 	done
 	@systemctl --user daemon-reload
+	@/bin/sh $(PROJECT_DIR)/scripts/unit-hardening.sh
 	@for s in $(TIMERS); do \
 		systemctl --user enable --now $$s.timer ; \
 	done
@@ -119,6 +123,16 @@ link-units:
 		ln -sfn $(PROJECT_DIR)/services/$$s.timer $(SYSTEMD_DIR)/$$s.timer ; \
 	done
 	@systemctl --user daemon-reload
+	@/bin/sh $(PROJECT_DIR)/scripts/unit-hardening.sh
+
+# The sandboxing drop-ins of the app units (#500), again: after a change to
+# DANBYTE_UNIT_HARDENING or DANBYTE_UNIT_WRITABLE_PATHS in .env. Restart the
+# units afterwards. unit-hardening-status shows what each unit has.
+unit-hardening:
+	@/bin/sh $(PROJECT_DIR)/scripts/unit-hardening.sh
+
+unit-hardening-status:
+	@/bin/sh $(PROJECT_DIR)/scripts/unit-hardening.sh status
 
 print-timers:
 	@echo $(TIMERS)
@@ -131,7 +145,7 @@ uninstall-services:
 		systemctl --user disable --now $$s.timer 2>/dev/null || true ; \
 		rm -f $(SYSTEMD_DIR)/$$s.service $(SYSTEMD_DIR)/$$s.timer ; \
 	done
-	@systemctl --user daemon-reload
+	@/bin/sh $(PROJECT_DIR)/scripts/unit-hardening.sh remove
 	@echo "Removed."
 
 reload:
@@ -205,11 +219,12 @@ css-watch:        ; npm run watch:css
 # ---- frontend (Vite + React + TanStack Start SSR) ---------------------------
 # Lives in frontend/. In dev, `frontend-dev` runs the Vite dev server (:3000)
 # which proxies /api to Django. In production, `frontend-build` emits the SSR
-# bundle to frontend/dist and danbyte-frontend-prod serves it (vite preview);
-# nginx routes /api, /ws, /static, /admin to Django and / to the frontend.
+# bundle to frontend/dist (with .gz copies of the assets) and danbyte-frontend-prod
+# serves its HTML (vite preview); nginx serves /assets/ from disk, routes
+# /api, /ws, /static, /admin to Django and / to the frontend.
 frontend-install: ; cd frontend && npm install
 frontend-dev:     ; cd frontend && npm run dev
-frontend-build:   ; cd frontend && npx vite build
+frontend-build:   ; cd frontend && npm run build
 
 # ---- nginx reverse proxy (single-port 443) ----------------------------------
 # Puts SPA (/), API (/api), admin (/admin) and docs (/docs) behind one HTTPS
@@ -262,6 +277,7 @@ sed -e "s|@@SERVER_NAME@@|$(PROXY_HOST)|g" \
     -e "s|@@STATIC_ROOT@@|$(STATIC_ROOT)|g" \
     -e "s|@@MEDIA_ROOT@@|$(MEDIA_ROOT)|g" \
     -e "s|@@MAINTENANCE_ROOT@@|$(PROJECT_DIR)/deploy|g" \
+    -e "s|@@FRONTEND_ROOT@@|$(PROJECT_DIR)/frontend/dist/client|g" \
     -e "s|@@H2_LISTEN@@|$$h2l|g" \
     -e "s|@@H2_DIRECTIVE@@|$$h2d|g" \
     $(NGINX_TMPL) | sudo tee $(NGINX_SITE) >/dev/null
@@ -412,11 +428,31 @@ seed-demo:
 seed-fabric:
 	@$(PY) manage.py seed_fabric
 
+# Opt-in demo floor plan in one tenant: make seed-floorplan-demo TENANT=<slug>.
+seed-floorplan-demo:
+	@test -n "$(TENANT)" || { echo "Usage: make seed-floorplan-demo TENANT=<slug>"; exit 2; }
+	@$(PY) manage.py seed_floorplan_demo --tenant "$(TENANT)"
+
+# Opt-in demo building (aligned floor levels): make seed-building-demo TENANT=<slug>.
+seed-building-demo:
+	@test -n "$(TENANT)" || { echo "Usage: make seed-building-demo TENANT=<slug>"; exit 2; }
+	@$(PY) manage.py seed_building_demo --tenant "$(TENANT)"
+
 shell:
 	@$(PY) manage.py shell
 
 test:
 	@$(PY) manage.py test
+
+# The whole suite across every core (Django's --parallel; one test database
+# per worker). PARALLEL=<n> to cap it, ARGS= for labels or --keepdb.
+test-fast:
+	@$(PY) manage.py test --noinput --parallel $(or $(PARALLEL),auto) $(ARGS)
+
+# Re-measure seconds per test module (the whole suite, in parallel) into
+# danbyte/test_timings.json, which balances the CI shards.
+test-timings:
+	@DANBYTE_TEST_TIMINGS=$(CURDIR)/danbyte/test_timings.json $(PY) manage.py test --noinput --parallel auto
 
 coverage:
 	@$(PY) -m coverage run --source='.' manage.py test
@@ -424,6 +460,37 @@ coverage:
 
 check:
 	@$(PY) manage.py check
+
+# DWG floor-plan drawings on a source checkout: LibreDWG's dwg2dxf, built
+# static from the pinned release into vendor/cad - where a release bundle
+# carries it and where settings look when DANBYTE_CAD_CONVERTER is unset.
+# Needs a C toolchain, pkg-config, curl, xz and file; restart the workers after.
+cad-tools:
+	@sh deploy/cad/build-dwg2dxf.sh vendor/cad
+
+# Danbyte's own SBOM (CycloneDX 1.6): the venv's packages for requirements.txt
+# plus the SPA's runtime npm packages, to sbom.cdx.json where
+# /api/system/sbom/ serves it. Release bundles and images ship one already.
+sbom:
+	@$(PY) scripts/release/sbom.py --output sbom.cdx.json
+
+# requirements.lock: requirements.txt's floors resolved to exact versions with
+# the sha256 of every file, for the platform the bundle ships (#451). `lock`
+# keeps the versions already pinned and only resolves what requirements.txt
+# changed; `lock-upgrade` moves every package to its newest release.
+# `lock-check` fails when `lock` would change the file (CI runs it).
+UV         ?= $(shell command -v uv 2>/dev/null || echo $(HOME)/.local/bin/uv)
+LOCK_FLAGS := --generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28 \
+              --custom-compile-command "make lock" --quiet
+lock:
+	@$(UV) pip compile requirements.txt $(LOCK_FLAGS) -o requirements.lock
+lock-upgrade:
+	@$(UV) pip compile requirements.txt $(LOCK_FLAGS) --upgrade -o requirements.lock
+lock-check:
+	@tmp=$$(mktemp) && cp requirements.lock $$tmp \
+	  && $(UV) pip compile requirements.txt $(LOCK_FLAGS) -o $$tmp \
+	  && diff -u requirements.lock $$tmp; rc=$$?; rm -f $$tmp; \
+	  [ $$rc -eq 0 ] || { echo "requirements.lock is out of date: run make lock" >&2; exit 1; }
 
 # Gather Django static (admin + DRF assets) into STATIC_ROOT so nginx serves
 # them from disk in production (gunicorn doesn't serve static with DEBUG off).
@@ -451,6 +518,7 @@ install-prod-services:
 		ln -sfn $(PROJECT_DIR)/services/$$s.timer $(SYSTEMD_DIR)/$$s.timer ; \
 	done
 	@systemctl --user daemon-reload
+	@/bin/sh $(PROJECT_DIR)/scripts/unit-hardening.sh
 	@for s in $(TIMERS); do \
 		systemctl --user enable --now $$s.timer >/dev/null 2>&1 || true ; \
 	done

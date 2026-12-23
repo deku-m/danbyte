@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react"
 import { Check, ChevronsUpDown } from "lucide-react"
 
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { useFieldControlProps } from "@/components/ui/field-control"
 import {
   Command,
   CommandEmpty,
@@ -17,6 +19,7 @@ import {
 } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
 import { ColorBadge } from "@/components/cells/color-badge"
+import { NamedIcon } from "@/components/dynamic-icon"
 import { TruncatedText } from "@/components/ui/truncated-text"
 
 const UUID_RE =
@@ -32,10 +35,18 @@ export interface ComboboxOption {
    * statuses) instead of plain text - a status/role looks the same here as
    * everywhere else. Never rendered as a dot. */
   color?: string | null
+  /** Render as a ColorBadge pill even when `color` is empty - a catalog
+   * row with no color set still reads as its neutral pill (statuses). */
+  badge?: boolean
+  /** A Lucide icon name shown inside the pill (a sensitivity label's). */
+  icon?: string | null
   /** Not selectable (still listed, dimmed) - e.g. an occupied rack unit. */
   disabled?: boolean
   /** Muted right-aligned annotation - e.g. the device occupying a unit. */
   hint?: string
+  /** A label chip after the name, here and on the trigger - e.g. `Custom`
+   * on a tenant's own end-of-life product among the fetched ones. */
+  chip?: string
 }
 
 export interface ComboboxProps {
@@ -49,6 +60,15 @@ export interface ComboboxProps {
   noneLabel?: string
   disabled?: boolean
   className?: string
+  /** Name for a trigger with no Field label - a filter rail's picker. */
+  "aria-label"?: string
+  /** The list opened or closed - a server-searched list loads on open. */
+  onOpenChange?: (open: boolean) => void
+  /** Searched on the server (#534): the typed text goes here, and `options`
+   * are shown as they come, not filtered again. */
+  onSearchChange?: (search: string) => void
+  /** Options on their way: the empty row says so. */
+  loading?: boolean
 }
 
 // Searchable single-select (shadcn Combobox pattern: Button + Popover +
@@ -64,9 +84,27 @@ export function Combobox({
   noneLabel,
   disabled,
   className,
+  "aria-label": ariaLabel,
+  onOpenChange,
+  onSearchChange,
+  loading,
 }: ComboboxProps) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpenState] = useState(false)
+  const [search, setSearch] = useState("")
+  const setOpen = (next: boolean) => {
+    setOpenState(next)
+    if (!next && onSearchChange) {
+      setSearch("")
+      onSearchChange("")
+    }
+    onOpenChange?.(next)
+  }
   const selected = options.find((o) => o.value === value)
+  // Inside a Field the trigger takes the label's id and name (#428).
+  const fieldProps = useFieldControlProps(
+    { "aria-label": ariaLabel },
+    { withOwnText: true }
+  )
 
   // Partition into sub-categories, preserving first-appearance order.
   // Ungrouped options (no `group`) collect under a heading-less section.
@@ -87,7 +125,9 @@ export function Combobox({
   }, [options])
 
   function pick(v: string | null) {
-    onChange(v)
+    // Re-picking the current row is a no-op, as in a native select: a
+    // dependent reset (site → location) must not fire on it.
+    if (v !== value) onChange(v)
     setOpen(false)
   }
 
@@ -95,6 +135,7 @@ export function Combobox({
     <Popover open={open} onOpenChange={setOpen} modal>
       <PopoverTrigger asChild>
         <Button
+          {...fieldProps}
           type="button"
           variant="outline"
           role="combobox"
@@ -108,8 +149,21 @@ export function Combobox({
         >
           {/* min-w-0: a flex child's min-width defaults to its content, so
               truncate alone never engages and a long label spills out. */}
-          {selected?.color ? (
-            <ColorBadge name={selected.label} color={selected.color} />
+          {selected && (selected.color || selected.badge) ? (
+            <ColorBadge
+              name={selected.label}
+              color={selected.color || undefined}
+              icon={
+                selected.icon ? (
+                  <NamedIcon name={selected.icon} className="h-3 w-3" />
+                ) : undefined
+              }
+            />
+          ) : selected?.chip ? (
+            <span className="flex min-w-0 items-center gap-1.5">
+              <TruncatedText>{selected.label}</TruncatedText>
+              <Badge variant="secondary">{selected.chip}</Badge>
+            </span>
           ) : selected ? (
             // The field is narrow, so a long value still truncates here -
             // hovering (or focusing) shows it in full.
@@ -127,10 +181,22 @@ export function Combobox({
         // 931..." is useless when three types share that prefix).
         className="w-auto max-w-[min(38rem,calc(100vw-2rem))] min-w-(--radix-popover-trigger-width) p-0"
       >
-        <Command>
-          <CommandInput placeholder={searchPlaceholder} className="h-9" />
+        <Command shouldFilter={!onSearchChange}>
+          {onSearchChange ? (
+            <CommandInput
+              placeholder={searchPlaceholder}
+              value={search}
+              onValueChange={(v) => {
+                setSearch(v)
+                onSearchChange(v)
+              }}
+              className="h-9"
+            />
+          ) : (
+            <CommandInput placeholder={searchPlaceholder} className="h-9" />
+          )}
           <CommandList>
-            <CommandEmpty>{emptyText}</CommandEmpty>
+            <CommandEmpty>{loading ? "Loading…" : emptyText}</CommandEmpty>
             {noneLabel && (
               <CommandGroup>
                 <CommandItem
@@ -176,11 +242,20 @@ export function Combobox({
                         value === o.value ? "opacity-100" : "opacity-0"
                       )}
                     />
-                    {o.color ? (
-                      <ColorBadge name={o.label} color={o.color} />
+                    {o.color || o.badge ? (
+                      <ColorBadge
+                        name={o.label}
+                        color={o.color || undefined}
+                        icon={
+                          o.icon ? (
+                            <NamedIcon name={o.icon} className="h-3 w-3" />
+                          ) : undefined
+                        }
+                      />
                     ) : (
                       <span className="whitespace-normal">{o.label}</span>
                     )}
+                    {o.chip && <Badge variant="secondary">{o.chip}</Badge>}
                     {o.hint && (
                       <span className="ml-auto shrink-0 text-[11px] text-muted-foreground">
                         {o.hint}
