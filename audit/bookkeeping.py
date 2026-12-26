@@ -94,6 +94,7 @@ BOOKKEEPING: dict[str, frozenset[str]] = {k: frozenset(v) for k, v in {
     "monitoring.slareportschedule": ("report_sent_at", "last_error", "last_attempt_at",
                                      "failures"),
     "monitoring.watchedendpoint": ("last_run_at", "last_read_at", "last_status", "last_detail"),
+    "oncall.oncallteam": ("recorded_until",),
     "oxidized.oxidizedconnection": (
         "last_checked_at", "last_error", "node_count", "node_memory_complete", "last_sync_at",
         "last_sync_attempt_at", "last_sync_summary"),
@@ -148,6 +149,8 @@ CHANGES: dict[str, frozenset[str]] = {k: frozenset(v) for k, v in {
     "monitoring.sshhostkey": ("first_seen",),
     # The endpoint presents another certificate.
     "monitoring.watchedendpoint": ("last_certificate",),
+    "oncall.oncallabsence": ("ends_at", "starts_at"),
+    "oncall.oncallshift": ("ends_at", "starts_at"),
     "planning.changeset": ("approved_at", "closed_at", "merged_at", "reviewed_at",
                            "submitted_at", "undone_at"),
     "planning.plannedchange": ("applied_at",),

@@ -1,0 +1,111 @@
+"""Who is on call, worked out from a plan (no database)."""
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+from django.test import SimpleTestCase
+
+from .engine import NOBODY, OFF, Away, Plan, Planned, current, schedule
+
+AMS = ZoneInfo("Europe/Amsterdam")
+MONDAY = date(2026, 6, 1)
+
+
+def at(day: int, hour: int = 0, minute: int = 0) -> datetime:
+    """Local time in Amsterdam, ``day`` days after the first Monday."""
+    return datetime.combine(MONDAY + timedelta(days=day), time(hour, minute), tzinfo=AMS)
+
+
+def plan(**kw) -> Plan:
+    base = {"zone": AMS, "members": ("a", "b", "c"), "starts_on": MONDAY, "handover_at": time(8)}
+    return Plan(**{**base, **kw})
+
+
+def who(p: Plan, start, end):
+    return [(s.contact, s.source) for s in schedule(p, start, end)]
+
+
+class EngineTests(SimpleTestCase):
+    def test_the_rotation_takes_turns_at_the_handover(self):
+        segs = schedule(plan(), at(0, 8), at(28, 8))
+        self.assertEqual([s.contact for s in segs], ["a", "b", "c", "a"])
+        self.assertEqual(segs[0].end, at(7, 8))
+
+    def test_nobody_before_the_first_turn(self):
+        self.assertEqual(who(plan(), at(-1), at(0, 9)), [(None, NOBODY), ("a", "rotation")])
+
+    def test_the_handover_stays_at_the_same_local_time(self):
+        """The clocks go back on 25 October 2026: that turn is an hour longer."""
+        p = plan(starts_on=date(2026, 10, 19))
+        first, second = schedule(p, datetime(2026, 10, 19, 12, tzinfo=UTC),
+                                 datetime(2026, 10, 27, tzinfo=UTC))
+        self.assertEqual(first.end, datetime(2026, 10, 26, 7, tzinfo=UTC))
+        self.assertEqual(second.contact, "b")
+
+    def test_a_cover_goes_before_a_shift_and_a_shift_before_the_rotation(self):
+        p = plan(shifts=(Planned(1, "z", at(1), at(2), cover=True), Planned(2, "y", at(1), at(3))))
+        segs = schedule(p, at(0, 9), at(4))
+        self.assertEqual([(s.contact, s.source) for s in segs],
+                         [("a", "rotation"), ("z", "cover"), ("y", "shift"), ("a", "rotation")])
+        self.assertEqual(segs[1].instead, "y")
+
+    def test_the_cover_planned_last_wins(self):
+        p = plan(shifts=(Planned(1, "y", at(1), at(3), True), Planned(2, "z", at(2), at(3), True)))
+        self.assertEqual([c for c, _ in who(p, at(1), at(3))], ["y", "z"])
+
+    def test_away_goes_to_the_next_who_is_there(self):
+        p = plan(away=(Away("a", at(1), at(3)), Away("b", at(2), at(3))))
+        segs = schedule(p, at(0, 9), at(4))
+        self.assertEqual([s.contact for s in segs], ["a", "b", "c", "a"])
+        self.assertEqual((segs[1].instead, segs[1].reason), ("a", "away"))
+
+    def test_away_goes_to_the_chosen_cover_unless_they_are_away_too(self):
+        p = plan(away=(Away("a", at(1), at(3), "z"), Away("z", at(2), at(3))))
+        self.assertEqual([c for c, _ in who(p, at(1), at(3))], ["z", "b"])
+
+    def test_everybody_away_leaves_a_gap(self):
+        p = plan(members=("a",), away=(Away("a", at(1), at(2)),))
+        seg = schedule(p, at(1), at(2))[0]
+        self.assertEqual((seg.contact, seg.source, seg.instead), (None, NOBODY, "a"))
+
+    def test_an_account_that_is_gone_leaves_a_gap(self):
+        segs = schedule(plan(gone=frozenset("b")), at(0, 9), at(15))
+        self.assertEqual([s.contact for s in segs], ["a", None, "c"])
+        self.assertEqual((segs[1].instead, segs[1].reason), ("b", "account"))
+
+    def test_outside_the_hours_is_not_a_gap(self):
+        p = plan(hours_days=frozenset(range(5)), hours_from=time(8), hours_to=time(18))
+        self.assertEqual(who(p, at(4, 9), at(7, 9)),
+                         [("a", "rotation"), (None, OFF), ("b", "rotation")])
+
+    def test_hours_may_run_past_midnight(self):
+        """Friday night belongs to Friday."""
+        p = plan(hours_days=frozenset({4}), hours_from=time(18), hours_to=time(8))
+        segs = [s for s in schedule(p, at(3), at(7)) if s.contact]
+        self.assertEqual([(s.start, s.end) for s in segs], [(at(4, 18), at(5, 8))])
+
+    def test_a_planned_shift_counts_outside_the_hours(self):
+        p = plan(hours_days=frozenset({0}), hours_from=time(8), hours_to=time(18),
+                 shifts=(Planned(1, "z", at(2), at(3)),))
+        self.assertEqual(who(p, at(2), at(3)), [("z", "shift")])
+
+    def test_segments_have_no_gaps_or_overlaps(self):
+        p = plan(turn_days=1, hours_days=frozenset({0, 2, 5}), hours_from=time(22),
+                 hours_to=time(6), away=(Away("b", at(3, 4), at(9, 1), "z"),),
+                 shifts=(Planned(1, "y", at(1, 3), at(6, 5), True), Planned(2, "c", at(4), at(5))))
+        segs = schedule(p, at(-3), at(40))
+        self.assertEqual((segs[0].start, segs[-1].end), (at(-3), at(40)))
+        for one, two in zip(segs, segs[1:], strict=False):
+            self.assertEqual(one.end, two.start)
+            self.assertFalse(one.same(two))
+
+    def test_current_says_who_is_next_past_the_off_hours(self):
+        p = plan(hours_days=frozenset(range(5)), hours_from=time(8), hours_to=time(18))
+        now, nxt, ends = current(p, at(4, 9))
+        self.assertEqual((now.contact, now.end, ends), ("a", at(4, 18), True))
+        self.assertEqual((nxt.contact, nxt.start), ("b", at(7, 8)))
+
+    def test_one_person_alone_has_no_end(self):
+        now, nxt, ends = current(plan(members=("a",)), at(3))
+        self.assertEqual((now.contact, nxt, ends), ("a", None, False))

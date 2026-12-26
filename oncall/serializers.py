@@ -1,0 +1,303 @@
+"""Serializers of on-call teams, shifts and time away."""
+from __future__ import annotations
+
+from datetime import timedelta
+
+from django.db import transaction
+from django.utils import timezone
+from drf_spectacular.utils import extend_schema_field
+from rest_framework import serializers
+
+from api.models import Contact
+from api.serializers import (
+    ContactMiniSerializer,
+    NumIdModelSerializer,
+    TenantScopedPrimaryKeyRelatedField,
+)
+from audit.bulk import log_field_change
+from core.timezones import resolve_timezone
+
+from .engine import schedule
+from .models import OnCallAbsence, OnCallMember, OnCallRotation, OnCallShift, OnCallTeam
+from .planning import gone, plans, with_plan
+
+#: A form is open for a while before it is sent.
+GRACE = timedelta(minutes=5)
+
+#: How far ahead anything is planned. What a rotation does until then is worked
+#: out turn by turn.
+FURTHEST = timedelta(days=5 * 366)
+
+GONE = "The account of this contact is no longer active."
+
+
+def _still_there(contact):
+    if contact is not None and gone([contact.pk]):
+        raise serializers.ValidationError(GONE)
+    return contact
+
+
+class RotationSerializer(serializers.Serializer):
+    """The people who take turns, in order. Without people there is none."""
+
+    members = serializers.SerializerMethodField()
+    member_ids = TenantScopedPrimaryKeyRelatedField(
+        queryset=Contact.objects.all(), many=True, write_only=True, allow_empty=False,
+        help_text="Contacts, in the order of their turns.",
+    )
+    turn_days = serializers.IntegerField(min_value=1, max_value=365, default=7)
+    starts_on = serializers.DateField(help_text="The day the first turn starts.")
+    handover_at = serializers.TimeField(help_text="In the team's time zone.")
+
+    @extend_schema_field(ContactMiniSerializer(many=True))
+    def get_members(self, obj):
+        rows = [m.contact for m in obj.members.all()]
+        return [
+            {**ContactMiniSerializer(c, context=self.context).data,
+             "account_gone": c.user_id is None and c.account_was is not None}
+            for c in rows
+        ]
+
+    def validate_member_ids(self, value):
+        ids = [c.pk for c in value]
+        if len(set(ids)) != len(ids):
+            raise serializers.ValidationError("Somebody is in the rotation twice.")
+        # Who was in it already may stay: saving the name of a team must not
+        # fail on an account that was deactivated since.
+        team = getattr(self.parent, "instance", None)
+        kept = set()
+        if isinstance(team, OnCallTeam) and getattr(team, "rotation", None):
+            kept = {m.contact_id for m in team.rotation.members.all()}
+        lost = gone(set(ids) - kept)
+        if lost:
+            names = ", ".join(sorted(c.name for c in value if c.pk in lost))
+            raise serializers.ValidationError(f"No longer an active account: {names}.")
+        return value
+
+
+def _zone(value):
+    zone = resolve_timezone(value)
+    if not zone:
+        raise serializers.ValidationError("Not a known time zone.")
+    return zone
+
+
+class PreviewSerializer(serializers.Serializer):
+    """A rotation in a form that is still open. Somebody picked who has no
+    contact yet is ``null``: the contact is made when the team is saved."""
+
+    time_zone = serializers.CharField(max_length=63)
+    member_ids = serializers.ListField(
+        child=serializers.UUIDField(allow_null=True), min_length=1, max_length=500)
+    turn_days = serializers.IntegerField(min_value=1, max_value=365)
+    starts_on = serializers.DateField()
+    handover_at = serializers.TimeField()
+
+    def validate_time_zone(self, value):
+        return _zone(value)
+
+
+def _summary(rotation) -> str:
+    """The rotation as one line of the change log."""
+    if rotation is None:
+        return ""
+    names = ", ".join(rotation.members.order_by("position").values_list("contact__name", flat=True))
+    days = "1 day" if rotation.turn_days == 1 else f"{rotation.turn_days} days"
+    return f"{names}; {days} each from {rotation.starts_on} at {rotation.handover_at:%H:%M}"
+
+
+class OnCallTeamSerializer(NumIdModelSerializer):
+    fallback = ContactMiniSerializer(read_only=True)
+    fallback_id = TenantScopedPrimaryKeyRelatedField(
+        source="fallback", queryset=Contact.objects.all(), write_only=True
+    )
+    rotation = RotationSerializer(required=False, allow_null=True)
+    hours_days = serializers.ListField(
+        child=serializers.IntegerField(min_value=0, max_value=6), required=False,
+        help_text="Weekdays with on-call hours, 0 (Mon) to 6 (Sun). Empty is day and night.",
+    )
+
+    class Meta:
+        model = OnCallTeam
+        fields = [
+            "id", "name", "description", "color", "time_zone", "fallback", "fallback_id",
+            "rotation", "hours_days", "hours_from", "hours_to", "created_at", "updated_at",
+        ]
+        read_only_fields = ["id", "created_at", "updated_at"]
+
+    def validate_time_zone(self, value):
+        return _zone(value)
+
+    def validate_fallback_id(self, value):
+        if self.instance is not None and self.instance.fallback_id == value.pk:
+            return value
+        return _still_there(value)
+
+    def validate_hours_days(self, value):
+        return sorted(set(value))
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+
+        def now(name):
+            return attrs.get(name, getattr(self.instance, name, None))
+
+        if not now("hours_days"):
+            attrs.update(hours_from=None, hours_to=None)
+            return attrs
+        for name in ("hours_from", "hours_to"):
+            if now(name) is None:
+                raise serializers.ValidationError({name: "Needed with on-call days."})
+        if now("hours_from") == now("hours_to"):
+            raise serializers.ValidationError(
+                {"hours_to": "Must differ from the start. For whole days, use 00:00 to 23:59."})
+        return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        rotation = validated_data.pop("rotation", None)
+        team = super().create(validated_data)
+        if rotation:
+            self._set_rotation(team, rotation)
+        return team
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        given = "rotation" in validated_data
+        rotation = validated_data.pop("rotation", None)
+        team = super().update(instance, validated_data)
+        if given:
+            self._set_rotation(team, rotation)
+        return team
+
+    def _set_rotation(self, team, data):
+        row = OnCallRotation.objects.filter(team=team).first()
+        before = _summary(row)
+        if data is None:
+            if row is not None:
+                row.delete()
+            row = None
+        else:
+            row = row or OnCallRotation(team=team)
+            people = data["member_ids"]
+            row.turn_days = data["turn_days"]
+            row.starts_on = data["starts_on"]
+            row.handover_at = data["handover_at"]
+            row.save()
+            if list(row.members.values_list("contact_id", flat=True)) != [c.pk for c in people]:
+                row.members.all().delete()
+                OnCallMember.objects.bulk_create(
+                    OnCallMember(rotation=row, contact=c, position=i)
+                    for i, c in enumerate(people)
+                )
+        log_field_change(team, "rotation", before, _summary(row))
+        # Read again by the answer: the cached one is what it was.
+        team._state.fields_cache.pop("rotation", None)
+        getattr(team, "_prefetched_objects_cache", {}).clear()
+
+
+class OnCallTeamMiniSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OnCallTeam
+        fields = ["id", "name", "color", "time_zone"]
+
+
+def _check_times(serializer, attrs) -> None:
+    """The past can't be planned: who was on call then is written down."""
+    was = serializer.instance
+    now = timezone.now()
+    # Whole seconds: a browser cuts what is smaller, and one shift right after
+    # another would seem to overlap it.
+    for name in ("starts_at", "ends_at"):
+        if name in attrs:
+            attrs[name] = attrs[name].replace(microsecond=0)
+    start = attrs.get("starts_at", getattr(was, "starts_at", None))
+    end = attrs.get("ends_at", getattr(was, "ends_at", None))
+    if was is not None and was.ends_at <= now:
+        raise serializers.ValidationError("This is over and can't be changed.")
+    if end <= start:
+        raise serializers.ValidationError({"ends_at": "Must be after the start."})
+    if end <= now:
+        raise serializers.ValidationError({"ends_at": "Must be in the future."})
+    if end > now + FURTHEST:
+        raise serializers.ValidationError({"ends_at": "At most 5 years ahead."})
+    if (was is None or start != was.starts_at) and start < now - GRACE:
+        raise serializers.ValidationError({"starts_at": "Can't be in the past."})
+
+
+class OnCallShiftSerializer(NumIdModelSerializer):
+    team = OnCallTeamMiniSerializer(read_only=True)
+    team_id = TenantScopedPrimaryKeyRelatedField(
+        source="team", queryset=OnCallTeam.objects.all(), write_only=True
+    )
+    contact = ContactMiniSerializer(read_only=True)
+    contact_id = TenantScopedPrimaryKeyRelatedField(
+        source="contact", queryset=Contact.objects.all(), write_only=True
+    )
+
+    class Meta:
+        model = OnCallShift
+        fields = [
+            "id", "team", "team_id", "contact", "contact_id", "starts_at", "ends_at",
+            "is_cover", "note", "created_at", "updated_at",
+        ]
+        read_only_fields = ["id", "created_at", "updated_at"]
+        extra_kwargs = {"is_cover": {
+            "required": False,
+            "help_text": "Goes before other shifts and the rotation. Left out: true when "
+                         "somebody else would be on call at that time.",
+        }}
+
+    def validate_team_id(self, value):
+        if self.instance is not None and self.instance.team_id != value.pk:
+            raise serializers.ValidationError("A shift stays with its team. Add a new one.")
+        return value
+
+    def validate_contact_id(self, value):
+        if self.instance is not None and self.instance.contact_id == value.pk:
+            return value
+        return _still_there(value)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        _check_times(self, attrs)
+        if self.instance is None and "is_cover" not in attrs:
+            attrs["is_cover"] = _takes_over(attrs)
+        return attrs
+
+
+def _takes_over(attrs) -> bool:
+    team = with_plan(OnCallTeam.objects.filter(pk=attrs["team"].pk)).get()
+    plan = plans([team], attrs["starts_at"])[team.pk]
+    return any(s.contact is not None or s.instead is not None
+               for s in schedule(plan, attrs["starts_at"], attrs["ends_at"]))
+
+
+class OnCallAbsenceSerializer(NumIdModelSerializer):
+    contact = ContactMiniSerializer(read_only=True)
+    contact_id = TenantScopedPrimaryKeyRelatedField(
+        source="contact", queryset=Contact.objects.all(), write_only=True
+    )
+    cover = ContactMiniSerializer(read_only=True, allow_null=True)
+    cover_id = TenantScopedPrimaryKeyRelatedField(
+        source="cover", queryset=Contact.objects.all(), write_only=True, required=False,
+        allow_null=True,
+    )
+
+    class Meta:
+        model = OnCallAbsence
+        fields = ["id", "contact", "contact_id", "cover", "cover_id", "starts_at", "ends_at",
+                  "created_at", "updated_at"]
+        read_only_fields = ["id", "created_at", "updated_at"]
+
+    def validate_cover_id(self, value):
+        return _still_there(value)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        _check_times(self, attrs)
+        who = attrs.get("contact", getattr(self.instance, "contact", None))
+        cover = attrs.get("cover", getattr(self.instance, "cover", None))
+        if cover is not None and cover == who:
+            raise serializers.ValidationError({"cover_id": "Pick somebody else."})
+        return attrs

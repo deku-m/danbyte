@@ -368,6 +368,10 @@ _ENTRIES: list[tuple[str, str, str]] = [
     ("monitoring.Issuer", "Certificate issuers", "Monitoring"),
     ("monitoring.AcmeOrder", "ACME orders", "Monitoring"),
     ("monitoring.SSHHostKey", "SSH host keys", "Monitoring"),
+    # On-call (docs/monitoring/on-call.md). A rotation is written with its team.
+    ("oncall.OnCallTeam", "On-call teams", "Monitoring"),
+    ("oncall.OnCallShift", "On-call shifts", "Monitoring"),
+    ("oncall.OnCallAbsence", "On-call time away", "Monitoring"),
     ("monitoring.NotificationChannel", "Notification channels", "Monitoring"),
     ("monitoring.NotificationSubscription", "Notification subscriptions", "Monitoring"),
     ("monitoring.AlertRule", "Alert rules", "Monitoring"),

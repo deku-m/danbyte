@@ -1007,6 +1007,16 @@ class MonitoringSettings(SettingsRow):
         "recently confirmed up; always holds every such alert.",
     )
 
+    # ─── on-call (#245) ──────────────────────────────────────────────────
+    oncall_badge = models.BooleanField(
+        default=True, db_default=True,
+        help_text="Show in the top bar whether somebody is on call.",
+    )
+    oncall_badge_hide_inactive = models.BooleanField(
+        default=False, db_default=False,
+        help_text="Leave the badge out while nobody is on call.",
+    )
+
     # ─── certificate expiry alerting (X2) ────────────────────────────────
     # Thresholds for the expiry alerts raised over certificate *bindings*
     # (endpoints), not certificate rows - see ``monitoring.cert_expiry``.

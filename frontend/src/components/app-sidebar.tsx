@@ -119,6 +119,7 @@ import {
   Library,
   MonitorDown,
   Spline,
+  PhoneCall,
 } from "lucide-react"
 
 import {
@@ -1437,6 +1438,12 @@ export const sections: NavSection[] = [
             url: "/alerts",
             icon: BellRing,
             anyOf: ["alertrule", "notificationchannel", "silence"],
+          },
+          {
+            title: "On-call",
+            url: "/on-call",
+            icon: PhoneCall,
+            objectType: "oncallteam",
           },
           {
             title: "SLAs",

@@ -43,4 +43,6 @@ When you pick a user, Danbyte makes a contact for them, once in each tenant.
 - You only see **People** when you may [pick users](../architecture/access.md#lists-of-people).
 - With [names limited to a site](../access/site-separation.md#names-of-colleagues), a user you may not see reads **Another user**.
 
+A contact in the rotation of an [on-call team](../monitoring/on-call.md), or the one to contact when nobody is on call, can't be deleted.
+
 Use the API: [Sites and places API](../reference/api/sites.md#contacts).

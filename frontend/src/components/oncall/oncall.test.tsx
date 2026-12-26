@@ -1,0 +1,285 @@
+// @vitest-environment jsdom
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { TooltipProvider } from "@/components/ui/tooltip"
+import type { ContactMini } from "@/lib/api"
+import { untilNextAsk, whyText } from "@/lib/oncall"
+import type { OnCallCurrent, OnCallNow, OnCallSegment } from "@/lib/oncall"
+import { OnCallBadge } from "./badge"
+import { joined } from "./strip"
+import { TeamDialog } from "./team-dialog"
+
+const { apiMock } = vi.hoisted(() => ({
+  apiMock: vi.fn<(path: string, init?: RequestInit) => Promise<unknown>>(),
+}))
+vi.mock("@/lib/api", async (orig) => ({
+  ...(await orig<object>()),
+  api: apiMock,
+}))
+vi.mock("@tanstack/react-router", async (orig) => ({
+  ...(await orig<object>()),
+  useRouterState: (opts: {
+    select: (s: { location: { search: object } }) => unknown
+  }) => opts.select({ location: { search: {} } }),
+  Link: ({ children, to }: { children: React.ReactNode; to: string }) => (
+    <a href={to}>{children}</a>
+  ),
+}))
+vi.mock("sonner", () => ({
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
+}))
+
+class ResizeObserverStub {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+if (!("ResizeObserver" in globalThis))
+  (globalThis as unknown as Record<string, unknown>).ResizeObserver =
+    ResizeObserverStub
+Element.prototype.scrollIntoView ??= () => {}
+
+const person = (id: string, name: string): ContactMini => ({
+  id,
+  name,
+  title: "",
+  email: `${id}@example.com`,
+  phone: "+31 20 555 0100",
+  user: null,
+})
+const ANN = person("ann", "Ann")
+const BOB = person("bob", "Bob")
+const NOC = person("noc", "NOC desk")
+
+const row = (name: string, patch: Partial<OnCallNow> = {}): OnCallNow => ({
+  team: { id: name, name, color: "#2563eb", time_zone: "UTC" },
+  state: "on",
+  contact: ANN,
+  instead: null,
+  source: "rotation",
+  reason: "",
+  starts_at: "2026-01-05T08:00:00Z",
+  ends_at: "2026-01-12T08:00:00Z",
+  fallback: NOC,
+  use_fallback: false,
+  next: null,
+  ...patch,
+})
+const NOBODY = { state: "nobody", contact: null, source: "none" } as const
+
+let current: OnCallCurrent
+let me: Record<string, unknown>
+
+beforeEach(() => {
+  me = {
+    is_authenticated: true,
+    perms: [],
+    permissions: { oncallteam: ["view"] },
+  }
+  current = {
+    active: true,
+    badge: { show: true, hide_inactive: false },
+    teams: [],
+  }
+  apiMock.mockReset()
+  apiMock.mockImplementation((path, init) => {
+    if (path === "/api/me/") return Promise.resolve(me)
+    if (path === "/api/oncall/current/") return Promise.resolve(current)
+    if (path === "/api/oncall/people/")
+      return Promise.resolve(person("made", "Zoe"))
+    if (path.startsWith("/api/contacts/"))
+      return Promise.resolve({ count: 3, next: null, results: [ANN, BOB, NOC] })
+    if (path.startsWith("/api/people/"))
+      return Promise.resolve({
+        count: 1,
+        next: null,
+        results: [{ id: 7, username: "zoe", display_name: "Zoe" }],
+      })
+    if (path === "/api/oncall/teams/preview/")
+      return Promise.resolve({
+        turns: [
+          {
+            starts_at: "2026-01-05T08:00:00Z",
+            ends_at: "2026-01-12T08:00:00Z",
+            member: null,
+            instead: 0,
+            contact: NOC,
+            reason: "away",
+          },
+        ],
+      })
+    if (path === "/api/timezones/")
+      return Promise.resolve({ timezones: ["UTC"] })
+    if (init?.method === "POST")
+      return Promise.resolve({ id: "new", ...JSON.parse(String(init.body)) })
+    return Promise.reject(new Error(`unexpected ${path}`))
+  })
+})
+afterEach(cleanup)
+
+const show = (ui: React.ReactNode) =>
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TooltipProvider>{ui}</TooltipProvider>
+    </QueryClientProvider>
+  )
+
+describe("the on-call badge", () => {
+  it("names nobody until it is opened, then empty shifts first", async () => {
+    current.teams = [
+      ...["A", "B", "C", "D", "E"].map((n) => row(n)),
+      row("Night", { ...NOBODY, use_fallback: true }),
+    ]
+    show(<OnCallBadge />)
+    const badge = await screen.findByRole("button", {
+      name: "On-call: active",
+    })
+    expect(badge.textContent).toBe("On-callActive")
+    fireEvent.click(badge)
+    const items = await screen.findAllByRole("listitem")
+    expect(items).toHaveLength(5)
+    expect(items[0].textContent).toContain("Nobody")
+    expect(items[0].textContent).toContain("Contact NOC desk")
+    expect(screen.getByText("See all").getAttribute("href")).toBe("/on-call")
+    expect(screen.getAllByLabelText("Call Ann")[0].getAttribute("href")).toBe(
+      "tel:+31205550100"
+    )
+  })
+
+  it("says inactive, or hides when set so", async () => {
+    current.active = false
+    current.teams = [row("Night", NOBODY)]
+    const { unmount } = show(<OnCallBadge />)
+    await screen.findByRole("button", { name: "On-call: inactive" })
+    unmount()
+    current.badge.hide_inactive = true
+    apiMock.mockClear()
+    show(<OnCallBadge />)
+    await waitFor(() =>
+      expect(apiMock).toHaveBeenCalledWith("/api/oncall/current/")
+    )
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.queryByRole("button")).toBeNull()
+  })
+
+  it("asks nothing for somebody who may not see teams", async () => {
+    me.permissions = {}
+    show(<OnCallBadge />)
+    await waitFor(() => expect(apiMock).toHaveBeenCalled())
+    await new Promise((r) => setTimeout(r, 20))
+    expect(apiMock).not.toHaveBeenCalledWith("/api/oncall/current/")
+  })
+})
+
+describe("asking again", () => {
+  const at = Date.parse("2026-01-12T07:59:50Z")
+  it("comes right after the next handover, within a minute", () => {
+    expect(untilNextAsk(undefined, at)).toBe(60_000)
+    current.teams = [row("A"), row("B", { ends_at: null })]
+    expect(untilNextAsk(current, at)).toBe(10_500)
+    expect(untilNextAsk(current, at - 3_600_000)).toBe(60_000)
+  })
+})
+
+describe("the text on why", () => {
+  it("tells a cover, time away and a lost account apart", () => {
+    const s = { source: "cover", reason: "", contact: ANN, instead: BOB }
+    expect(whyText(s as never)).toBe("Covers Bob.")
+    expect(whyText({ ...s, reason: "away" } as never)).toBe(
+      "Takes the turn of Bob, who is away."
+    )
+    expect(
+      whyText({ ...s, contact: null, reason: "account" } as never)
+    ).toContain("no longer active")
+  })
+})
+
+describe("the month's bars", () => {
+  const seg = (
+    from: string,
+    to: string,
+    patch: Partial<OnCallSegment> = {}
+  ): OnCallSegment => ({
+    starts_at: `2026-01-${from}:00Z`,
+    ends_at: `2026-01-${to}:00Z`,
+    source: "rotation",
+    reason: "",
+    contact: ANN,
+    instead: null,
+    shift_id: null,
+    ...patch,
+  })
+  const off = { source: "off", contact: null } as const
+  it("run through the nights and stop for a weekend", () => {
+    const bars = joined([
+      seg("08T08:00", "08T18:00"),
+      seg("08T18:00", "09T08:00", off),
+      seg("09T08:00", "09T18:00"),
+      seg("09T18:00", "12T08:00", off),
+      seg("12T08:00", "12T18:00"),
+    ])
+    expect(bars.map((b) => [b.starts_at, b.ends_at])).toEqual([
+      ["2026-01-08T08:00:00Z", "2026-01-09T18:00:00Z"],
+      ["2026-01-12T08:00:00Z", "2026-01-12T18:00:00Z"],
+    ])
+  })
+})
+
+describe("a new team", () => {
+  const pick = async (field: RegExp, option: string | RegExp, tab?: string) => {
+    fireEvent.click(screen.getByRole("combobox", { name: field }))
+    if (tab) fireEvent.click(await screen.findByRole("button", { name: tab }))
+    fireEvent.click(await screen.findByRole("option", { name: option }))
+  }
+  it("shows the coming turns, and makes a contact of a user on save", async () => {
+    const onClose = vi.fn()
+    show(<TeamDialog team={null} onClose={onClose} />)
+    const save = await screen.findByRole("button", { name: "Save team" })
+    fireEvent.change(screen.getByLabelText(/^Name/), {
+      target: { value: "Network" },
+    })
+    fireEvent.click(save)
+    await screen.findByText("Pick a contact.")
+    await waitFor(() =>
+      expect(
+        apiMock.mock.calls.some(([p]) => p.startsWith("/api/people/"))
+      ).toBe(true)
+    )
+    await pick(/If nobody is on call/, "NOC desk")
+    await pick(/Add a person/, "Bob")
+    await pick(/Add a person/, /Zoe/, "People")
+    await screen.findByText("Coming turns")
+    await screen.findByText(/Bob is away/)
+    const asked = apiMock.mock.calls
+      .filter(([p]) => p === "/api/oncall/teams/preview/")
+      .map(([, i]) => JSON.parse(String(i?.body)).member_ids)
+    expect(asked.at(-1)).toEqual(["bob", null])
+    // Nothing is made until the team is saved.
+    expect(apiMock.mock.calls.some(([p]) => p === "/api/oncall/people/")).toBe(
+      false
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Save team" }))
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+    const [, init] = apiMock.mock.calls.find(
+      ([p]) => p === "/api/oncall/teams/"
+    )!
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      name: "Network",
+      fallback_id: "noc",
+      rotation: { member_ids: ["bob", "made"], turn_days: 7 },
+      hours_days: [],
+    })
+  })
+})

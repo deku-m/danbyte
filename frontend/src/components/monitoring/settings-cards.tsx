@@ -100,6 +100,7 @@ function MonitoringCard({
         ["interface-macs"],
         ["mac"],
         ["mac-sightings"],
+        ["oncall"],
       ])
         void qc.invalidateQueries({ queryKey })
       toast.success("Saved")
@@ -541,6 +542,39 @@ export function CertificateAlertsCard() {
                 onChange={(v) => set("cert_binding_stale_days", v)}
               />
             </div>
+          )}
+        </>
+      )}
+    </MonitoringCard>
+  )
+}
+
+export function OnCallCard() {
+  return (
+    <MonitoringCard
+      title="On-call"
+      description="The badge in the top bar shows whether somebody is on call. Teams and shifts are on the On-call page."
+      fields={["oncall_badge", "oncall_badge_hide_inactive"]}
+    >
+      {({ draft, set }) => (
+        <>
+          <label className="flex items-center gap-2">
+            <Checkbox
+              checked={draft.oncall_badge}
+              onCheckedChange={(v) => set("oncall_badge", !!v)}
+            />
+            <span className="text-sm font-medium">
+              Show On-call in the top bar
+            </span>
+          </label>
+          {draft.oncall_badge && (
+            <label className="flex items-center gap-2 pl-6">
+              <Checkbox
+                checked={draft.oncall_badge_hide_inactive}
+                onCheckedChange={(v) => set("oncall_badge_hide_inactive", !!v)}
+              />
+              <span className="text-sm">Hide it while nobody is on call</span>
+            </label>
           )}
         </>
       )}

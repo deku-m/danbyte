@@ -1,0 +1,79 @@
+---
+icon: lucide/phone-call
+---
+
+# On-call API
+
+The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/`. Every field with its type is in the
+[OpenAPI reference](../api.md) on your own Danbyte.
+
+| Call | What it does |
+|---|---|
+| `GET current/` | Who is on call now, for each team |
+| `GET schedule/?start=<day>&end=<day>` | Who was, is and will be on call. At most 100 days. `end` is not included |
+| `teams/` | Teams with their `rotation` |
+| `POST teams/preview/` | The coming turns of a rotation that isn't saved |
+| `shifts/` | Shifts planned by hand. Filters `team`, `ends_after=<time>` |
+| `time-away/` | Time away. Filter `ends_after=<time>` |
+| `POST people/` | The contact of a user (`user_id`), made when they have none |
+
+## Who is on call {#current}
+
+```json
+{
+  "active": true,
+  "badge": {"show": true, "hide_inactive": false},
+  "teams": [{
+    "team": {"id": "…", "name": "Network", "color": "#2563eb", "time_zone": "Europe/Amsterdam"},
+    "state": "on",
+    "contact": {"id": "…", "name": "Sanne de Vries", "email": "…", "phone": "…"},
+    "instead": null,
+    "source": "rotation",
+    "reason": "",
+    "starts_at": "2026-01-05T07:00:00Z",
+    "ends_at": "2026-01-12T07:00:00Z",
+    "fallback": {"id": "…", "name": "NOC desk", "email": "…", "phone": "…"},
+    "use_fallback": false,
+    "next": {"contact": {"id": "…", "name": "Jonas Keller"}, "starts_at": "2026-01-12T07:00:00Z"}
+  }]
+}
+```
+
+- `state` is `on`, `nobody` or `off`. `off` is outside the hours of the team.
+- When `use_fallback` is true nobody is on call. Contact `fallback`.
+- `source` is `rotation`, `shift`, `cover`, `none` or `off`.
+- `instead` is whose turn it was. `reason` says why: `away`, or `account` when that account is no longer active.
+- `ends_at` is null when nothing is planned to change.
+
+`schedule/` has the same fields for each stretch of time, in `teams[].segments`. The stretches follow each other without gaps. The first and
+the last can reach outside the days you asked for.
+
+## A team {#teams}
+
+```http
+POST /api/oncall/teams/
+Authorization: Token <token>
+
+{
+  "name": "Network",
+  "time_zone": "Europe/Amsterdam",
+  "fallback_id": "…",
+  "rotation": {
+    "member_ids": ["…", "…"],
+    "turn_days": 7,
+    "starts_on": "2026-01-05",
+    "handover_at": "08:00"
+  },
+  "hours_days": [0, 1, 2, 3, 4],
+  "hours_from": "08:00",
+  "hours_to": "18:00"
+}
+```
+
+- `member_ids` are contacts, in the order of their turns.
+- A change without `rotation` leaves it as it is. `null` takes it away.
+- `hours_days` is empty for day and night. 0 is Monday.
+- A contact in a rotation, or one that is a `fallback`, can't be deleted. The answer is 409.
+
+A shift takes `team_id`, `contact_id`, `starts_at`, `ends_at` and `note`. Without `is_cover`, Danbyte sets it when somebody else would be on
+call. Time away takes `contact_id`, `cover_id`, `starts_at` and `ends_at`. Neither can start in the past or end more than 5 years ahead.

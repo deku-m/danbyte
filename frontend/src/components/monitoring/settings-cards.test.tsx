@@ -86,6 +86,8 @@ const SETTINGS: MonitoringSettings = {
   cert_expiry_warning_days: 30,
   cert_expiry_critical_days: 7,
   cert_binding_stale_days: 7,
+  oncall_badge: true,
+  oncall_badge_hide_inactive: false,
   global_enabled: true,
   default_interval_seconds: 300,
   stale_after_scans: 0,

@@ -6,6 +6,7 @@ import {
   CertificateAlertsCard,
   FlappingCard,
   MacTrackingCard,
+  OnCallCard,
   ReverseDnsCard,
   ScheduleCard,
   SkipStatusesCard,
@@ -50,6 +51,9 @@ export const Route = createFileRoute("/settings/monitoring")({
             <SettingsGrid>
               <Shown card="monitoring.alerting">
                 <AlertingCard />
+              </Shown>
+              <Shown card="monitoring.oncall">
+                <OnCallCard />
               </Shown>
               <Shown card="monitoring.flapping">
                 <FlappingCard />

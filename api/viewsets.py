@@ -10682,36 +10682,15 @@ class ContactAssignmentViewSet(TenantScopedViewSet):
 
     def _contact_for_person(self, serializer):
         """Swap a ``user_id`` for that person's linked contact, made or
-        reused here so attaching a person is one request. The person must be
-        an active member of this tenant, the caller may pick people as
-        ``/api/people/`` allows, and making a contact needs the right to add
-        one. Runs inside the create/update transaction, so a refused
-        assignment leaves no contact behind."""
+        reused here so attaching a person is one request. Runs inside the
+        create/update transaction, so a refused assignment leaves no contact
+        behind."""
+        from .contact_people import contact_for_pick
+
         uid = serializer.validated_data.pop("user_id", None)
-        if uid is None:
-            return
-        from auth_api import rbac
-        from auth_api.people_api import may_pick_people, named_members
-
-        from .contact_people import contact_for_user
-
-        tenant = self._tenant_or_403()
-        if not may_pick_people(self.request.user, tenant):
-            raise PermissionDenied("You can't pick people in this tenant.")
-        # Members only, whoever asks: a superuser's people picker lists every
-        # account, but a contact belongs to this tenant.
-        person = named_members(tenant, self.request.user).filter(pk=uid).first()
-        if person is None:
-            raise ValidationError({"user_id": "Not a member of this tenant."})
-        from .models import Contact
-
-        if not Contact.objects.filter(tenant=tenant, user=person).exists() and \
-                not rbac.has_action(self.request.user, tenant, "contact", "add"):
-            raise PermissionDenied(
-                "This person has no contact yet, and you can't add contacts."
-            )
-        contact, _ = contact_for_user(tenant, person)
-        serializer.validated_data["contact"] = contact
+        if uid is not None:
+            serializer.validated_data["contact"] = contact_for_pick(
+                self.request.user, self._tenant_or_403(), uid)
 
     def perform_create(self, serializer):
         self._check_target(serializer)

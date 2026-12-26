@@ -280,6 +280,16 @@ class AnswerTests(Base):
         self.assertEqual(self.client.get("/api/changelog/?user=abel").json()["count"], 1)
         self.assertNotIn("zubo", self.client.get("/api/changelog/users/").json()["results"])
 
+    def test_the_rotation_of_an_on_call_team_in_the_change_log(self):
+        e = self.entry(self.head)
+        ChangeLogEntry.objects.filter(pk=e.pk).update(changes={"rotation": {
+            "old": None, "new": "Zubo Hiddenson, Abel Group; 7 days each"}})
+        self.as_(self.ada)
+        [row] = [r for r in self.client.get("/api/changelog/").json()["results"]
+                 if r["id"] == e.pk or r["id"] == str(e.pk)]
+        self.assertEqual(row["changes"]["rotation"],
+                         {"old": None, "new": "Another user, Abel Group; 7 days each"})
+
     def test_a_search_does_not_find_a_hidden_name(self):
         for name in ("zubo → Mail", "abel → Mail", "zubonet"):
             e = self.entry(self.head)

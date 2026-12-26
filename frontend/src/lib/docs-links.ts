@@ -155,6 +155,7 @@ export const DOCS_LINKS: Record<string, string> = {
   "/channels": "monitoring/notifications/",
   "/alert-rules": "monitoring/alerts/#alert-rules",
   "/alerts": "monitoring/alerts/",
+  "/on-call": "monitoring/on-call/",
   "/root-causes": "monitoring/alerts/#root-causes",
   "/silences": "monitoring/alerts/#silences-and-maintenance-windows",
   "/certificates": "monitoring/certificates/",

@@ -1,0 +1,354 @@
+"""On-call API: teams, shifts, time away, and who is on call."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from django.db import transaction
+from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_datetime
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import permissions, serializers
+from rest_framework.decorators import action, api_view, permission_classes
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.response import Response
+
+from api.contact_people import contact_for_pick
+from api.models import Contact
+from api.params import uuid_param
+from api.serializers import ContactMiniSerializer
+from api.views import _get_active_tenant
+from api.viewsets import TenantScopedViewSet
+from auth_api import rbac
+from auth_api.people_scope import current as people_now
+from monitoring.models import MonitoringSettings
+
+from .engine import NOBODY, OFF, Away, Plan, Segment, current, schedule
+from .models import OnCallAbsence, OnCallShift, OnCallTeam
+from .planning import ONE_CHANGE, gone, plans, segments, with_plan
+from .serializers import (
+    OnCallAbsenceSerializer,
+    OnCallShiftSerializer,
+    OnCallTeamMiniSerializer,
+    OnCallTeamSerializer,
+    PreviewSerializer,
+)
+
+#: The longest window ``schedule/`` works out at once.
+MAX_DAYS = 100
+TYPES = ("oncallteam", "oncallshift", "oncallabsence")
+
+
+def _instant(value: str | None, name: str) -> datetime:
+    """A moment of the query: a date is its midnight in the server's zone."""
+    try:
+        at = parse_datetime(value or "")
+        if at is None and (day := parse_date(value or "")):
+            at = datetime.combine(day, datetime.min.time())
+    except ValueError:
+        at = None
+    # Counting on from the last years a date can hold goes past its end.
+    if at is None or not 1900 <= at.year <= 9000:
+        raise ValidationError({name: "Expected a date or a date and time (ISO 8601)."})
+    return at if timezone.is_aware(at) else timezone.make_aware(at)
+
+
+class OnCallTeamViewSet(TenantScopedViewSet):
+    queryset = OnCallTeam.objects.all().order_by("name")
+    serializer_class = OnCallTeamSerializer
+    rbac_action_map = {"preview": "view"}
+
+    def get_queryset(self):
+        return with_plan(super().get_queryset())
+
+    @extend_schema(request=PreviewSerializer, responses=inline_serializer("OnCallPreview", {
+        "turns": inline_serializer("OnCallPreviewTurn", {
+            "starts_at": serializers.DateTimeField(),
+            "ends_at": serializers.DateTimeField(allow_null=True),
+            "member": serializers.IntegerField(allow_null=True),
+            "instead": serializers.IntegerField(allow_null=True),
+            "contact": ContactMiniSerializer(allow_null=True),
+            "reason": serializers.ChoiceField(["", "away", "account"]),
+        }, many=True),
+    }))
+    @action(detail=False, methods=["post"])
+    def preview(self, request):
+        """The coming turns of a rotation that is not saved yet: at most four.
+
+        ``member`` and ``instead`` are places in ``member_ids``. ``contact``
+        is set when somebody outside the rotation covers a turn."""
+        tenant = self._tenant_or_403()
+        ser = PreviewSerializer(data=request.data, context=self.get_serializer_context())
+        ser.is_valid(raise_exception=True)
+        given = ser.validated_data
+        # Somebody without a contact yet stands at their place in the list.
+        ids = [pk or n for n, pk in enumerate(given["member_ids"])]
+        known = {pk for pk in ids if not isinstance(pk, int)}
+        now = timezone.now()
+        away = tuple(_away(tenant, now))
+        plan = Plan(
+            zone=ZoneInfo(given["time_zone"]), members=tuple(ids), turn_days=given["turn_days"],
+            starts_on=given["starts_on"], handover_at=given["handover_at"], away=away,
+            gone=gone(known | {a.cover for a in away if a.cover}, tenant),
+        )
+        end = now + timedelta(days=min(5 * plan.turn_days, 400))
+        rows = schedule(plan, now, end)
+        # Before the first turn there is nothing to show.
+        rows = [s for s in rows if s.contact is not None or s.instead is not None][:4]
+        people = _People([s for s in rows if s.contact not in ids])
+        place = {pk: n for n, pk in reversed(list(enumerate(ids)))}
+        return Response({"turns": [{
+            # Null: as far as was looked, nothing changes.
+            "starts_at": s.start, "ends_at": s.end if s.end < end else None, "member": place.get(s.contact),
+            "instead": place.get(s.instead), "reason": s.reason,
+            "contact": None if s.contact in place else people.one(s.contact),
+        } for s in rows]})
+
+
+def _away(tenant, since):
+    for a in OnCallAbsence.objects.filter(tenant=tenant, ends_at__gt=since).order_by("created_at"):
+        yield Away(a.contact_id, a.starts_at, a.ends_at, a.cover_id)
+
+
+class _EndsAfter:
+    """``?ends_after=``: only what is not over at that time."""
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        after = self.request.query_params.get("ends_after")
+        return qs.filter(ends_at__gt=_instant(after, "ends_after")) if after else qs
+
+
+class OnCallShiftViewSet(_EndsAfter, TenantScopedViewSet):
+    queryset = OnCallShift.objects.select_related("team", "contact__user__profile").order_by(
+        "starts_at")
+    serializer_class = OnCallShiftSerializer
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        team = uuid_param(self.request, "team")
+        return qs.filter(team_id=team) if team else qs
+
+
+class OnCallAbsenceViewSet(_EndsAfter, TenantScopedViewSet):
+    queryset = OnCallAbsence.objects.select_related(
+        "contact__user__profile", "cover__user__profile").order_by("starts_at")
+    serializer_class = OnCallAbsenceSerializer
+
+
+# ── who is on call ──────────────────────────────────────────────────────────
+
+
+class _People:
+    """The contacts of some segments, read once."""
+
+    def __init__(self, segs):
+        ids = {c for s in segs for c in (s.contact, s.instead) if c and not isinstance(c, int)}
+        self.rows = {
+            c.pk: ContactMiniSerializer(c).data
+            for c in Contact.objects.filter(pk__in=ids).select_related("user__profile")
+        }
+
+    def one(self, pk, name: str = ""):
+        """A contact; of a deleted one, only the name that was written down."""
+        if pk in self.rows:
+            return self.rows[pk]
+        return {"id": None, "name": people_now().stored(name)} if name else None
+
+    def segment(self, seg: Segment, turn=None) -> dict:
+        return {
+            "starts_at": seg.start,
+            "ends_at": seg.end,
+            "source": seg.source,
+            "reason": seg.reason,
+            "contact": self.one(seg.contact, turn.contact_name if turn else ""),
+            "instead": self.one(seg.instead, turn.instead_name if turn else ""),
+            "shift_id": seg.shift,
+        }
+
+
+def _teams(request):
+    """The tenant and its teams that the caller may see."""
+    tenant = _get_active_tenant(request)
+    if tenant is None:
+        raise PermissionDenied("No active tenant selected.")
+    if not rbac.has_action(request.user, tenant, "oncallteam", "view"):
+        raise PermissionDenied("You can't view on-call teams.")
+    qs = rbac.restrict_queryset(
+        OnCallTeam.objects.filter(tenant=tenant), request.user, tenant, "oncallteam", "view")
+    return tenant, list(with_plan(qs.order_by("name")))
+
+
+_SEGMENT = {
+    "starts_at": serializers.DateTimeField(),
+    "ends_at": serializers.DateTimeField(allow_null=True),
+    "source": serializers.ChoiceField(["rotation", "shift", "cover", "none", "off"]),
+    "reason": serializers.ChoiceField(["", "away", "account"]),
+    "contact": ContactMiniSerializer(allow_null=True),
+    "instead": ContactMiniSerializer(allow_null=True),
+    "shift_id": serializers.UUIDField(allow_null=True),
+}
+
+
+@extend_schema(responses=inline_serializer("OnCallCurrent", {
+    "active": serializers.BooleanField(),
+    "badge": inline_serializer("OnCallBadge", {
+        "show": serializers.BooleanField(), "hide_inactive": serializers.BooleanField()}),
+    "teams": inline_serializer("OnCallCurrentTeam", {
+        "team": OnCallTeamMiniSerializer(),
+        "state": serializers.ChoiceField(["on", "nobody", "off"]),
+        "contact": ContactMiniSerializer(allow_null=True),
+        "instead": ContactMiniSerializer(allow_null=True),
+        "source": serializers.CharField(),
+        "reason": serializers.CharField(),
+        "starts_at": serializers.DateTimeField(),
+        "ends_at": serializers.DateTimeField(allow_null=True),
+        "fallback": ContactMiniSerializer(),
+        "use_fallback": serializers.BooleanField(),
+        "next": inline_serializer("OnCallNext", {
+            "contact": ContactMiniSerializer(allow_null=True),
+            "starts_at": serializers.DateTimeField()}, allow_null=True),
+    }, many=True),
+}))
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated])
+def current_view(request):
+    """Who is on call now, for each team.
+
+    ``use_fallback`` is true when nobody is: contact ``fallback`` then.
+    ``ends_at`` is null when nothing is planned to change."""
+    tenant, teams = _teams(request)
+    now = timezone.now()
+    ready = plans(teams, now)
+    found = {t.pk: current(ready[t.pk], now) for t in teams}
+    since = _since(teams, now)
+    people = _People([s for a, b, _ in found.values() for s in (a, b) if s])
+    rows = []
+    for team in teams:
+        seg, nxt, ends = found[team.pk]
+        rows.append({
+            "team": OnCallTeamMiniSerializer(team).data,
+            "state": {NOBODY: "nobody", OFF: "off"}.get(seg.source, "on"),
+            "contact": people.one(seg.contact),
+            "instead": people.one(seg.instead),
+            "source": seg.source,
+            "reason": seg.reason,
+            "starts_at": since.get(team.pk, now),
+            "ends_at": seg.end if ends else None,
+            "fallback": ContactMiniSerializer(team.fallback).data,
+            "use_fallback": seg.contact is None,
+            "next": {"contact": people.one(nxt.contact), "starts_at": nxt.start} if nxt else None,
+        })
+    ms = MonitoringSettings.for_tenant(tenant)
+    return Response({
+        "active": any(r["state"] == "on" for r in rows),
+        "badge": {"show": ms.oncall_badge and bool(rows),
+                  "hide_inactive": ms.oncall_badge_hide_inactive},
+        "teams": rows,
+    })
+
+
+def _whole(teams, start, end) -> dict:
+    """The segments of a window, the first and the last with their own start
+    and end instead of the window's edge. The end is None when nothing is
+    planned to change."""
+    found = segments(teams, start, end)
+    began = _since([t for t in teams if found[t.pk] and found[t.pk][0][0].start == start], start)
+    ready = plans(teams, end)
+    for team in teams:
+        rows = found[team.pk]
+        if not rows:
+            continue
+        if team.pk in began:
+            rows[0] = (replace(rows[0][0], start=began[team.pk]), rows[0][1])
+        last, turn = rows[-1]
+        if last.end == end and turn is not None:
+            rows[-1] = (replace(last, end=turn.ends_at), turn)
+        elif last.end == end:
+            on, _next, ends = current(ready[team.pk], end)
+            if on.same(last):
+                rows[-1] = (replace(last, end=on.end if ends else None), turn)
+    return found
+
+
+def _since(teams, now) -> dict:
+    """When what holds now began, looked for up to a year back."""
+    out, left, days = {}, list(teams), 8
+    while left:
+        start = now - timedelta(days=days)
+        again = []
+        for pk, rows in segments(left, start, now + ONE_CHANGE).items():
+            begin = next((s.start for s, _ in reversed(rows) if s.start <= now), now)
+            if begin > start or days >= 365:
+                out[pk] = begin
+            else:
+                again.append(pk)
+        left = [t for t in left if t.pk in again]
+        days = min(days * 7, 365)
+    return out
+
+
+@extend_schema(
+    parameters=[
+        OpenApiParameter("start", OpenApiTypes.STR, required=True,
+                         description="A date, or a date and time."),
+        OpenApiParameter("end", OpenApiTypes.STR, required=True,
+                         description=f"Not included. At most {MAX_DAYS} days after start."),
+    ],
+    responses=inline_serializer("OnCallSchedule", {
+        "teams": inline_serializer("OnCallScheduleTeam", {
+            "team": OnCallTeamMiniSerializer(),
+            "fallback": ContactMiniSerializer(),
+            "segments": inline_serializer("OnCallSegment", _SEGMENT, many=True),
+        }, many=True),
+    }),
+)
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated])
+def schedule_view(request):
+    """Who was, is and will be on call between ``start`` and ``end``.
+
+    ``source`` is ``none`` when nobody is on call though somebody should be,
+    and ``off`` outside the team's hours. ``instead`` is whose turn it was. The
+    first and the last may reach outside the window; ``ends_at`` is null when
+    nothing is planned to change."""
+    _tenant, teams = _teams(request)
+    start = _instant(request.query_params.get("start"), "start")
+    end = _instant(request.query_params.get("end"), "end")
+    if end <= start:
+        raise ValidationError({"end": "Must be after the start."})
+    if end - start > timedelta(days=MAX_DAYS, hours=1):  # a summer time change
+        raise ValidationError({"end": f"At most {MAX_DAYS} days after the start."})
+    found = _whole(teams, start, end)
+    people = _People([s for rows in found.values() for s, _ in rows])
+    return Response({"teams": [
+        {
+            "team": OnCallTeamMiniSerializer(t).data,
+            "fallback": ContactMiniSerializer(t.fallback).data,
+            "segments": [people.segment(s, turn) for s, turn in found[t.pk]],
+        }
+        for t in teams
+    ]})
+
+
+@extend_schema(
+    request=inline_serializer("OnCallPerson", {"user_id": serializers.IntegerField(min_value=1)}),
+    responses=ContactMiniSerializer,
+)
+@api_view(["POST"])
+@permission_classes([permissions.IsAuthenticated])
+def person_view(request):
+    """The contact of a user of Danbyte, made when they have none, to put
+    them in a team, a shift or time away."""
+    tenant = _get_active_tenant(request)
+    if tenant is None:
+        raise PermissionDenied("No active tenant selected.")
+    if not any(rbac.has_action(request.user, tenant, t, a) for t in TYPES
+               for a in ("add", "change")):
+        raise PermissionDenied("You can't change who is on call.")
+    uid = serializers.IntegerField(min_value=1).run_validation(request.data.get("user_id"))
+    with transaction.atomic():
+        contact = contact_for_pick(request.user, tenant, uid)
+    return Response(ContactMiniSerializer(contact).data)

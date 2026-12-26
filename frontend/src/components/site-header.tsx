@@ -17,6 +17,7 @@ import { SiteSwitcherChip } from "@/components/site-switcher"
 import { PresenceBar } from "@/components/presence-bar"
 import { usePresentUsers } from "@/lib/presence-context"
 import { useWorkingSite } from "@/lib/use-working-site"
+import { OnCallBadge } from "@/components/oncall/badge"
 import { cn } from "@/lib/utils"
 import { useMe } from "@/lib/use-me"
 import {
@@ -118,6 +119,7 @@ export function SiteHeader({ crumbs }: { crumbs?: Crumb[] }) {
         <TerminalsButton />
         <ChangeSetChip />
         <SearchPalette />
+        <OnCallBadge />
         <ChangeSetButton />
         <DocsButton />
         <ChatButton />

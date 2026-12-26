@@ -1308,6 +1308,7 @@ class MonitoringSettingsSerializer(TenantScopedModelSerializer):
             "mac_retention_days", "snmp_poll_interval_minutes",
             "cert_expiry_alerts_enabled", "cert_expiry_warning_days",
             "cert_expiry_critical_days", "cert_binding_stale_days",
+            "oncall_badge", "oncall_badge_hide_inactive",
         ]
         read_only_fields = ["updated_at"]
         extra_kwargs = {

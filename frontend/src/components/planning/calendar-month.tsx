@@ -129,6 +129,8 @@ export function CalendarMonth({
   onPickDay,
   days,
   tall = false,
+  compact = false,
+  strip,
   onMoveTask,
   onMoveMilestone,
 }: {
@@ -142,6 +144,10 @@ export function CalendarMonth({
   days?: Date[]
   /** Taller cells, for the week view where one row carries a whole week. */
   tall?: boolean
+  /** Only the day numbers, for a page that is all strip. */
+  compact?: boolean
+  /** Drawn under each week. */
+  strip?: (week: Date[]) => React.ReactNode
   /** When set, a task bar can be dragged onto another day: the span shifts,
    *  keeping its length. */
   onMoveTask?: (task: PlanningCalendarTask, day: string) => void
@@ -252,7 +258,7 @@ export function CalendarMonth({
                       onClick={onPickDay ? () => onPickDay(key) : undefined}
                       className={cn(
                         "relative flex flex-col items-start border-r border-border p-1 text-left last:border-r-0",
-                        tall ? "min-h-96" : "min-h-28",
+                        compact ? "min-h-7" : tall ? "min-h-96" : "min-h-28",
                         outside && "bg-muted/20",
                         onPickDay && "hover:bg-accent/40"
                       )}
@@ -431,6 +437,7 @@ export function CalendarMonth({
                   </Tooltip>
                 ))}
               </div>
+              {strip?.(week)}
             </div>
           )
         })}

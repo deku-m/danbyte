@@ -635,7 +635,10 @@ class ChangeLogSerializer(serializers.ModelSerializer):
                     for side, v in diff.items()}
                 if NAME_COLUMN.match(k) and isinstance(diff, dict)
                 else {side: people.custom_fields(v) for side, v in diff.items()}
-                if k in ("custom_fields", "cf_values") and isinstance(diff, dict) else diff
+                if k in ("custom_fields", "cf_values") and isinstance(diff, dict)
+                # The people of an on-call team in one line (oncall.serializers).
+                else {side: people.scrub(v) for side, v in diff.items()}
+                if k == "rotation" and isinstance(diff, dict) else diff
                 for k, diff in changes.items()}
         return data
 

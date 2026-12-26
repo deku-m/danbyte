@@ -10488,6 +10488,10 @@ export interface MonitoringSettings {
   cert_expiry_warning_days: number
   cert_expiry_critical_days: number
   cert_binding_stale_days: number
+  /** The on-call badge in the top bar, and leaving it out while nobody is
+   * on call. */
+  oncall_badge: boolean
+  oncall_badge_hide_inactive: boolean
   /** "Uplink above": more distinct learned MACs than this makes a port an
    * uplink; 0 turns the count rule off (0-4096). */
   mac_uplink_threshold: number

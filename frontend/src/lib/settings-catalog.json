@@ -1494,6 +1494,27 @@
       "docs": "monitoring/alerts/#fewer-or-more-messages"
     },
     {
+      "key": "monitoring.oncall",
+      "label": "On-call",
+      "description": "The badge that shows whether somebody is on call",
+      "page": "monitoring",
+      "keywords": [
+        "on-call",
+        "on call",
+        "oncall",
+        "standby",
+        "badge",
+        "top bar"
+      ],
+      "scopes": ["tenant"],
+      "fields": [
+        "Show On-call in the top bar",
+        "Hide it while nobody is on call"
+      ],
+      "tab": "alerts",
+      "docs": "monitoring/on-call/#the-badge"
+    },
+    {
       "key": "monitoring.flapping",
       "label": "Flapping",
       "description": "Checks that go up and down all the time",

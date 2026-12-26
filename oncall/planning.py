@@ -1,0 +1,143 @@
+"""From the database to :mod:`oncall.engine` and back: plans, and the past.
+
+:func:`segments` gives a team's schedule for a window: the stored turns up to
+``recorded_until``, worked out after that.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from django.utils import timezone
+
+from api.models import Contact
+from core.timezones import resolve_timezone
+
+from .engine import OFF, Away, Plan, Planned, Segment, schedule
+from .models import OnCallAbsence, OnCallShift, OnCallTeam, OnCallTurn
+
+#: Changes this close together are one change: a team is saved in several
+#: writes, and the states in between never were.
+ONE_CHANGE = timedelta(seconds=5)
+
+
+def gone(ids, tenant=None) -> frozenset:
+    """Contacts that were an account which is now deactivated or deleted."""
+    qs = Contact.objects.filter(pk__in=ids, user__isnull=True, account_was__isnull=False)
+    if tenant is not None:
+        qs = qs.filter(tenant=tenant)
+    return frozenset(qs.values_list("pk", flat=True))
+
+
+def with_plan(qs):
+    return qs.select_related("fallback__user__profile", "rotation").prefetch_related(
+        "rotation__members__contact__user__profile"
+    )
+
+
+def rotation_of(team: OnCallTeam):
+    return getattr(team, "rotation", None)
+
+
+def plans(teams, since: datetime) -> dict:
+    """``{team id: Plan}`` with everything that matters from ``since`` on."""
+    teams = list(teams)
+    shifts, away = defaultdict(list), defaultdict(list)
+    for s in OnCallShift.objects.filter(
+        team__in=teams, ends_at__gt=since
+    ).order_by("created_at", "pk"):
+        shifts[s.team_id].append(Planned(s.pk, s.contact_id, s.starts_at, s.ends_at, s.is_cover))
+    for a in OnCallAbsence.objects.filter(
+        tenant__in={t.tenant_id for t in teams}, ends_at__gt=since
+    ).order_by("created_at", "pk"):
+        away[a.tenant_id].append(Away(a.contact_id, a.starts_at, a.ends_at, a.cover_id))
+    members = {
+        t.pk: tuple(m.contact_id for m in rotation_of(t).members.all()) if rotation_of(t) else ()
+        for t in teams
+    }
+    lost = gone({c for ids in members.values() for c in ids}
+                | {s.contact for rows in shifts.values() for s in rows}
+                | {a.cover for rows in away.values() for a in rows if a.cover})
+    return {
+        t.pk: build(t, members[t.pk], rotation_of(t), shifts[t.pk], away[t.tenant_id], lost)
+        for t in teams
+    }
+
+
+def build(team, members, rotation, shifts=(), away=(), lost=frozenset()) -> Plan:
+    return Plan(
+        zone=ZoneInfo(resolve_timezone(team.time_zone) or "UTC"),
+        members=tuple(members),
+        turn_days=rotation.turn_days if rotation else 7,
+        starts_on=rotation.starts_on if rotation else None,
+        **({"handover_at": rotation.handover_at} if rotation else {}),
+        hours_days=frozenset(team.hours_days or ()),
+        hours_from=team.hours_from,
+        hours_to=team.hours_to,
+        shifts=tuple(shifts),
+        away=tuple(away),
+        gone=lost,
+    )
+
+
+def segments(teams, start: datetime, end: datetime) -> dict:
+    """``{team id: [(Segment, stored turn or None)]}``. The past before a team
+    was made is left out."""
+    teams = list(teams)
+    ready = plans(teams, start)
+    past = defaultdict(list)
+    for t in OnCallTurn.objects.filter(
+        team__in=teams, ends_at__gt=start, starts_at__lt=end
+    ).select_related("contact__user__profile", "instead__user__profile"):
+        past[t.team_id].append(t)
+    out = {}
+    for team in teams:
+        rows = [
+            (Segment(max(t.starts_at, start), min(t.ends_at, end), t.contact_id, t.source,
+                     t.instead_id, t.reason), t)
+            for t in past[team.pk]
+        ]
+        for seg in schedule(ready[team.pk], max(start, team.recorded_until), end):
+            last = rows[-1] if rows else None
+            if last and last[1] is not None and last[0].end == seg.start and (
+                last[0].contact, last[0].source, last[0].instead, last[0].reason,
+            ) == (seg.contact, seg.source, seg.instead, seg.reason):
+                # One turn, cut only by when it was written down.
+                rows[-1] = (Segment(last[0].start, seg.end, seg.contact, seg.source,
+                                    seg.instead, seg.reason, seg.shift), None)
+            else:
+                rows.append((seg, None))
+        out[team.pk] = rows
+    return out
+
+
+def record(teams, now: datetime | None = None) -> None:
+    """Write down who was on call until now. Called before a change."""
+    now = now or timezone.now()
+    due = list(
+        with_plan(OnCallTeam.objects.filter(
+            pk__in=[t.pk for t in teams], recorded_until__lt=now - ONE_CHANGE
+        ).select_for_update(of=("self",)).order_by("pk"))
+    )
+    if not due:
+        return
+    ready = plans(due, min(t.recorded_until for t in due))
+    rows = []
+    for team in due:
+        for seg in schedule(ready[team.pk], team.recorded_until, now):
+            if seg.source != OFF:
+                rows.append((team, seg))
+    names = dict(Contact.objects.filter(
+        pk__in={c for _, s in rows for c in (s.contact, s.instead) if c}
+    ).values_list("pk", "name"))
+    OnCallTurn.objects.bulk_create([
+        OnCallTurn(
+            team=team, starts_at=seg.start, ends_at=seg.end, source=seg.source, reason=seg.reason,
+            contact_id=seg.contact, contact_name=names.get(seg.contact, ""),
+            instead_id=seg.instead, instead_name=names.get(seg.instead, ""),
+        )
+        for team, seg in rows
+    ])
+    # An UPDATE: this is bookkeeping, not an edit of the team.
+    OnCallTeam.objects.filter(pk__in=[t.pk for t in due]).update(recorded_until=now)

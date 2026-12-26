@@ -789,6 +789,20 @@ Level: tenant. Who: administrators of the tenant.
 
 More: [Renotify, escalation, grouping, flapping](../monitoring/alerts.md#fewer-or-more-messages).
 
+### On-call {#monitoring-oncall}
+
+**Settings → Monitoring → Alerts → On-call**  
+Level: tenant. Who: administrators of the tenant.
+
+The badge in the top bar that shows whether somebody is on call.
+
+| Setting | What it does | Default |
+|---|---|---|
+| **Show On-call in the top bar** | Shows once there is an on-call team. | On |
+| **Hide it while nobody is on call** |  | Off |
+
+More: [The badge](../monitoring/on-call.md#the-badge).
+
 ### Flapping {#monitoring-flapping}
 
 **Settings → Monitoring → Alerts → Flapping**  

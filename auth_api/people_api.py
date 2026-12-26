@@ -27,7 +27,8 @@ from rest_framework.permissions import IsAuthenticated
 from api.viewsets import StandardPagination
 
 #: Features whose add/change grant earns the people picker.
-PICKER_TYPES = ("task", "notificationsubscription", "script")
+PICKER_TYPES = ("task", "notificationsubscription", "script",
+                "oncallteam", "oncallshift", "oncallabsence")
 
 
 def _can_write(user, tenant, slug: str) -> bool:

@@ -77,6 +77,7 @@ import { Route as MonitoringRouteImport } from './routes/monitoring'
 import { Route as MonitoringEnginesRouteImport } from './routes/monitoring-engines'
 import { Route as NeighboursRouteImport } from './routes/neighbours'
 import { Route as NotificationsRouteImport } from './routes/notifications'
+import { Route as OnCallRouteImport } from './routes/on-call'
 import { Route as OspfAreasRouteImport } from './routes/ospf-areas'
 import { Route as PermissionsRouteImport } from './routes/permissions'
 import { Route as PipelinesRouteImport } from './routes/pipelines'
@@ -1030,6 +1031,11 @@ const NeighboursRoute = NeighboursRouteImport.update({
 const NotificationsRoute = NotificationsRouteImport.update({
   id: '/notifications',
   path: '/notifications',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OnCallRoute = OnCallRouteImport.update({
+  id: '/on-call',
+  path: '/on-call',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OspfAreasRoute = OspfAreasRouteImport.update({
@@ -4184,6 +4190,7 @@ export interface FileRoutesByFullPath {
   '/monitoring-engines': typeof MonitoringEnginesRoute
   '/neighbours': typeof NeighboursRoute
   '/notifications': typeof NotificationsRoute
+  '/on-call': typeof OnCallRoute
   '/ospf-areas': typeof OspfAreasRouteWithChildren
   '/permissions': typeof PermissionsRouteWithChildren
   '/pipelines': typeof PipelinesRouteWithChildren
@@ -4824,6 +4831,7 @@ export interface FileRoutesByTo {
   '/monitoring-engines': typeof MonitoringEnginesRoute
   '/neighbours': typeof NeighboursRoute
   '/notifications': typeof NotificationsRoute
+  '/on-call': typeof OnCallRoute
   '/port-utilization': typeof PortUtilizationRoute
   '/preferences': typeof PreferencesRoute
   '/reset-password': typeof ResetPasswordRoute
@@ -5468,6 +5476,7 @@ export interface FileRoutesById {
   '/monitoring-engines': typeof MonitoringEnginesRoute
   '/neighbours': typeof NeighboursRoute
   '/notifications': typeof NotificationsRoute
+  '/on-call': typeof OnCallRoute
   '/ospf-areas': typeof OspfAreasRouteWithChildren
   '/permissions': typeof PermissionsRouteWithChildren
   '/pipelines': typeof PipelinesRouteWithChildren
@@ -6154,6 +6163,7 @@ export interface FileRouteTypes {
     | '/monitoring-engines'
     | '/neighbours'
     | '/notifications'
+    | '/on-call'
     | '/ospf-areas'
     | '/permissions'
     | '/pipelines'
@@ -6794,6 +6804,7 @@ export interface FileRouteTypes {
     | '/monitoring-engines'
     | '/neighbours'
     | '/notifications'
+    | '/on-call'
     | '/port-utilization'
     | '/preferences'
     | '/reset-password'
@@ -7437,6 +7448,7 @@ export interface FileRouteTypes {
     | '/monitoring-engines'
     | '/neighbours'
     | '/notifications'
+    | '/on-call'
     | '/ospf-areas'
     | '/permissions'
     | '/pipelines'
@@ -8122,6 +8134,7 @@ export interface RootRouteChildren {
   MonitoringEnginesRoute: typeof MonitoringEnginesRoute
   NeighboursRoute: typeof NeighboursRoute
   NotificationsRoute: typeof NotificationsRoute
+  OnCallRoute: typeof OnCallRoute
   OspfAreasRoute: typeof OspfAreasRouteWithChildren
   PermissionsRoute: typeof PermissionsRouteWithChildren
   PipelinesRoute: typeof PipelinesRouteWithChildren
@@ -8837,6 +8850,13 @@ declare module '@tanstack/react-router' {
       path: '/notifications'
       fullPath: '/notifications'
       preLoaderRoute: typeof NotificationsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/on-call': {
+      id: '/on-call'
+      path: '/on-call'
+      fullPath: '/on-call'
+      preLoaderRoute: typeof OnCallRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/ospf-areas': {
@@ -14786,6 +14806,7 @@ const rootRouteChildren: RootRouteChildren = {
   MonitoringEnginesRoute: MonitoringEnginesRoute,
   NeighboursRoute: NeighboursRoute,
   NotificationsRoute: NotificationsRoute,
+  OnCallRoute: OnCallRoute,
   OspfAreasRoute: OspfAreasRouteWithChildren,
   PermissionsRoute: PermissionsRouteWithChildren,
   PipelinesRoute: PipelinesRouteWithChildren,

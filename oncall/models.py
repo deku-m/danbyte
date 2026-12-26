@@ -1,0 +1,188 @@
+"""On-call teams, their rotations, shifts and time away (#245).
+
+Everybody on call is an ``api.Contact``: an account of Danbyte (the contact
+linked to it) or somebody without one, such as a supplier's service desk.
+
+Who is on call is never stored for the future. :mod:`oncall.engine` works it
+out from a team's rotation, the shifts planned by hand and the time away. What
+is past is stored (:class:`OnCallTurn`), written just before anything changes
+(:mod:`oncall.signals`), so that a new rotation doesn't rewrite who was on call
+last month.
+"""
+from __future__ import annotations
+
+import uuid
+
+from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
+from django.db import models
+
+from api.models import Contact
+from core.models import Tenant, TimestampedModel
+
+HEX_COLOR = RegexValidator(r"^#[0-9a-fA-F]{6}$", "Use a color like #2563eb.")
+
+
+class OnCallTeam(TimestampedModel):
+    """A group that shares one phone: one person of it is on call at a time."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="oncall_teams")
+    name = models.CharField(max_length=64)
+    description = models.CharField(max_length=255, blank=True, default="")
+    color = models.CharField(max_length=7, default="#2563eb", validators=[HEX_COLOR])
+    time_zone = models.CharField(
+        max_length=63, help_text="IANA zone of the handover and the on-call hours."
+    )
+    fallback = models.ForeignKey(
+        Contact, on_delete=models.PROTECT, related_name="oncall_fallback_of",
+        help_text="Whom to contact when nobody is on call.",
+    )
+    # On call only at these hours; no days is day and night. An end at or
+    # before the start is on the next day.
+    hours_days = models.JSONField(
+        default=list, blank=True, help_text="Weekdays with on-call hours, 0 (Mon) to 6 (Sun)."
+    )
+    hours_from = models.TimeField(null=True, blank=True)
+    hours_to = models.TimeField(null=True, blank=True)
+    # Up to when the past is in ``turns``.
+    recorded_until = models.DateTimeField(editable=False)
+
+    class Meta:
+        ordering = ["name"]
+        verbose_name = "on-call team"
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "name"], name="uniq_oncallteam_tenant_name"),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class OnCallRotation(TimestampedModel):
+    """The people of a team who take turns, in order."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    team = models.OneToOneField(OnCallTeam, on_delete=models.CASCADE, related_name="rotation")
+    turn_days = models.PositiveSmallIntegerField(
+        default=7, validators=[MinValueValidator(1), MaxValueValidator(365)]
+    )
+    starts_on = models.DateField(help_text="The day the first person's first turn starts.")
+    handover_at = models.TimeField(help_text="Local time in the team's time zone.")
+
+    class Meta:
+        verbose_name = "on-call rotation"
+
+    def __str__(self) -> str:
+        return f"Rotation of {self.team}"
+
+
+class OnCallMember(models.Model):
+    """One place in a rotation. A contact in a rotation can't be deleted: the
+    turns of everybody after them would move."""
+
+    rotation = models.ForeignKey(OnCallRotation, on_delete=models.CASCADE, related_name="members")
+    contact = models.ForeignKey(
+        Contact, on_delete=models.PROTECT, related_name="oncall_memberships"
+    )
+    position = models.PositiveSmallIntegerField()
+
+    class Meta:
+        ordering = ["position"]
+        verbose_name = "on-call rotation member"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["rotation", "position"], name="uniq_oncallmember_position"
+            ),
+            models.UniqueConstraint(
+                fields=["rotation", "contact"], name="uniq_oncallmember_contact"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.position + 1}. {self.contact}"
+
+
+class OnCallShift(TimestampedModel):
+    """A shift planned by hand. A cover takes over from somebody."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="oncall_shifts")
+    team = models.ForeignKey(OnCallTeam, on_delete=models.CASCADE, related_name="shifts")
+    contact = models.ForeignKey(Contact, on_delete=models.CASCADE, related_name="oncall_shifts")
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField()
+    is_cover = models.BooleanField(
+        default=False, help_text="Goes before other shifts and the rotation."
+    )
+    note = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ["starts_at"]
+        verbose_name = "on-call shift"
+        indexes = [models.Index(fields=["team", "ends_at"], name="oncall_shift_team_end")]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(ends_at__gt=models.F("starts_at")),
+                name="oncall_shift_ends_after_start",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.contact} for {self.team}"
+
+
+class OnCallAbsence(TimestampedModel):
+    """Time away of one person. Their turns, in every team, go to ``cover`` or
+    to the next person of the rotation."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="oncall_absences")
+    contact = models.ForeignKey(Contact, on_delete=models.CASCADE, related_name="oncall_absences")
+    cover = models.ForeignKey(
+        Contact, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+        help_text="Who takes the turns; empty is the next person of the rotation.",
+    )
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField()
+
+    class Meta:
+        ordering = ["starts_at"]
+        verbose_name = "on-call time away"
+        verbose_name_plural = "on-call time away"
+        indexes = [models.Index(fields=["tenant", "ends_at"], name="oncall_absence_tenant_end")]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(ends_at__gt=models.F("starts_at")),
+                name="oncall_absence_ends_after_start",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.contact} away"
+
+
+class OnCallTurn(models.Model):
+    """What was: one stretch of the past in which a team had the same person,
+    or nobody. Off hours are not kept. The names stay when a contact goes."""
+
+    team = models.ForeignKey(OnCallTeam, on_delete=models.CASCADE, related_name="turns")
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField()
+    source = models.CharField(max_length=8)
+    reason = models.CharField(max_length=8, blank=True, default="")
+    contact = models.ForeignKey(
+        Contact, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    contact_name = models.CharField(max_length=128, blank=True, default="")
+    instead = models.ForeignKey(
+        Contact, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    instead_name = models.CharField(max_length=128, blank=True, default="")
+
+    class Meta:
+        ordering = ["starts_at"]
+        verbose_name = "past on-call turn"
+        indexes = [models.Index(fields=["team", "ends_at"], name="oncall_turn_team_end")]
+
+    def __str__(self) -> str:
+        return f"{self.contact_name or 'Nobody'} for {self.team}"
