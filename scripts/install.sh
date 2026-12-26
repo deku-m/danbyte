@@ -36,9 +36,12 @@
 # then refused and scripts run under Landlock alone. An existing install that
 # gains bubblewrap here keeps its scripts on Landlock unless .env already
 # chose a script sandbox. --with-script-sandbox is still accepted.
-# --redis-password (fresh installs only) gives the distro's Redis a random
-# password and writes it to .env; without it the distro's Redis is left as
-# it is, and an upgrade never changes it (docs: Hardening).
+# A fresh install that puts Redis on the server gives it a random password
+# and writes it to .env. A Redis that was there before may have other users:
+# it is left as it is unless --redis-password (fresh installs only) says so.
+# An upgrade never changes it (docs: Hardening).
+# --harden also locks down the server (scripts/danbyte-harden): it asks its
+# questions before anything is installed and does the work at the end.
 set -euo pipefail
 
 # ── Config (env or flags) ────────────────────────────────────────────────────
@@ -57,6 +60,9 @@ HOST_ONLY=0
 ADOPT=0
 SCRIPT_SANDBOX=1
 REDIS_AUTH=0
+REDIS_CONF="${REDIS_CONF:-/etc/redis/redis.conf}"
+HARDEN=0
+HARDEN_ARGS=()
 # Root-only: the copy of this bundle's files the root steps of an upgrade
 # run from, and their summaries.
 HS_BASE=/var/lib/danbyte/installer
@@ -74,9 +80,18 @@ while [ $# -gt 0 ]; do
     --with-script-sandbox) SCRIPT_SANDBOX=1; shift ;;
     --without-bubblewrap) SCRIPT_SANDBOX=0; shift ;;
     --redis-password) REDIS_AUTH=1; shift ;;
+    --harden) HARDEN=1; shift ;;
+    --allow|--allow-ssh|--proxy|--keep-open)
+      [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
+      HARDEN_ARGS+=("$1" "$2"); shift 2 ;;
+    --allow=*|--allow-ssh=*|--proxy=*|--keep-open=*|--allow-acme|--no-allow-acme|--ssh-keys-only|--dry-run)
+      HARDEN_ARGS+=("$1"); shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+if [ "$HARDEN" -eq 0 ] && [ "${#HARDEN_ARGS[@]}" -gt 0 ]; then
+  echo "${HARDEN_ARGS[0]} only works together with --harden" >&2; exit 2
+fi
 
 # App-level transport hardening (Secure cookies / HSTS / http→https) belongs ON
 # only when there's TLS in front. With --no-nginx there's no terminator, so
@@ -101,6 +116,34 @@ BUNDLE="$(cd "$(dirname "$0")" && pwd)"
 step() { printf '\n\033[1;36m▶ %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m! %s\033[0m\n' "$*" >&2; }
 die()  { printf '\033[1;31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
+# working <text> <command...> - runs a command that prints nothing for a while.
+# On a terminal a line with a turning sign and the time shows that it runs.
+working() {
+  local text="$1" pid="" rc=0
+  shift
+  if [ -t 1 ]; then
+    (
+      s=0
+      while kill -0 "$$" 2>/dev/null; do
+        for c in '|' '/' '-' '\'; do
+          printf '\r  %s %s … %d:%02d ' "$c" "$text" $((s / 60)) $((s % 60))
+          sleep 0.25
+        done
+        s=$((s + 1))
+      done
+    ) &
+    pid=$!
+  else
+    echo "  $text …"
+  fi
+  "$@" || rc=$?
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    printf '\r\033[K'
+  fi
+  return "$rc"
+}
 tree_version() { sed -n 's/^__version__ *= *"\([^"]*\)".*/\1/p' "$1/danbyte/__init__.py" 2>/dev/null; }
 # Where the upgrade stage keeps its journal and recovery marker.
 upgrade_root() {
@@ -135,6 +178,29 @@ fi
   || die "--redis-password is for a fresh install; this host already runs Danbyte, whose Redis is left as it is - see the Hardening page, Redis authentication, for turning a password on"
 ADMIN_LOGIN="$(logname 2>/dev/null || echo "${SUDO_USER:-}")"
 
+# ── --harden: the questions now, the work once Danbyte runs ─────────────────
+# From the bundle, as everything root runs here, with the server's own Python
+# or, when it has none yet, the bundle's.
+HARDEN_PY=/usr/bin/python3
+[ -x "$HARDEN_PY" ] || HARDEN_PY="$BUNDLE/vendor/python/bin/python3"
+[ "$UNATTENDED" -eq 0 ] || HARDEN_ARGS+=(-y)
+if [ "$HARDEN" -eq 1 ]; then
+  HARDEN_ANSWERS="$(mktemp)"
+  trap 'rm -f "$HARDEN_ANSWERS"' EXIT
+  "$HARDEN_PY" -I "$BUNDLE/scripts/danbyte-harden" --app "$APP" --save "$HARDEN_ANSWERS" \
+    "${HARDEN_ARGS[@]}" || exit $?
+  [ -s "$HARDEN_ANSWERS" ] || exit 0  # --dry-run
+fi
+harden_now() {
+  [ "$HARDEN" -eq 1 ] || return 0
+  step "Hardening this server"
+  set -- --answers "$HARDEN_ANSWERS"
+  [ "$UNATTENDED" -eq 0 ] || set -- "$@" -y
+  "$HARDEN_PY" -I "$BUNDLE/scripts/danbyte-harden" "$@" && return 0
+  warn "Danbyte is installed, but the server is not hardened. Try again: sudo danbyte-harden"
+  return 1
+}
+
 # ── --host-only: the root steps alone, for the release that runs ────────────
 # What an upgrade ends with - logrotate, the certificate unit, the nginx site -
 # without a second upgrade stage, e.g. when they failed or were skipped.
@@ -152,7 +218,9 @@ if [ "$HOST_ONLY" -eq 1 ]; then
   set -- --app "$APP" --user "$SERVICE_USER" --host "$HOST" --log-dir "$LOG_DIR" --version "$ver"
   [ "$DO_NGINX" -eq 1 ] || set -- "$@" --no-nginx
   [ "$ADOPT" -eq 0 ] || set -- "$@" --adopt
-  exec /bin/sh "$BUNDLE/scripts/install-host.sh" "$@"
+  /bin/sh "$BUNDLE/scripts/install-host.sh" "$@" || exit $?
+  harden_now || exit 1
+  exit 0
 fi
 
 # ── 1. OS services ───────────────────────────────────────────────────────────
@@ -170,6 +238,14 @@ else
   PKGS="postgresql redis-server make"
   CHECK_BINS="psql redis-server make"
 fi
+# Nothing else can use a Redis that isn't there yet. With danbyte-auth.conf an
+# installer was stopped halfway: it gets a new password, one .env knows too.
+if [ "$EXISTING" -eq 0 ]; then
+  if [ -e "$(dirname "$REDIS_CONF")/danbyte-auth.conf" ] \
+      || { ! command -v redis-server >/dev/null 2>&1 && [ ! -e "$REDIS_CONF" ]; }; then
+    REDIS_AUTH=1
+  fi
+fi
 need_pkg=0
 for b in $CHECK_BINS; do command -v "$b" >/dev/null 2>&1 || need_pkg=1; done
 if [ "$need_pkg" -eq 1 ]; then
@@ -178,7 +254,8 @@ if [ "$need_pkg" -eq 1 ]; then
     # without a refresh the install fails on 404s for packages that moved.
     # A host that just booted is often still installing its own updates and
     # holds the dpkg lock: wait for it rather than fail.
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 update -qq >/dev/null 2>&1 || true
+    apt_lists() { DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 update -qq >/dev/null 2>&1; }
+    working "Reading the package lists" apt_lists || true
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y $PKGS \
       || die "apt could not install $PKGS - install them, then re-run."
   else
@@ -275,12 +352,10 @@ env_backfill() {  # <key> <value>: appends KEY=VALUE when .env has no KEY
     _ "$APP/.env" "$1" \
     || warn "could not add $1 to $APP/.env as $SERVICE_USER - add it yourself"
 }
-# --redis-password (fresh installs only, #502): the distro's Redis asks for a
-# password. Its redis.conf gains one include line at the end and nothing
+# Fresh installs only (#502): the distro's Redis asks for a password. Its redis.conf gains one include line at the end and nothing
 # else; the password is in a file of its own, readable by root and the redis
 # group only. A redis.conf that already sets a password or ACL users is left
 # alone. The password comes on stdin, never on a command line.
-REDIS_CONF="${REDIS_CONF:-/etc/redis/redis.conf}"
 REDIS_GROUP="${REDIS_GROUP:-redis}"
 redis_require_password() {
   local pw inc _
@@ -294,7 +369,7 @@ redis_require_password() {
   chgrp "$REDIS_GROUP" "$inc.tmp" && chmod 640 "$inc.tmp" && mv -f "$inc.tmp" "$inc" \
     || { rm -f "$inc.tmp"; warn "could not write $inc"; return 1; }
   grep -qxF "include $inc" "$REDIS_CONF" \
-    || printf '\n# Danbyte (install.sh --redis-password): the password is in its own file.\ninclude %s\n' \
+    || printf '\n# Danbyte (install.sh): the password is in its own file.\ninclude %s\n' \
          "$inc" >>"$REDIS_CONF" || return 1
   systemctl restart redis-server || { warn "redis-server did not restart"; return 1; }
   command -v redis-cli >/dev/null 2>&1 || return 0
@@ -481,6 +556,7 @@ upgrade_existing() {
     rc=1
   fi
   echo
+  [ "$rc" -ne 0 ] || harden_now || rc=1
   exit "$rc"
 }
 
@@ -500,7 +576,8 @@ step "Deploying app → $APP"
 chown -R "$SERVICE_USER:$SERVICE_USER" "$SERVICE_HOME"
 as_user mkdir -p "$APP"
 # Everything except the outer installer copy; keep vendor/ (python+wheels+node).
-tar -C "$BUNDLE" --exclude=./install.sh -cf - . | as_user tar -C "$APP" -xpf -
+unpack_app() { tar -C "$BUNDLE" --exclude=./install.sh -cf - . | as_user tar -C "$APP" -xpf -; }
+working "Copying the files" unpack_app
 chmod o+x "$SERVICE_HOME"
 as_user chmod o+x "$APP"   # let nginx traverse to staticfiles
 # …and to the frontend's build files, which it serves at /assets/ (#485).
@@ -508,7 +585,7 @@ as_user chmod o+x "$APP/frontend" "$APP/frontend/dist" 2>/dev/null || true
 
 # ── 5. Python venv from the bundled wheelhouse ───────────────────────────────
 step "Python venv (offline wheelhouse)"
-as_user bash -lc "cd '$APP' && vendor/python/bin/python3 -m venv .venv \
+working "Installing the Python packages" as_user bash -lc "cd '$APP' && vendor/python/bin/python3 -m venv .venv \
   && .venv/bin/pip install --no-index --find-links vendor/wheels -r requirements.txt >/dev/null"
 
 # ── 5b. DWG converter (bundled) ──────────────────────────────────────────────
@@ -557,10 +634,10 @@ else
   if [ "$REDIS_AUTH" -eq 1 ]; then
     REDIS_PASSWORD="$("$PYGEN" -c 'import secrets;print(secrets.token_hex(32))')"
     printf '%s' "$REDIS_PASSWORD" | redis_require_password \
-      || die "--redis-password: Redis was not given a password (see above). Re-run without the flag, or set one yourself as the Hardening page describes."
+      || die "Redis was not given a password (see above). Solve that and run the installer again."
     echo "  Redis asks for a password ($REDIS_CONF includes $(dirname "$REDIS_CONF")/danbyte-auth.conf)"
     REDIS_ENV="$REDIS_ENV
-# The Redis password (install.sh --redis-password); the same as in
+# The Redis password; the same as in
 # $(dirname "$REDIS_CONF")/danbyte-auth.conf.
 REDIS_PASSWORD=$REDIS_PASSWORD"
   fi
@@ -612,7 +689,8 @@ sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='danbyte'" |
 # ── 8. Migrate + bootstrap + static (offline; reads .env) ────────────────────
 step "Migrate + bootstrap"
 as_user bash -lc "cd '$APP' && .venv/bin/python manage.py migrate --noinput \
-  && .venv/bin/python manage.py bootstrap \
+  && .venv/bin/python manage.py bootstrap"
+working "Collecting the static files" as_user bash -lc "cd '$APP' \
   && .venv/bin/python manage.py collectstatic --noinput >/dev/null \
   && chmod -R u=rwX,go=rX staticfiles"   # nginx reads them from disk
 
@@ -632,12 +710,12 @@ as_user bash -lc "cd '$APP' && make install-prod-services >/dev/null"
 if [ -d /usr/local/bin ]; then
   ln -sfn "$APP/scripts/danbyte-admin" /usr/local/bin/danbyte
 fi
-DANBYTE_UNITS="danbyte-web danbyte-ws danbyte-frontend-prod danbyte-workers danbyte-fastlane danbyte-docs"
+DANBYTE_UNITS="danbyte-web danbyte-ws danbyte-frontend-prod danbyte-workers danbyte-fastlane danbyte-scheduler danbyte-docs"
 # enable = start at boot; restart = pick up freshly-deployed code (a plain
 # `enable --now` is a no-op on already-running units, so a re-install/upgrade
 # would keep serving the OLD code - restart is what makes the update take).
 as_user systemctl --user enable $DANBYTE_UNITS >/dev/null 2>&1 || true
-as_user systemctl --user restart $DANBYTE_UNITS
+working "Starting the services" as_user systemctl --user restart $DANBYTE_UNITS
 # What this bundle installed, so the first upgrade can remove the files the
 # next release no longer ships.
 as_user sh -c 'cd "$1" && find . \( -path ./vendor -o -path ./frontend/dist -o -path ./frontend/node_modules -o -path ./staticfiles -o -path ./.git -o -path ./.venv -o -path ./media -o -path ./plugins_local -o -name __pycache__ \) -prune -o \( -type f -o -type l \) -print | grep -v "^\./install\.sh$\|^\./\.env$\|^\./\.release-files" | LC_ALL=C sort >.release-files.tmp && mv -f .release-files.tmp .release-files' _ "$APP" || true
@@ -646,9 +724,11 @@ fi
 # ── 10. logrotate, nginx + TLS, the certificate unit (from this bundle) ──────
 # Rotation for the log files: the app rotates nothing itself when this
 # exists (#231). The nginx site and the root unit that applies a certificate
-# the app drops (Settings → Updates → Site certificate). Rendered from this
+# the app drops (Settings → Network → Site certificate). Rendered from this
 # bundle as root; nothing from the app directory runs as root. (An upgrade
 # never gets here: its root unit does this once the stage is done.)
+# Danbyte and the server's users read what the root steps write; .env is done.
+umask 022
 step "Host: logrotate$( [ "$DO_NGINX" -eq 1 ] && echo ", nginx + TLS for $HOST, certificate unit")"
 set -- --app "$APP" --user "$SERVICE_USER" --host "$HOST" --log-dir "$LOG_DIR" --fresh
 [ "$DO_NGINX" -eq 1 ] || set -- "$@" --no-nginx
@@ -665,7 +745,7 @@ fi
 CERT_NEXT=""
 if grep -q '"certificate":"self-signed"' /etc/danbyte/host-sync.json 2>/dev/null; then
   CERT_NEXT="
-  • The certificate is self-signed. Settings → Updates → Site certificate
+  • The certificate is self-signed. Settings → Network → Site certificate
     gets a real one (Let's Encrypt in one click) or takes an uploaded pair."
 fi
 cat <<EOF
@@ -682,3 +762,4 @@ Next:
   • Manage services as the service user:  sudo machinectl shell $SERVICE_USER@
 
 EOF
+harden_now || exit 1
