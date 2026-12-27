@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from api.models import Contact
 from core.timezones import resolve_timezone
+from monitoring.sla_time import Holidays
 
 from .engine import OFF, Away, Plan, Planned, Rotation, Segment, schedule
 from .models import OnCallAbsence, OnCallPagerDutyShift, OnCallShift, OnCallTeam, OnCallTurn
@@ -46,7 +47,7 @@ def shut_out(ids) -> frozenset:
 
 def with_plan(qs):
     return qs.select_related(
-        "fallback__user__profile", "second__user__profile").prefetch_related(
+        "fallback__user__profile", "second__user__profile", "holiday_calendar").prefetch_related(
         "rotations__members__contact__user__profile"
     )
 
@@ -78,7 +79,7 @@ def plans(teams, since: datetime) -> dict:
         for t in teams
     } | {
         # PagerDuty decides, also about time away and accounts.
-        t.pk: Plan(zone=_zone(t), shifts=tuple(shifts[t.pk]),
+        t.pk: Plan(zone=zone_of(t), shifts=tuple(shifts[t.pk]),
                    until=read_until(t.pagerduty_synced_at or timezone.now()))
         for t in elsewhere
     }
@@ -90,13 +91,17 @@ def read_until(at: datetime) -> datetime:
     return (at + PAGERDUTY_AHEAD).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _zone(team) -> ZoneInfo:
+def zone_of(team) -> ZoneInfo:
     return ZoneInfo(resolve_timezone(team.time_zone) or "UTC")
+
+
+def holidays_of(team) -> Holidays:
+    return Holidays(team.holiday_calendar.dates if team.holiday_calendar else ())
 
 
 def build(team, shifts=(), away=(), lost=frozenset()) -> Plan:
     return Plan(
-        zone=_zone(team),
+        zone=zone_of(team),
         rotations=tuple(
             Rotation(
                 tuple(m.contact_id for m in r.members.all()), r.starts_on, r.turn_days,
@@ -109,6 +114,7 @@ def build(team, shifts=(), away=(), lost=frozenset()) -> Plan:
         shifts=tuple(shifts),
         away=tuple(away),
         gone=lost,
+        holidays=holidays_of(team),
     )
 
 

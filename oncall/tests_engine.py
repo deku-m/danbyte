@@ -118,6 +118,23 @@ class EngineTests(SimpleTestCase):
         self.assertEqual(who(p, at(1, 9), at(2, 9)),
                          [("a", "rotation"), (None, NOBODY), ("a", "rotation")])
 
+    def test_holidays(self):
+        """A day in the calendar is a holiday, not the weekday it falls on."""
+        tuesday = {MONDAY + timedelta(1)}
+        office = {"hours_from": time(8), "hours_to": time(18)}
+        week = frozenset(range(5))
+        p = plan(hours_days=week, **office, holidays=tuesday)
+        self.assertEqual(who(p, at(1), at(2)), [(None, OFF)])
+        p = plan(hours_days=week | {7}, **office, holidays=tuesday)
+        self.assertEqual(who(p, at(1, 8), at(1, 18)), [("a", "rotation")])
+        p = plan(hours_days=frozenset(range(7)), **office, holidays=tuesday)
+        self.assertEqual(who(p, at(1, 8), at(1, 18)), [("a", "rotation")])
+        # A rotation for weekends and holidays takes over.
+        off = {**DAY, "name": "Weekend", "hours_days": frozenset({5, 6, 7}),
+               "hours_from": time(0), "hours_to": time(0)}
+        p = plan(rotations=(rota(("w",), **off), rota(("a",), name="Week")), holidays=tuesday)
+        self.assertEqual([c for c, _ in who(p, at(0, 8), at(3))], ["a", "w", "a"])
+
     def test_away_goes_to_the_next_of_the_same_rotation(self):
         p = plan(rotations=(rota(("a", "b"), **DAY), rota(("x", "y"), **NIGHT)),
                  away=(Away("x", at(0), at(7)),))

@@ -3,9 +3,11 @@ import type { ReactNode } from "react"
 import { Field, FormCheckbox, FormFromTo } from "@/components/forms"
 
 export const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+/** The day that a public holiday is. */
+const HOLIDAY = 7
 
 export interface Hours {
-  /** 0 is Monday; empty is always. */
+  /** 0 is Monday and 7 a public holiday; empty is always. */
   days: number[]
   from: string
   to: string
@@ -16,18 +18,24 @@ export function HoursFields({
   label,
   value,
   onChange,
+  holidays,
   errors = {},
   children,
 }: {
   label: string
   value: Hours
   onChange: (hours: Hours) => void
+  /** The team has a calendar of public holidays. */
+  holidays: boolean
   errors?: { days?: string; from?: string; to?: string }
   /** What else holds with hours. */
   children?: ReactNode
 }) {
   const { days } = value
+  const whole = WEEKDAYS.every((_, i) => days.includes(i))
   const set = (next: number[]) => onChange({ ...value, days: next })
+  const toggle = (day: number, on: boolean) =>
+    set(on ? [...days, day].sort() : days.filter((d) => d !== day))
   return (
     <div className="grid gap-3">
       <FormCheckbox
@@ -44,11 +52,17 @@ export function HoursFields({
                   key={d}
                   label={d}
                   checked={days.includes(i)}
-                  onChange={(v) =>
-                    set(v ? [...days, i].sort() : days.filter((x) => x !== i))
-                  }
+                  onChange={(v) => toggle(i, v)}
                 />
               ))}
+              {holidays && (
+                <FormCheckbox
+                  label="Holidays"
+                  checked={whole || days.includes(HOLIDAY)}
+                  disabled={whole}
+                  onChange={(v) => toggle(HOLIDAY, v)}
+                />
+              )}
             </div>
           </Field>
           <div className="grid gap-4 sm:grid-cols-2">

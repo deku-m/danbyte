@@ -79,6 +79,7 @@ Authorization: Token <token>
   "hours_days": [0, 1, 2, 3, 4],
   "hours_from": "08:00",
   "hours_to": "18:00",
+  "holiday_calendar_id": null,
   "off_hours_alerts": "fallback",
   "pass_on_minutes": 15,
   "second_id": null
@@ -90,7 +91,8 @@ Authorization: Token <token>
   an empty `hours_days` is always.
 - A change without `rotations` leaves them as they are. With it, the list replaces the old one: give the `id` of a rotation to keep it, and
   leave out what should go. `[]` takes all away.
-- `hours_days` is empty for day and night. 0 is Monday.
+- `hours_days` is empty for day and night. 0 is Monday and 7 a public holiday. All seven weekdays have the holidays in them.
+- `holiday_calendar_id` is a [holiday calendar](sla.md). A day in it is a holiday and not the weekday it falls on.
 - `off_hours_alerts` is what happens with alerts outside the hours: `fallback` sends them to the fallback contact, `wait` keeps them until the
   hours begin.
 - `pass_on_minutes` is how long an alert waits for somebody to acknowledge it before the next person gets it. 0 is never. `second_id` is who

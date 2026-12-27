@@ -43,10 +43,12 @@ export interface OnCallTeam extends Omit<OnCallTeamMini, "rotations"> {
   fallback: ContactMini
   /** The first one that is on at a time counts. */
   rotations: OnCallRotation[]
-  /** 0 is Monday; empty is day and night. */
+  /** 0 is Monday, 7 a public holiday; empty is day and night. */
   hours_days: number[]
   hours_from: string | null
   hours_to: string | null
+  /** Its days are holidays, not weekdays. */
+  holiday_calendar: { id: string; name: string } | null
   /** What happens with an alert outside the hours. */
   off_hours_alerts: "fallback" | "wait"
   /** Until an alert nobody acknowledged goes to the next person; 0 is never. */

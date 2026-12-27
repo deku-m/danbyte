@@ -56,7 +56,8 @@ export function HolidayCalendarsDialog({
           <DialogHeader>
             <DialogTitle>Holiday calendars</DialogTitle>
             <DialogDescription>
-              Agreements that use a calendar do not measure its days.
+              Agreements that use a calendar do not measure its days. On-call
+              teams can have other hours on them.
             </DialogDescription>
           </DialogHeader>
           {open && (
@@ -208,7 +209,7 @@ function Calendars({
         open={!!deleting}
         onOpenChange={(o) => !o && setDeleting(null)}
         title={`Delete ${deleting?.name ?? ""}?`}
-        description="Agreements that use it measure those days again."
+        description="Agreements that use it measure those days again, and for on-call teams they are normal days."
         confirmLabel="Delete"
         pendingLabel="Deleting…"
         destructive

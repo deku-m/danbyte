@@ -13,6 +13,7 @@ from django.utils import timezone
 
 from api.models import Contact
 from core.tenant_delete import going
+from monitoring.models import HolidayCalendar
 
 from .models import OnCallAbsence, OnCallMember, OnCallRotation, OnCallShift, OnCallTeam
 from .planning import record
@@ -29,7 +30,8 @@ def _skip(raw=False, origin=None, **kwargs) -> bool:
     if raw or going():
         return True
     return origin is not None and (getattr(origin, "model", None) or type(origin)) not in (
-        OnCallRotation, OnCallMember, OnCallShift, OnCallAbsence, Contact)
+        OnCallRotation, OnCallMember, OnCallShift, OnCallAbsence, Contact,
+        HolidayCalendar)
 
 
 @receiver(pre_save, sender=OnCallTeam, dispatch_uid="oncall:team")
@@ -64,6 +66,12 @@ def _member(sender, instance, **kwargs):
 def _absence(sender, instance, **kwargs):
     if not _skip(**kwargs):
         _record(OnCallTeam.objects.filter(tenant=instance.tenant_id))
+
+
+@receiver([pre_save, pre_delete], sender=HolidayCalendar, dispatch_uid="oncall:holidays")
+def _holidays(sender, instance, **kwargs):
+    if not instance._state.adding and not _skip(**kwargs):
+        _record(OnCallTeam.objects.filter(holiday_calendar=instance.pk))
 
 
 @receiver([pre_save, pre_delete], sender=Contact, dispatch_uid="oncall:contact")

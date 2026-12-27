@@ -159,6 +159,7 @@ export function RotationsField({
   value,
   onChange,
   zone,
+  holidays,
   today,
   tried,
   error,
@@ -166,6 +167,7 @@ export function RotationsField({
   value: RotationDraft[]
   onChange: (rows: RotationDraft[]) => void
   zone: string | null
+  holidays: boolean
   today: string
   /** Show what is missing. */
   tried: boolean
@@ -201,6 +203,7 @@ export function RotationsField({
           onChange={(row) => put(i, row)}
           several={several}
           zone={zone}
+          holidays={holidays}
           tried={tried}
           error={several ? undefined : error}
           actions={
@@ -262,6 +265,7 @@ function RotationFields({
   onChange,
   several,
   zone,
+  holidays,
   tried,
   error,
   actions,
@@ -270,6 +274,7 @@ function RotationFields({
   onChange: (row: RotationDraft) => void
   several: boolean
   zone: string | null
+  holidays: boolean
   tried: boolean
   error?: string
   actions: ReactNode
@@ -441,6 +446,7 @@ function RotationFields({
     <HoursFields
       label="Only at certain hours"
       value={value.hours}
+      holidays={holidays}
       onChange={(next) => set({ hours: next })}
     />
   )

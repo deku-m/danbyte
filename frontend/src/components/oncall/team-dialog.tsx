@@ -3,7 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query"
 import { toast } from "sonner"
 
 import { api, apiErrorMessage } from "@/lib/api"
-import type { NotificationChannel } from "@/lib/api"
+import type { HolidayCalendar, NotificationChannel, Paginated } from "@/lib/api"
 import { apiAll } from "@/lib/api-all"
 import { useDateFormat } from "@/lib/datetime"
 import { hhmm, useOnCallChanged } from "@/lib/oncall"
@@ -25,6 +25,8 @@ import {
   FormText,
   useFieldErrors,
 } from "@/components/forms"
+import { HolidayCalendarsDialog } from "@/components/monitoring/holiday-calendars-dialog"
+import { Button } from "@/components/ui/button"
 import { HoursFields } from "./hours-fields"
 import type { Hours } from "./hours-fields"
 import { RotationsField, bodyOf, draftsOf, incomplete } from "./rotation-fields"
@@ -66,6 +68,9 @@ export function TeamDialog({
     from: hhmm(team?.hours_from ?? null) || "08:00",
     to: hhmm(team?.hours_to ?? null) || "18:00",
   })
+  const [calendar, setCalendar] = useState(team?.holiday_calendar?.id ?? null)
+  const [managing, setManaging] = useState(false)
+  const calendars = useCalendars(team)
   const [offHours, setOffHours] = useState(team?.off_hours_alerts ?? "fallback")
   const [from, setFrom] = useState(team?.schedule_from ?? "danbyte")
   const [pdChannel, setPdChannel] = useState(
@@ -97,6 +102,7 @@ export function TeamDialog({
             hours_days: hours.days,
             hours_from: hours.days.length ? hours.from : null,
             hours_to: hours.days.length ? hours.to : null,
+            holiday_calendar_id: calendar,
             off_hours_alerts: offHours,
           }
       return api<OnCallTeam>(
@@ -127,190 +133,247 @@ export function TeamDialog({
     tried && missing[field] ? text : undefined
 
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent size="2xl">
-        <DialogHeader>
-          <DialogTitle>
-            {team ? `Edit ${team.name}` : "New on-call team"}
-          </DialogTitle>
-          <DialogDescription>
-            {elsewhere
-              ? "PagerDuty alerts who is on call. Danbyte only shows the schedule."
-              : "A handover stays at the same local time when the clocks change."}
-          </DialogDescription>
-        </DialogHeader>
-        <form
-          className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4"
-          onSubmit={(e) => {
-            e.preventDefault()
-            setTried(true)
-            if (Object.values(missing).some(Boolean) || save.isPending) return
-            save.mutate()
-          }}
-        >
-          <div className="grid gap-4 sm:grid-cols-2">
-            <FormText
-              label="Name"
-              required
-              value={name}
-              onChange={setName}
-              placeholder="Network"
-              error={fieldErrors.name || need("name", "Fill in a name.")}
-            />
-            <FormColor
-              label="Color"
-              value={color}
-              onChange={setColor}
-              allowEmpty={false}
-              error={fieldErrors.color}
-            />
-          </div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <WhoField
-              label="If nobody is on call"
-              required
-              held={team?.fallback}
-              value={fallback}
-              onChange={setFallback}
-              placeholder="Pick a contact"
-              hint="Whom to contact when a shift is empty."
-              error={
-                fieldErrors.fallback_id || need("fallback", "Pick a contact.")
-              }
-            />
-            <FormCombobox
-              label="Time zone"
-              required
-              value={zone}
-              onChange={setZone}
-              options={zones}
-              error={fieldErrors.time_zone || need("zone", "Pick a time zone.")}
-            />
-          </div>
-          {(pagerDuty.channels.length > 0 || elsewhere) && (
+    <>
+      <Dialog open onOpenChange={(o) => !o && onClose()}>
+        <DialogContent size="2xl">
+          <DialogHeader>
+            <DialogTitle>
+              {team ? `Edit ${team.name}` : "New on-call team"}
+            </DialogTitle>
+            <DialogDescription>
+              {elsewhere
+                ? "PagerDuty alerts who is on call. Danbyte only shows the schedule."
+                : "A handover stays at the same local time when the clocks change."}
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4"
+            onSubmit={(e) => {
+              e.preventDefault()
+              setTried(true)
+              if (Object.values(missing).some(Boolean) || save.isPending) return
+              save.mutate()
+            }}
+          >
             <div className="grid gap-4 sm:grid-cols-2">
-              <FormSelect
-                label="Schedule kept in"
-                value={from}
-                onChange={(v) =>
-                  setFrom(v === "pagerduty" ? "pagerduty" : "danbyte")
-                }
-                options={[
-                  { value: "danbyte", label: "Danbyte" },
-                  { value: "pagerduty", label: "PagerDuty" },
-                ]}
-                info="PagerDuty then alerts who is on call and decides who is next. Danbyte shows the schedule and doesn't change it."
-                error={elsewhere ? undefined : fieldErrors.pagerduty_schedule}
+              <FormText
+                label="Name"
+                required
+                value={name}
+                onChange={setName}
+                placeholder="Network"
+                error={fieldErrors.name || need("name", "Fill in a name.")}
               />
-              {elsewhere && pagerDuty.channels.length > 1 && (
-                <FormCombobox
-                  label="PagerDuty channel"
-                  value={pagerDuty.channel}
-                  onChange={(v) => {
-                    setPdChannel(v)
-                    setPdSchedule(null)
-                  }}
-                  options={pagerDuty.channels.map((c) => ({
-                    value: c.id,
-                    label: c.name,
-                  }))}
-                />
-              )}
-              {elsewhere && (
-                <FormCombobox
-                  label="Schedule"
-                  required
-                  value={pdSchedule}
-                  onChange={setPdSchedule}
-                  options={pagerDuty.schedules}
-                  placeholder={
-                    pagerDuty.loading ? "Loading…" : "Pick a schedule"
-                  }
-                  searchPlaceholder="Search schedules…"
-                  emptyText="No schedules in PagerDuty."
-                  error={
-                    fieldErrors.pagerduty_schedule ||
-                    fieldErrors.pagerduty_channel_id ||
-                    pagerDuty.error ||
-                    need("schedule", "Pick a schedule.")
-                  }
-                />
-              )}
+              <FormColor
+                label="Color"
+                value={color}
+                onChange={setColor}
+                allowEmpty={false}
+                error={fieldErrors.color}
+              />
             </div>
-          )}
-          {!elsewhere && (
-            <>
-              <RotationsField
-                value={rotations}
-                onChange={setRotations}
-                zone={zone}
-                today={today}
-                tried={tried}
-                error={fieldErrors.rotations || fieldErrors.user_id}
+            <div className="grid gap-4 sm:grid-cols-2">
+              <WhoField
+                label="If nobody is on call"
+                required
+                held={team?.fallback}
+                value={fallback}
+                onChange={setFallback}
+                placeholder="Pick a contact"
+                hint="Whom to contact when a shift is empty."
+                error={
+                  fieldErrors.fallback_id || need("fallback", "Pick a contact.")
+                }
               />
-              <div className="border-t border-border pt-4">
-                <HoursFields
-                  label="Only on call at certain hours"
-                  value={hours}
-                  onChange={setHours}
-                  errors={{
-                    days: fieldErrors.hours_days,
-                    from: fieldErrors.hours_from,
-                    to: fieldErrors.hours_to,
-                  }}
-                >
-                  <FormSelect
-                    label="Alerts at other times"
-                    hint="For channels that mail this team."
-                    value={offHours}
-                    onChange={(v) =>
-                      setOffHours(v === "wait" ? "wait" : "fallback")
-                    }
-                    options={[
-                      {
-                        value: "fallback",
-                        label: "Go to the fallback contact",
-                      },
-                      { value: "wait", label: "Wait until the hours begin" },
-                    ]}
-                    error={fieldErrors.off_hours_alerts}
-                  />
-                </HoursFields>
-              </div>
-              <div className="grid gap-4 border-t border-border pt-4 sm:grid-cols-2">
+              <FormCombobox
+                label="Time zone"
+                required
+                value={zone}
+                onChange={setZone}
+                options={zones}
+                error={
+                  fieldErrors.time_zone || need("zone", "Pick a time zone.")
+                }
+              />
+            </div>
+            {(pagerDuty.channels.length > 0 || elsewhere) && (
+              <div className="grid gap-4 sm:grid-cols-2">
                 <FormSelect
-                  label="If nobody acknowledges an alert"
-                  value={String(passOn)}
-                  onChange={(v) => v && setPassOn(Number(v))}
-                  options={passOnOptions(passOn)}
-                  info="For channels that mail this team. The alert goes to the second person, and after the same time to the fallback contact."
-                  error={fieldErrors.pass_on_minutes}
+                  label="Schedule kept in"
+                  value={from}
+                  onChange={(v) =>
+                    setFrom(v === "pagerduty" ? "pagerduty" : "danbyte")
+                  }
+                  options={[
+                    { value: "danbyte", label: "Danbyte" },
+                    { value: "pagerduty", label: "PagerDuty" },
+                  ]}
+                  info="PagerDuty then alerts who is on call and decides who is next. Danbyte shows the schedule and doesn't change it."
+                  error={elsewhere ? undefined : fieldErrors.pagerduty_schedule}
                 />
-                {passOn > 0 && (
-                  <WhoField
-                    label="Second person"
-                    held={team?.second}
-                    value={second}
-                    onChange={setSecond}
-                    placeholder="Next in the rotation"
-                    error={fieldErrors.second_id}
+                {elsewhere && pagerDuty.channels.length > 1 && (
+                  <FormCombobox
+                    label="PagerDuty channel"
+                    value={pagerDuty.channel}
+                    onChange={(v) => {
+                      setPdChannel(v)
+                      setPdSchedule(null)
+                    }}
+                    options={pagerDuty.channels.map((c) => ({
+                      value: c.id,
+                      label: c.name,
+                    }))}
+                  />
+                )}
+                {elsewhere && (
+                  <FormCombobox
+                    label="Schedule"
+                    required
+                    value={pdSchedule}
+                    onChange={setPdSchedule}
+                    options={pagerDuty.schedules}
+                    placeholder={
+                      pagerDuty.loading ? "Loading…" : "Pick a schedule"
+                    }
+                    searchPlaceholder="Search schedules…"
+                    emptyText="No schedules in PagerDuty."
+                    error={
+                      fieldErrors.pagerduty_schedule ||
+                      fieldErrors.pagerduty_channel_id ||
+                      pagerDuty.error ||
+                      need("schedule", "Pick a schedule.")
+                    }
                   />
                 )}
               </div>
-            </>
-          )}
-          <FormFooter
-            writes={
-              team ? "PATCH /api/oncall/teams/{}/" : "POST /api/oncall/teams/"
-            }
-            onCancel={onClose}
-            submitting={save.isPending}
-            submitLabel="Save team"
-          />
-        </form>
-      </DialogContent>
-    </Dialog>
+            )}
+            {!elsewhere && (
+              <>
+                <RotationsField
+                  value={rotations}
+                  onChange={setRotations}
+                  zone={zone}
+                  holidays={!!calendar}
+                  today={today}
+                  tried={tried}
+                  error={fieldErrors.rotations || fieldErrors.user_id}
+                />
+                <div className="grid gap-4 border-t border-border pt-4">
+                  {(calendars.mayView || calendar) && (
+                    <div className="grid items-end gap-x-4 gap-y-2 sm:grid-cols-2">
+                      <FormCombobox
+                        label="Public holidays"
+                        value={calendar}
+                        onChange={setCalendar}
+                        options={calendars.options}
+                        noneLabel="None"
+                        placeholder="Pick a calendar"
+                        emptyText="No holiday calendars yet."
+                        info="With a calendar, you choose for the hours below and those of each rotation whether they hold on public holidays."
+                        error={fieldErrors.holiday_calendar_id}
+                      />
+                      {calendars.mayView && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          className="justify-self-start"
+                          onClick={() => setManaging(true)}
+                        >
+                          {calendars.mayAdd
+                            ? "Edit calendars"
+                            : "Show calendars"}
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  <HoursFields
+                    label="Only on call at certain hours"
+                    value={hours}
+                    onChange={setHours}
+                    holidays={!!calendar}
+                    errors={{
+                      days: fieldErrors.hours_days,
+                      from: fieldErrors.hours_from,
+                      to: fieldErrors.hours_to,
+                    }}
+                  >
+                    <FormSelect
+                      label="Alerts at other times"
+                      hint="For channels that mail this team."
+                      value={offHours}
+                      onChange={(v) =>
+                        setOffHours(v === "wait" ? "wait" : "fallback")
+                      }
+                      options={[
+                        {
+                          value: "fallback",
+                          label: "Go to the fallback contact",
+                        },
+                        { value: "wait", label: "Wait until the hours begin" },
+                      ]}
+                      error={fieldErrors.off_hours_alerts}
+                    />
+                  </HoursFields>
+                </div>
+                <div className="grid gap-4 border-t border-border pt-4 sm:grid-cols-2">
+                  <FormSelect
+                    label="If nobody acknowledges an alert"
+                    value={String(passOn)}
+                    onChange={(v) => v && setPassOn(Number(v))}
+                    options={passOnOptions(passOn)}
+                    info="For channels that mail this team. The alert goes to the second person, and after the same time to the fallback contact."
+                    error={fieldErrors.pass_on_minutes}
+                  />
+                  {passOn > 0 && (
+                    <WhoField
+                      label="Second person"
+                      held={team?.second}
+                      value={second}
+                      onChange={setSecond}
+                      placeholder="Next in the rotation"
+                      error={fieldErrors.second_id}
+                    />
+                  )}
+                </div>
+              </>
+            )}
+            <FormFooter
+              writes={
+                team ? "PATCH /api/oncall/teams/{}/" : "POST /api/oncall/teams/"
+              }
+              onCancel={onClose}
+              submitting={save.isPending}
+              submitLabel="Save team"
+            />
+          </form>
+        </DialogContent>
+      </Dialog>
+      {/* Beside the form, so that saving a calendar doesn't save the team. */}
+      <HolidayCalendarsDialog open={managing} onOpenChange={setManaging} />
+    </>
   )
+}
+
+/** The holiday calendars to pick from, with the one the team has. */
+function useCalendars(team: OnCallTeam | null) {
+  const { canDo } = useMe()
+  const mayView = canDo("holidaycalendar", "view")
+  const q = useQuery({
+    queryKey: ["holiday-calendars"],
+    queryFn: () =>
+      api<Paginated<HolidayCalendar>>(
+        "/api/monitoring/holiday-calendars/?page_size=200"
+      ),
+    enabled: mayView,
+  })
+  const held = team?.holiday_calendar
+  const options = (q.data?.results ?? []).map((c) => ({
+    value: c.id,
+    label: c.name,
+  }))
+  if (held && !options.some((o) => o.value === held.id))
+    options.unshift({ value: held.id, label: held.name })
+  return { options, mayView, mayAdd: canDo("holidaycalendar", "add") }
 }
 
 /** The PagerDuty channels that can read a schedule, and the schedules of the

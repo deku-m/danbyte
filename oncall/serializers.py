@@ -18,7 +18,7 @@ from api.serializers import (
 )
 from audit.bulk import log_field_change
 from core.timezones import resolve_timezone
-from monitoring.models import NotificationChannel
+from monitoring.models import HolidayCalendar, NotificationChannel
 
 from .engine import schedule
 from .models import OnCallAbsence, OnCallMember, OnCallRotation, OnCallShift, OnCallTeam
@@ -72,8 +72,9 @@ class RotationSerializer(serializers.Serializer):
     starts_on = serializers.DateField(help_text="The day the first turn starts.")
     handover_at = serializers.TimeField(help_text="In the team's time zone.")
     hours_days = serializers.ListField(
-        child=serializers.IntegerField(min_value=0, max_value=6), required=False, default=list,
-        help_text="Weekdays it is on, 0 (Mon) to 6 (Sun). Empty is always.")
+        child=serializers.IntegerField(min_value=0, max_value=7), required=False, default=list,
+        help_text="Weekdays it is on, 0 (Mon) to 6 (Sun), and 7 for public holidays. Empty is "
+                  "always.")
     hours_from = serializers.TimeField(required=False, allow_null=True, default=None)
     hours_to = serializers.TimeField(required=False, allow_null=True, default=None)
 
@@ -143,7 +144,7 @@ class PreviewSerializer(serializers.Serializer):
         return _zone(value)
 
 
-_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "holidays")
 
 
 def _summary(team) -> str:
@@ -172,9 +173,14 @@ class OnCallTeamSerializer(NumIdModelSerializer):
     )
     rotations = RotationSerializer(many=True, required=False, max_length=10)
     hours_days = serializers.ListField(
-        child=serializers.IntegerField(min_value=0, max_value=6), required=False,
-        help_text="Weekdays with on-call hours, 0 (Mon) to 6 (Sun). Empty is day and night.",
+        child=serializers.IntegerField(min_value=0, max_value=7), required=False,
+        help_text="Weekdays with on-call hours, 0 (Mon) to 6 (Sun), and 7 for public "
+                  "holidays. Empty is day and night.",
     )
+    holiday_calendar = serializers.SerializerMethodField()
+    holiday_calendar_id = TenantScopedPrimaryKeyRelatedField(
+        source="holiday_calendar", queryset=HolidayCalendar.objects.all(), write_only=True,
+        required=False, allow_null=True, help_text="Its days are holidays, not weekdays.")
 
     schedule_from = serializers.SerializerMethodField(
         help_text="Where the schedule is kept: danbyte or pagerduty.")
@@ -189,7 +195,8 @@ class OnCallTeamSerializer(NumIdModelSerializer):
         model = OnCallTeam
         fields = [
             "id", "name", "description", "color", "time_zone", "fallback", "fallback_id",
-            "rotations", "hours_days", "hours_from", "hours_to", "off_hours_alerts",
+            "rotations", "hours_days", "hours_from", "hours_to", "holiday_calendar",
+            "holiday_calendar_id", "off_hours_alerts",
             "pass_on_minutes", "second", "second_id",
             "schedule_from", "pagerduty_channel", "pagerduty_channel_id", "pagerduty_schedule",
             "pagerduty_schedule_name", "pagerduty_synced_at", "pagerduty_error",
@@ -205,6 +212,12 @@ class OnCallTeamSerializer(NumIdModelSerializer):
         "id": serializers.UUIDField(), "name": serializers.CharField()}, allow_null=True))
     def get_pagerduty_channel(self, obj):
         c = obj.pagerduty_channel
+        return {"id": str(c.pk), "name": c.name} if c else None
+
+    @extend_schema_field(inline_serializer("OnCallHolidayCalendar", {
+        "id": serializers.UUIDField(), "name": serializers.CharField()}, allow_null=True))
+    def get_holiday_calendar(self, obj):
+        c = obj.holiday_calendar
         return {"id": str(c.pk), "name": c.name} if c else None
 
     def validate_time_zone(self, value):

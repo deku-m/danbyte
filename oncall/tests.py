@@ -15,7 +15,7 @@ from audit.models import ChangeLogEntry
 from auth_api.models import ObjectPermission, UserProfile
 from core.models import Organization, Tenant
 from core.tenant_delete import force_delete_tenant
-from monitoring.models import MonitoringSettings
+from monitoring.models import HolidayCalendar, MonitoringSettings
 
 from .models import OnCallTeam, OnCallTurn
 from .planning import segments, with_plan
@@ -355,6 +355,30 @@ class PastTests(_Base):
         rows = segments(qs, self.now, self.now + timedelta(days=days))
         return [Contact.objects.filter(pk=s.contact).values_list("name", flat=True).first()
                 for s, _ in next(iter(rows.values()))]
+
+    def test_a_holiday_calendar(self):
+        """Taking a day out of it, or the calendar away, leaves the past."""
+        today = self.now.date()
+        cal = HolidayCalendar.objects.create(
+            tenant=self.tenant, name="NL",
+            dates=[{"date": (today + timedelta(days=n)).isoformat(), "name": "", "yearly": False}
+                   for n in range(-3, 4)])
+        team = self._team(hours_days=[7], hours_from="00:00", hours_to="00:00",
+                          time_zone="UTC", holiday_calendar_id=str(cal.pk))
+        self.assertEqual(team["holiday_calendar"], {"id": str(cal.pk), "name": "NL"})
+        self.assertEqual(self._current()["teams"][0]["state"], "on")
+        begin = self.now - timedelta(hours=30)
+        OnCallTeam.objects.update(recorded_until=begin)
+        cal.dates = []
+        cal.save()
+        self.assertEqual(self._current()["teams"][0]["state"], "off")
+        self.assertEqual(OnCallTurn.objects.exclude(contact=None).count(), 1)
+        cal.delete()
+        self.assertIsNone(OnCallTeam.objects.get().holiday_calendar)
+        theirs = HolidayCalendar.objects.create(tenant=self.other, name="DK")
+        r = self.client.patch(f"{TEAMS}{team['id']}/", {"holiday_calendar_id": str(theirs.pk)},
+                              format="json")
+        self.assertEqual(r.status_code, 400)
 
     def test_a_new_rotation_does_not_rewrite_the_past(self):
         team = self._team()

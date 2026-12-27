@@ -30,6 +30,18 @@ With **Only on call at certain hours** nobody is on call at other times, and tha
 the start is on the next day, so *18:00 to 08:00* is a night. A night belongs to the day it begins. A shift you plan by hand
 counts outside the hours too.
 
+### Public holidays {#holidays}
+
+Pick a calendar under **Public holidays** and a day in it no longer counts as the weekday it falls on. **Holidays** is then one of the days to choose
+for the on-call hours, and for those of each [rotation](#rotations):
+
+- With *Mon* to *Fri* nobody is on call on a holiday, until you also choose *Holidays*.
+- A rotation on *Sat*, *Sun* and *Holidays* takes the holidays over from the one for the week. Put it above the other one.
+- With all seven weekdays the holidays are included. A team that is always on call stays so.
+
+**Edit calendars** opens the holiday calendars. They are the ones that [SLAs](../features/sla.md) use, so you fill in a holiday once. Changing a
+calendar changes the days to come, not who was on call before.
+
 ### Several rotations {#rotations}
 
 A team can have more than one rotation, such as one for the day and one for the night, or one for the weekend.
@@ -188,6 +200,7 @@ deletes its past too.
 | Change teams and rotations | *add*, *change* or *delete* on on-call teams |
 | Plan shifts | *add*, *change* or *delete* on on-call shifts |
 | Pick a schedule of PagerDuty | *change* on on-call teams and *view* on notification channels |
+| Pick a calendar with public holidays | *change* on on-call teams and *view* on holiday calendars |
 | Plan time away | the same on on-call time away, and *view* to see it |
 
 Who is on call for a team can be seen by everybody who sees the team, with phone number and email. Site roles don't have these permissions,

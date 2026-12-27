@@ -529,7 +529,8 @@ function Teams({
 function hoursText(
   h: Pick<OnCallTeam, "hours_days" | "hours_from" | "hours_to">
 ) {
-  const d = h.hours_days
+  const d = h.hours_days.filter((i) => i < 7)
+  const holidays = d.length < h.hours_days.length && d.length < 7
   const row = d.length > 2 && d[d.length - 1] - d[0] === d.length - 1
   const days =
     d.length === 7
@@ -537,7 +538,8 @@ function hoursText(
       : row
         ? `${WEEKDAYS[d[0]]} to ${WEEKDAYS[d[d.length - 1]]}`
         : d.map((i) => WEEKDAYS[i]).join(", ")
-  return `${days} ${hhmm(h.hours_from)} to ${hhmm(h.hours_to)}`
+  const all = [days, holidays && "holidays"].filter(Boolean).join(" and ")
+  return `${all} ${hhmm(h.hours_from)} to ${hhmm(h.hours_to)}`
 }
 
 function Rotation({ team: t }: { team: OnCallTeam }) {

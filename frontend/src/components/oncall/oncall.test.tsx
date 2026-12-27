@@ -351,6 +351,36 @@ describe("a new team", () => {
     ])
   })
 
+  it("can have other hours on public holidays", async () => {
+    me.permissions = { oncallteam: ["view"], holidaycalendar: ["view"] }
+    const answer = apiMock.getMockImplementation()!
+    apiMock.mockImplementation(async (path, init) =>
+      path.startsWith("/api/monitoring/holiday-calendars/")
+        ? { count: 1, next: null, results: [{ id: "nl", name: "NL" }] }
+        : answer(path, init)
+    )
+    const onClose = vi.fn()
+    show(<TeamDialog team={null} onClose={onClose} />)
+    fireEvent.change(await screen.findByLabelText(/^Name/), {
+      target: { value: "Network" },
+    })
+    await pick(/If nobody is on call/, "NOC desk")
+    fireEvent.click(screen.getByLabelText("Only on call at certain hours"))
+    expect(screen.queryByLabelText("Holidays")).toBeNull()
+    await screen.findByRole("combobox", { name: /Public holidays/ })
+    await pick(/Public holidays/, "NL")
+    fireEvent.click(await screen.findByLabelText("Holidays"))
+    fireEvent.click(screen.getByRole("button", { name: "Save team" }))
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+    const [, init] = apiMock.mock.calls.find(
+      ([p]) => p === "/api/oncall/teams/"
+    )!
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      holiday_calendar_id: "nl",
+      hours_days: [0, 1, 2, 3, 4, 7],
+    })
+  })
+
   it("can have its schedule in PagerDuty", async () => {
     me.permissions = { oncallteam: ["view"], notificationchannel: ["view"] }
     const answer = apiMock.getMockImplementation()!

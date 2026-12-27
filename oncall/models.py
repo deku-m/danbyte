@@ -41,10 +41,16 @@ class OnCallTeam(TimestampedModel):
     # On call only at these hours; no days is day and night. An end at or
     # before the start is on the next day.
     hours_days = models.JSONField(
-        default=list, blank=True, help_text="Weekdays with on-call hours, 0 (Mon) to 6 (Sun)."
+        default=list, blank=True, help_text="Weekdays with on-call hours, 0 (Mon) to 6 (Sun), and 7 for holidays."
     )
     hours_from = models.TimeField(null=True, blank=True)
     hours_to = models.TimeField(null=True, blank=True)
+    # A day in it is a holiday for the hours, not the weekday it falls on.
+    holiday_calendar = models.ForeignKey(
+        "monitoring.HolidayCalendar", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="oncall_teams", help_text="The public holidays of the team.",
+    )
+
     class OffHours(models.TextChoices):
         FALLBACK = "fallback", "Send them to the fallback"
         WAIT = "wait", "Wait until the hours begin"
@@ -108,7 +114,7 @@ class OnCallRotation(TimestampedModel):
     handover_at = models.TimeField(help_text="Local time in the team's time zone.")
     # As those of the team, and within them; no days is always.
     hours_days = models.JSONField(
-        default=list, blank=True, help_text="Weekdays it is on, 0 (Mon) to 6 (Sun).")
+        default=list, blank=True, help_text="Weekdays it is on, 0 (Mon) to 6 (Sun), and 7 for holidays.")
     hours_from = models.TimeField(null=True, blank=True)
     hours_to = models.TimeField(null=True, blank=True)
 

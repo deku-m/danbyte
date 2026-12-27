@@ -21,7 +21,7 @@ Times are compared in UTC. A handover is a wall-clock time in the team's zone:
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Hashable
+from collections.abc import Container, Hashable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -36,6 +36,9 @@ OFF = "off"
 AWAY, ACCOUNT = "away", "account"
 
 DAY = timedelta(days=1)
+
+#: The day of the week that a public holiday is.
+HOLIDAY = 7
 
 Id = Hashable
 
@@ -81,7 +84,8 @@ class Plan:
     zone: ZoneInfo
     #: The first one that is on at a time counts.
     rotations: tuple[Rotation, ...] = ()
-    #: Weekdays (0 is Monday) with hours; none is day and night.
+    #: Weekdays (0 is Monday, 7 a public holiday) with hours; none is day and
+    #: night, and all seven weekdays have the holidays in them.
     hours_days: frozenset[int] = frozenset()
     hours_from: time | None = None
     hours_to: time | None = None
@@ -90,6 +94,8 @@ class Plan:
     away: tuple[Away, ...] = ()
     #: Contacts whose account was deactivated or deleted.
     gone: frozenset[Id] = field(default_factory=frozenset)
+    #: The public holidays.
+    holidays: Container[date] = frozenset()
     #: Nothing is known from here on, which is not the same as nobody.
     until: datetime | None = None
 
@@ -140,10 +146,11 @@ def _hours(plan: Plan, of: Plan | Rotation, start: datetime, end: datetime) -> l
     if not of.hours_days or of.hours_from is None or of.hours_to is None:
         return [(start, end)]
     out = []
+    whole = of.hours_days.issuperset(range(7))
     day = start.astimezone(plan.zone).date() - DAY
     last = end.astimezone(plan.zone).date()
     while day <= last:
-        if day.weekday() in of.hours_days:
+        if whole or (HOLIDAY if day in plan.holidays else day.weekday()) in of.hours_days:
             until = day if of.hours_to > of.hours_from else day + DAY
             out.append((moment(day, of.hours_from, plan.zone),
                         moment(until, of.hours_to, plan.zone)))
