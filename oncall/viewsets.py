@@ -69,7 +69,7 @@ class OnCallTeamViewSet(TenantScopedViewSet):
                      .values_list("name", flat=True))
         if names:
             raise ValidationError({"detail": (
-                "Alerts are mailed to this team. Take it off these channels first: "
+                "Alerts go to this team. Take it off these channels first: "
                 f"{', '.join(names)}.")})
         super().perform_destroy(instance)
 

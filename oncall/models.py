@@ -305,3 +305,24 @@ class OnCallFeed(models.Model):
 
     def __str__(self) -> str:
         return f"{self.team} for {self.user}"
+
+
+class OnCallShiftPost(models.Model):
+    """That a chat channel was told of a shift change, so that it happens once."""
+
+    channel = models.ForeignKey(
+        "monitoring.NotificationChannel", on_delete=models.CASCADE, related_name="+"
+    )
+    team = models.ForeignKey(OnCallTeam, on_delete=models.CASCADE, related_name="+")
+    shift_at = models.DateTimeField()
+
+    class Meta:
+        verbose_name = "on-call shift message"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["channel", "team", "shift_at"], name="uniq_oncallshiftpost"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.team} at {self.shift_at}"

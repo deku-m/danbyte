@@ -21,7 +21,7 @@ Press **Notify me** on its page. You get a mail at your own address each time it
 | Type | You need |
 |---|---|
 | Slack, Discord | The URL of an incoming webhook |
-| Microsoft Teams | The URL of a workflow |
+| Microsoft Teams | The URL of a workflow, and optionally [on-call teams](on-call.md#teams) to mention |
 | PagerDuty | A routing key |
 | Telegram | A bot token and a chat ID |
 | Webhook | A URL. The alert is sent as JSON. `ip` is null for a [watched endpoint](certificates.md#watched-endpoints), and `target` names it |

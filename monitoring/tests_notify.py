@@ -521,10 +521,14 @@ class TeamsAdaptiveCardTests(Base):
         self.assertIn("127.0.0.1", card["body"][0]["text"])
         # The link is an action, not appended to the text like Slack does.
         self.assertNotIn("https://danbyte.test", card["body"][0]["text"])
+        # Acknowledging opens the alerts by their id (#245).
+        acknowledge, view = card["actions"]
+        self.assertEqual(acknowledge["title"], "Acknowledge")
+        self.assertIn("https://danbyte.test/alerts?ack_ids=", acknowledge["url"])
         self.assertEqual(
-            card["actions"],
-            [{"type": "Action.OpenUrl", "title": "View in Danbyte",
-              "url": "https://danbyte.test/alerts"}],
+            view,
+            {"type": "Action.OpenUrl", "title": "View in Danbyte",
+             "url": "https://danbyte.test/alerts"},
         )
 
     def test_alert_teams_card_omits_actions_without_base_url(self):
@@ -569,10 +573,14 @@ class TeamsAdaptiveCardTests(Base):
             card = self._card(post.call_args.kwargs["json"])
         self.assertIn("1 alerts", card["body"][0]["text"])
         self.assertNotIn("https://danbyte.test", card["body"][0]["text"])
+        # Acknowledging opens the alerts by their id (#245).
+        acknowledge, view = card["actions"]
+        self.assertEqual(acknowledge["title"], "Acknowledge")
+        self.assertIn("https://danbyte.test/alerts?ack_ids=", acknowledge["url"])
         self.assertEqual(
-            card["actions"],
-            [{"type": "Action.OpenUrl", "title": "View in Danbyte",
-              "url": "https://danbyte.test/alerts"}],
+            view,
+            {"type": "Action.OpenUrl", "title": "View in Danbyte",
+             "url": "https://danbyte.test/alerts"},
         )
 
     def test_group_slack_and_discord_payloads_unchanged(self):

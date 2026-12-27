@@ -1656,6 +1656,15 @@ Which emails you get about your own [on-call](../monitoring/on-call.md) shifts.
 
 More: [Emails about your shifts](../monitoring/on-call.md#shift-emails).
 
+### Microsoft Teams {#prefs-microsoft-teams}
+
+**Preferences → Profile → Microsoft Teams**  
+Level: you. Who: every user.
+
+| Setting | What it does | Default |
+|---|---|---|
+| **Address you sign in to Microsoft with** | Used to mention you in Teams when you are [on call](../monitoring/on-call.md#teams). | Your email address |
+
 ### Navigation {#prefs-navigation}
 
 **Preferences → Menu → Navigation**  

@@ -11,12 +11,16 @@ import { MultiCombobox } from "@/components/ui/multi-combobox"
 
 type Team = NotificationChannel["oncall_teams"][number]
 
-/** The on-call teams whose person on call gets a channel's mails. */
+/** The on-call teams whose person on call gets a channel's mails, or is
+ * mentioned in it. */
 export function OnCallTeamsField({
   value,
+  mention = false,
   onChange,
 }: {
   value: Team[]
+  /** They are mentioned in a chat instead of mailed. */
+  mention?: boolean
   onChange: (teams: Team[]) => void
 }) {
   const { canDo } = useMe()
@@ -32,7 +36,11 @@ export function OnCallTeamsField({
   return (
     <Field
       label="On-call teams"
-      hint="Whoever is on call gets the mails. When nobody is, the fallback contact of the team does."
+      hint={
+        mention
+          ? "Whoever is on call is mentioned. When nobody is, the fallback contact of the team is."
+          : "Whoever is on call gets the mails. When nobody is, the fallback contact of the team does."
+      }
     >
       <div className="grid gap-2">
         {canView && (

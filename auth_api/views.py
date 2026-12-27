@@ -397,6 +397,15 @@ def me_prefs(request):
                      + ", ".join(sorted(allowed))},
                     status=400,
                 )
+        if body.get("teams_address"):
+            from django.core.exceptions import ValidationError
+            from django.core.validators import validate_email
+
+            try:
+                validate_email(body["teams_address"])
+            except ValidationError:
+                return JsonResponse(
+                    {"error": "The Microsoft address must look like an email address."}, status=400)
         # Only on or off (None = the tenant's); the client hides a panel by it.
         for key in ("show_filters", "float_filters"):
             if body.get(key) is not None and not isinstance(body[key], bool):

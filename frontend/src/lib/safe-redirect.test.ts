@@ -18,6 +18,7 @@ describe("safeRedirect", () => {
     ])
       expect(safeRedirect(bad)).toBe("/")
     expect(safeRedirect(undefined)).toBe("/")
+    expect(safeRedirect("/\t/evil.example")).toBe("/")
   })
 })
 

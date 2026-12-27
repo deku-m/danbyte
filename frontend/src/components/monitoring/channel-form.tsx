@@ -98,6 +98,9 @@ export function ChannelForm({
     Array.isArray(cfg.recipients) ? (cfg.recipients as string[]).join("\n") : ""
   )
   const [teams, setTeams] = useState(channel?.oncall_teams ?? [])
+  const [shiftChanges, setShiftChanges] = useState(
+    channel?.oncall_shift_changes ?? false
+  )
   const [sendStatusChanges, setSendStatusChanges] = useState(
     channel?.send_status_changes ?? false
   )
@@ -145,8 +148,11 @@ export function ChannelForm({
         min_severity: minSeverity,
         on_statuses: statuses,
         config: buildConfig(),
-        ...(kind === "email"
+        ...(kind === "email" || kind === "teams"
           ? { oncall_team_ids: teams.map((t) => t.id) }
+          : {}),
+        ...(kind === "teams"
+          ? { oncall_shift_changes: shiftChanges && teams.length > 0 }
           : {}),
         // Omitted unless typed, so an edit keeps the stored token.
         ...(kind === "telegram" && botToken.trim()
@@ -238,6 +244,19 @@ export function ChannelForm({
                         : "HTTP endpoint to POST the alert JSON to"
                 }
               />
+            )}
+
+            {kind === "teams" && (
+              <>
+                <OnCallTeamsField mention value={teams} onChange={setTeams} />
+                {teams.length > 0 && (
+                  <FormCheckbox
+                    label="Post when the shift changes"
+                    checked={shiftChanges}
+                    onChange={setShiftChanges}
+                  />
+                )}
+              </>
             )}
 
             {kind === "pagerduty" && (

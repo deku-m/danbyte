@@ -2463,6 +2463,17 @@
       "docs": "monitoring/on-call/#shift-emails"
     },
     {
+      "key": "prefs.microsoft-teams",
+      "label": "Microsoft Teams",
+      "description": "The address to mention you by in Teams",
+      "page": "preferences",
+      "tab": "profile",
+      "keywords": ["teams", "microsoft", "mention", "on-call"],
+      "fields": ["Address you sign in to Microsoft with"],
+      "scopes": ["user"],
+      "docs": "monitoring/on-call/#teams"
+    },
+    {
       "key": "prefs.sidebar",
       "label": "Sidebar",
       "description": "Hide and reorder menu sections and pages",

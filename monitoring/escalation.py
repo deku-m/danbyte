@@ -82,6 +82,12 @@ def run_alert_maintenance(now=None) -> dict:
         pass_on(now)
     except Exception:  # noqa: BLE001 - never sinks the rest of the sweep
         log.exception("mailing the alerts of on-call teams failed")
+    try:
+        from oncall.teams_app import post_shift_changes
+
+        post_shift_changes(now)
+    except Exception:  # noqa: BLE001 - never sinks the rest of the sweep
+        log.exception("telling channels of shift changes failed")
     firing = list(
         leave_out(Alert.objects.filter(status=AlertStatus.FIRING)).select_related(
             "target_ip", "template", "watched_endpoint"

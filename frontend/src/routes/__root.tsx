@@ -50,6 +50,7 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster } from "@/components/ui/sonner"
 import { Loading } from "@/components/loading"
 import { Fragment, useEffect, useState } from "react"
+import { hereUrl } from "@/lib/return-url"
 import { useMe } from "@/lib/use-me"
 import { useLoadStatusLabels } from "@/components/monitoring/status-palette"
 import { pageTitle, setTitleSuffix } from "@/lib/page-title"
@@ -255,7 +256,10 @@ function AppLayout() {
     if (!isLoading && !me.is_authenticated && !isPublic) {
       navigate({
         to: "/login",
-        search: { redirect: pathname },
+        // With what a link in a mail or a chat says after the page.
+        search: {
+          redirect: `${hereUrl() ?? pathname}${window.location.hash}`,
+        },
         replace: true,
       })
     }

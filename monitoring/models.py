@@ -1620,11 +1620,15 @@ class NotificationChannel(TimestampedModel):
         related_name="notification_channels",
         help_text="Only notify for IPs assigned to this device; blank = all.",
     )
-    # Email only: whoever is on call for these teams gets the mails too
-    # (oncall.alerting).
+    # Email: whoever is on call for these teams gets the mails too
+    # (oncall.alerting). Microsoft Teams: they are mentioned (oncall.teams_app).
     oncall_teams = models.ManyToManyField(
         "oncall.OnCallTeam", blank=True, related_name="notification_channels",
-        help_text="Also mail whoever is on call for these teams.",
+        help_text="Also mail, or mention, whoever is on call for these teams.",
+    )
+    oncall_shift_changes = models.BooleanField(
+        default=False,
+        help_text="Microsoft Teams: also say when somebody else comes on call.",
     )
     # Auto-created by the per-prefix/IP "Notify me" shortcut - one shared channel
     # per scope, hidden from the manual channel list and cleaned up when its last

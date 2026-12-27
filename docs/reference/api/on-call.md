@@ -93,3 +93,6 @@ call. Time away takes `contact_id`, `cover_id`, `starts_at` and `ends_at`. Neith
 
 Set `oncall_team_ids` on a [channel](monitoring.md#channels) of kind `email`. It replaces the teams that were there. The channel answers with
 `oncall_teams`. With a team, `config.recipients` may be empty.
+
+A channel of kind `teams` takes `oncall_team_ids` too, and mentions who is on call. With `oncall_shift_changes` it also says when somebody else
+comes on call.

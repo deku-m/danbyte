@@ -16,6 +16,7 @@ import {
   FormColor,
   FormCombobox,
   FormSelect,
+  FormText,
 } from "@/components/forms"
 import { Button } from "@/components/ui/button"
 import { TwoFactorSection } from "@/components/two-factor-section"
@@ -82,6 +83,7 @@ function PreferencesPage() {
                   <WorkingHoursCard />
                   <TaskEmailsCard />
                   <OnCallEmailsCard />
+                  <TeamsCard />
                 </SettingsGrid>
               ),
             },
@@ -524,6 +526,27 @@ function OnCallEmailsCard() {
         label="When my shift is over"
         checked={on("notify_oncall_end")}
         onChange={(v) => d.set("notify_oncall_end", v)}
+      />
+    </SettingsCard>
+  )
+}
+
+/** Where a mention of them in Microsoft Teams goes. */
+function TeamsCard() {
+  const d = usePrefDraft()
+  return (
+    <SettingsCard
+      title="Microsoft Teams"
+      onSave={d.save}
+      dirty={d.dirty}
+      saving={d.saving}
+    >
+      <FormText
+        label="Address you sign in to Microsoft with"
+        type="email"
+        value={String(d.get("teams_address") ?? "")}
+        onChange={(v) => d.set("teams_address", v.trim())}
+        hint="Used to mention you when you are on call. Empty uses your email address."
       />
     </SettingsCard>
   )

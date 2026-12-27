@@ -63,6 +63,7 @@ const channel = (over: Partial<NotificationChannel>): NotificationChannel => ({
   url_set: false,
   routing_key_set: false,
   oncall_teams: [],
+  oncall_shift_changes: false,
   auto_created: false,
   created_at: "",
   updated_at: "",

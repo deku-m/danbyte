@@ -21,6 +21,7 @@ import { SegmentedTabs } from "@/components/segmented-tabs"
 import { DataTable } from "@/components/data-table"
 import { FacetGroup, FilterRail } from "@/components/filter-rail"
 import { ListPageShell } from "@/components/list-page-shell"
+import { AcknowledgeDialog } from "@/components/monitoring/acknowledge-dialog"
 import { buildAlertColumns } from "@/components/columns/alert-columns"
 import { AlertRulesList } from "@/components/monitoring/alert-rules"
 import { PortRulesList } from "@/components/monitoring/port-rules"
@@ -44,6 +45,8 @@ interface AlertsSearch {
   explained?: boolean
   /** Root causes tab: open (default) or resolved. */
   rc?: "resolved"
+  /** Alerts to acknowledge, from the button in a Teams message. */
+  ack_ids?: string
 }
 
 export const Route = createFileRoute("/alerts")({
@@ -67,6 +70,7 @@ export const Route = createFileRoute("/alerts")({
     explained:
       s.explained === true || s.explained === "true" ? true : undefined,
     rc: s.rc === "resolved" ? "resolved" : undefined,
+    ack_ids: typeof s.ack_ids === "string" ? s.ack_ids : undefined,
   }),
 })
 
@@ -84,6 +88,7 @@ function AlertsPage() {
     kind,
     explained,
     rc,
+    ack_ids,
   } = Route.useSearch()
   const nav = useNavigate()
   const go = (next: Partial<AlertsSearch>) =>
@@ -302,6 +307,18 @@ function AlertsPage() {
             flexColumn="check"
           />
         </ListPageShell>
+      )}
+      {ack_ids && (
+        <AcknowledgeDialog
+          ids={ack_ids}
+          onClose={() =>
+            void nav({
+              to: "/alerts",
+              search: (prev) => ({ ...prev, ack_ids: undefined }) as never,
+              replace: true,
+            })
+          }
+        />
       )}
     </div>
   )

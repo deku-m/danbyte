@@ -104,7 +104,7 @@ function LoginPage() {
   const go = useCallback(() => {
     const to = safeRedirect(redirect)
     if (isServerPath(to)) window.location.assign(to)
-    else nav({ to, replace: true })
+    else nav({ href: to, replace: true })
   }, [nav, redirect])
 
   useEffect(() => {

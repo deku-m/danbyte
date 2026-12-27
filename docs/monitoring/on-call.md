@@ -95,6 +95,19 @@ Names of people on call are shown to users who may view on-call teams. Alerts th
 A contact whose account was deactivated gets no mail. Pick another fallback contact when that happens to yours. A team that a channel mails
 can't be deleted: take it off the channel first.
 
+## Microsoft Teams {#teams}
+
+A [Microsoft Teams channel](notifications.md#add-a-channel) can have **On-call teams** too. Each alert there then mentions who is on call, or the
+fallback contact when nobody is, so that they get a notification of Teams. Nobody is mentioned when an alert is resolved, or outside the hours of a
+team that lets its alerts wait. The message itself is always posted.
+
+- **Acknowledge** in the message opens Danbyte. You sign in, see the alerts and confirm. Everybody in the channel can press it; the alert says who
+  did. It is there for up to 40 alerts at once, and needs the [address of Danbyte](../features/email.md#address-of-danbyte).
+- **Post when the shift changes** says in the channel who came on call and until when.
+
+Teams finds somebody by the address they sign in to Microsoft with. Danbyte uses their email address. When yours is another one, fill it in under
+**Preferences → Profile → Microsoft Teams**. Somebody who isn't a member of the team in Microsoft Teams can't be mentioned.
+
 ## Emails about your shifts {#shift-emails}
 
 A user of Danbyte gets an email the day before their shift, when it begins and when it is over. The email at the beginning lists the open

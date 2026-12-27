@@ -13453,9 +13453,11 @@ export interface NotificationChannel {
   bot_token_set: boolean
   url_set: boolean
   routing_key_set: boolean
-  /** Email only: whoever is on call for these gets the mails too. Written as
-   *  `oncall_team_ids`. */
+  /** Email and Teams: whoever is on call for these gets the mails too, or is
+   *  mentioned. Written as `oncall_team_ids`. */
   oncall_teams: { id: string; name: string; color: string }[]
+  /** Teams only: also say when somebody else comes on call. */
+  oncall_shift_changes: boolean
   auto_created: boolean
   created_at: string
   updated_at: string

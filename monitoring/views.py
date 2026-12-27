@@ -1818,6 +1818,9 @@ def check_run_view(request, run_id):
         OpenApiParameter(name="template", type=OpenApiTypes.UUID,
                          location=OpenApiParameter.QUERY,
                          description="Alerts of this check template."),
+        OpenApiParameter(name="ids", type=OpenApiTypes.STR, location=OpenApiParameter.QUERY,
+                         description="Only these alerts, by id, with a comma between them. "
+                         "Not limited to your working site."),
         OpenApiParameter(name="root_cause", type=OpenApiTypes.UUID,
                          location=OpenApiParameter.QUERY,
                          description="Alerts a root-cause incident explains."),
@@ -1836,7 +1839,16 @@ def alerts_view(request):
     if tenant is None:
         return Response({"counts": {}, "results": []})
 
-    base = _at_working_site(request, _alert_base(request, tenant))
+    base = _alert_base(request, tenant)
+    # Named ones are meant, wherever they are.
+    ids = request.query_params.get("ids")
+    if ids is not None:
+        try:
+            base = base.filter(pk__in=[uuid.UUID(x) for x in ids.split(",") if x][:200])
+        except ValueError:
+            raise ValidationError({"ids": ["Not a list of ids."]}) from None
+    else:
+        base = _at_working_site(request, base)
     counts = {
         "firing": base.filter(status="firing").count(),
         "resolved": base.filter(status="resolved").count(),

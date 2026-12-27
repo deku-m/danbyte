@@ -109,6 +109,10 @@ DEFAULTS: dict[str, Any] = {
     "notify_oncall_start":  True,  # When it begins, with the open alerts.
     "notify_oncall_end":    True,  # When it is over.
 
+    # The address they sign in to Microsoft with, for a mention in Teams.
+    # Empty = their email address.
+    "teams_address":  "",
+
     # ─── IPAM defaults (set by admin, used as initial values on create) ──
     "default_ip_status_id": None,   # Status.id or None - picks tenant's is_default
     "default_ip_role_id":   None,   # IPRole.id or None - no role on create

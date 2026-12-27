@@ -1599,7 +1599,8 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
     oncall_team_ids = TenantScopedPrimaryKeyRelatedField(
         source="oncall_teams", queryset=OnCallTeam.objects.all(), many=True, write_only=True,
         required=False,
-        help_text="Email only: also mail whoever is on call for these teams.",
+        help_text="Email and Microsoft Teams: also mail, or mention, whoever is on call for "
+                  "these teams.",
     )
 
     class Meta:
@@ -1610,7 +1611,7 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
             "status_change_mode", "status_change_interval_minutes",
             "status_change_last_run", "match_prefix", "match_ip", "match_device",
             "bot_token", "bot_token_set", "url_set", "routing_key_set",
-            "oncall_teams", "oncall_team_ids",
+            "oncall_teams", "oncall_team_ids", "oncall_shift_changes",
             "auto_created", "created_at", "updated_at",
         ]
         read_only_fields = [
@@ -1733,23 +1734,28 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
         teams = attrs.get("oncall_teams")
         if teams is None and self.instance is not None:
             teams = list(self.instance.oncall_teams.all())
-        if kind != "email":
+        if kind not in ("email", "teams"):
             if attrs.get("oncall_teams"):
                 raise serializers.ValidationError(
-                    {"oncall_team_ids": "Only an email channel can mail who is on call."}
+                    {"oncall_team_ids": "Only an email or Microsoft Teams channel can reach who is on call."}
                 )
             if teams:
-                attrs["oncall_teams"] = []  # it was an email channel
-        elif not config.get("recipients") and not teams:
+                attrs["oncall_teams"] = []  # it was one
+        elif kind == "email" and not config.get("recipients") and not teams:
             raise serializers.ValidationError(
                 {"config": "email needs a 'recipients' list or an on-call team."}
             )
         no_address = [t.name for t in attrs.get("oncall_teams") or ()
                       if not t.fallback.email]
-        if no_address:
+        if no_address and kind == "email":
             raise serializers.ValidationError({"oncall_team_ids": (
                 "The fallback contact has no email address, so an alert could reach nobody: "
                 f"{', '.join(no_address)}.")})
+        if attrs.get("oncall_shift_changes") and kind != "teams":
+            raise serializers.ValidationError(
+                {"oncall_shift_changes": "Only for a Microsoft Teams channel."})
+        if kind != "teams":
+            attrs["oncall_shift_changes"] = False
         if kind == "pagerduty" and not self._has_secret(attrs, "routing_key"):
             raise serializers.ValidationError(
                 {"config": "pagerduty needs an Events v2 'routing_key'."}
