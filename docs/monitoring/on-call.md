@@ -100,6 +100,12 @@ fires and nobody acknowledged it. Other messages of the channel, such as a faile
 A reminder goes to who is on call at that moment. When the alert is resolved, everybody who was mailed about it hears so, also after a
 handover. The addresses on the channel itself always get everything.
 
+### Test it {#test}
+
+To see that alerts reach somebody, open the **Teams** tab and press **Send a test email** beside the team. Pick anybody of the team: a person in a rotation,
+the second person, the fallback contact or somebody with a planned shift. When an alert wouldn't reach them, Danbyte says why, such as an
+account without access to this tenant. **Send test** on a [channel](notifications.md#add-a-channel) mails whoever is on call now.
+
 ### When nobody acknowledges {#pass-on}
 
 An alert that nobody acknowledged goes to the next person after 15 minutes: first the **Second person** of the team, and 15 minutes later the
@@ -212,6 +218,7 @@ calendar as it is now.
 | To | You need |
 |---|---|
 | See the page, the report and the badge | *view* on on-call teams |
+| Send a test email to somebody of a team | *change* on on-call teams |
 | Change teams and rotations | *add*, *change* or *delete* on on-call teams |
 | Plan shifts | *add*, *change* or *delete* on on-call shifts |
 | Pick a schedule of PagerDuty | *change* on on-call teams and *view* on notification channels |

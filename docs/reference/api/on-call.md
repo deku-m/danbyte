@@ -17,6 +17,7 @@ The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/
 | `shifts/` | Shifts planned by hand. Filters `team`, `ends_after=<time>` |
 | `time-away/` | Time away. Filter `ends_after=<time>` |
 | `teams/<id>/calendar-link/` | Your own link to a team's calendar. `POST` makes one and answers once with its `path`, and with `mine` for only your shifts. `GET` says when it was made, `DELETE` ends it |
+| `teams/<id>/test-mail/` | `GET` lists whom alerts of the team can go to. `POST` with a `contact_id` mails one of them a test |
 | `GET calendar.ics?key=<key>` | Behind that link. Needs no sign-in |
 | `POST acknowledge/` | Behind the link in a mail. Takes its `token` instead of a sign-in, and acknowledges with `confirm: true` |
 | `GET pagerduty-schedules/?channel=<id>` | The schedules in PagerDuty (`id`, `name`), read with the API key of that channel |

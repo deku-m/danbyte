@@ -46,6 +46,7 @@ import { OnCallStrip } from "@/components/oncall/strip"
 import { WEEKDAYS } from "@/components/oncall/hours-fields"
 import { turnText } from "@/components/oncall/rotation-fields"
 import { TeamDialog } from "@/components/oncall/team-dialog"
+import { TestMailButton } from "@/components/oncall/test-mail"
 import { Reach, WhoAvatar } from "@/components/oncall/who"
 import {
   CalendarMonth,
@@ -513,7 +514,15 @@ function Teams({
             align: "right",
             cell: (t) => (
               <RowActions
-                extra={<CalendarLinkButton team={t} />}
+                extra={
+                  <>
+                    {canDo("oncallteam", "change") &&
+                      t.schedule_from === "danbyte" && (
+                        <TestMailButton team={t} />
+                      )}
+                    <CalendarLinkButton team={t} />
+                  </>
+                }
                 edits="PATCH /api/oncall/teams/{}/"
                 removes="DELETE /api/oncall/teams/{}/"
                 onEdit={

@@ -16,7 +16,7 @@ from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
-from api.contact_people import contact_for_pick
+from api.contact_people import contact_for_pick, display_name
 from api.models import Contact
 from api.params import uuid_param
 from api.serializers import ContactMiniSerializer
@@ -27,7 +27,7 @@ from auth_api.people_scope import current as people_now
 from monitoring.models import MonitoringSettings, NotificationChannel
 from monitoring.pagerduty import PagerDutyError
 
-from . import feed, pagerduty
+from . import feed, mail_test, pagerduty
 from .engine import NOBODY, OFF, Away, Plan, Rotation, Segment, current, schedule
 from .models import OnCallAbsence, OnCallFeed, OnCallShift, OnCallTeam
 from .planning import ONE_CHANGE, gone, plans, segments, with_plan
@@ -66,7 +66,7 @@ def _instant(value: str | None, name: str) -> datetime:
 class OnCallTeamViewSet(TenantScopedViewSet):
     queryset = OnCallTeam.objects.all().order_by("name")
     serializer_class = OnCallTeamSerializer
-    rbac_action_map = {"preview": "view", "calendar_link": "view"}
+    rbac_action_map = {"preview": "view", "calendar_link": "view", "test_mail": "change"}
 
     def get_queryset(self):
         return with_plan(super().get_queryset()).select_related("pagerduty_channel", "tenant")
@@ -168,6 +168,36 @@ class OnCallTeamViewSet(TenantScopedViewSet):
             key = feed.make(team, request.user)
             made = {"path": feed.path(key), "mine": feed.path(key, mine=True)}
         return Response({**made, "created_at": mine.values_list("created_at", flat=True).first()})
+
+    @extend_schema(methods=["GET"], responses=inline_serializer("OnCallTestMailPeople", {
+        "people": ContactMiniSerializer(many=True)}))
+    @extend_schema(
+        methods=["POST"],
+        request=inline_serializer("OnCallTestMail", {"contact_id": serializers.UUIDField()}),
+        responses=inline_serializer("OnCallTestMailSent", {"address": serializers.CharField()}))
+    @action(detail=True, methods=["get", "post"], url_path="test-mail")
+    def test_mail(self, request, pk=None):
+        """GET lists whom alerts of this team can go to; POST mails one of
+        them a test. The answer is 400 with the reason when an alert would not
+        reach them either, and 502 with that of the mail server."""
+        team = self.get_object()
+        if request.method == "GET":
+            return Response({"people": ContactMiniSerializer(
+                mail_test.people(team), many=True).data})
+        uid = serializers.UUIDField().run_validation(request.data.get("contact_id"))
+        contact = mail_test.people(team).filter(pk=uid).first()
+        if contact is None:
+            raise ValidationError({"contact_id": "Not somebody of this team."})
+        try:
+            mail_test.send(team, contact, display_name(request.user))
+        except mail_test.Refused as exc:
+            raise ValidationError({"detail": str(exc)}) from None
+        except Exception as exc:  # noqa: BLE001 - say why the mail server refused
+            from core.email import describe_smtp_error
+
+            log.warning("test mail of on-call team %s failed", team.name, exc_info=True)
+            return Response({"detail": describe_smtp_error(exc)}, status=502)
+        return Response({"address": contact.email.strip()})
 
 
 def _away(tenant, since):

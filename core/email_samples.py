@@ -602,6 +602,12 @@ def _channel_test():
                                               target_ip_id=None, opened_at=None)))
 
 
+def _oncall_test():
+    from oncall.mail_test import test_mail
+
+    return test_mail(SimpleNamespace(name="Network"), _name())
+
+
 _IN, _PL, _CS, _DE = "Sign-in", "Planning", "Change sets", "Deliveries"
 _MO, _SL, _EQ, _SY = "Monitoring", "SLA", "Equipment", "Installation"
 
@@ -694,6 +700,7 @@ SAMPLES = [
     Sample("scheduler_back", "Scheduler runs again", _SY, lambda: _scheduler(True)),
     Sample("test", "Test of the email settings", _SY, _relay_test),
     Sample("channel_test", "Test of a channel", _SY, _channel_test),
+    Sample("oncall_test", "Test to somebody on call", _SY, _oncall_test),
 ]
 _BY_KEY = {s.key: s for s in SAMPLES}
 TEMPLATE_KEYS = list(_BY_KEY)
