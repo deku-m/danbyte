@@ -1272,7 +1272,8 @@ function DeviceOverview({
                 <LifecycleFlag state={d.platform.lifecycle_state} />
                 <SoftwareVersionText
                   version={d.software_version}
-                  target={d.platform.target_version}
+                  target={d.software_target?.version}
+                  setFor={d.software_target?.set_for}
                 />
                 <SoftwareVersionSourceText
                   source={d.software_version_source}
@@ -1288,7 +1289,8 @@ function DeviceOverview({
                 </span>
                 <SoftwareVersionText
                   version={d.software_version}
-                  target={d.effective_platform.target_version}
+                  target={d.software_target?.version}
+                  setFor={d.software_target?.set_for}
                 />
                 <SoftwareVersionSourceText
                   source={d.software_version_source}

@@ -669,7 +669,8 @@ function VmOverview({
               <PlatformCell platform={vm.platform} />
               <SoftwareVersionText
                 version={vm.software_version}
-                target={vm.platform?.target_version}
+                target={vm.software_target?.version}
+                setFor={vm.software_target?.set_for}
               />
               <SoftwareVersionSourceText
                 source={vm.software_version_source}

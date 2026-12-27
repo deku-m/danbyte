@@ -17,6 +17,7 @@ import {
   Bookmark,
   Boxes,
   Building2,
+  FileDown,
   Cable as CableIcon,
   CalendarClock,
   CalendarDays,
@@ -999,6 +1000,12 @@ export const sections: NavSection[] = [
             icon: MonitorDown,
             objectType: "installedsoftware",
             integration: ["discovery"],
+          },
+          {
+            title: "Software images",
+            url: "/software-images",
+            icon: FileDown,
+            objectType: "softwareimage",
           },
           {
             title: "End-of-life products",

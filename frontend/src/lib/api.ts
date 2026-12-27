@@ -2849,6 +2849,8 @@ export interface Device {
   status: StatusMini | null
   serial_number: string
   asset_tag: string
+  /** The version it should run; null without a target. */
+  software_target?: HostSoftwareTarget | null
   /** The software version running (#395). */
   software_version?: string
   /** Set when an integration filled software_version; read-only. */
@@ -8371,6 +8373,8 @@ export interface VirtualMachine {
   /** The day of the newest update on it; null when nobody knows. */
   os_updated_on?: string | null
   status: StatusMini | null
+  /** The version it should run; null without a target. */
+  software_target?: HostSoftwareTarget | null
   /** The software version running (#395). */
   software_version?: string
   /** Set when an integration filled software_version; read-only. */
@@ -14657,6 +14661,82 @@ export interface LifecycleOverview {
   eol_enabled: boolean
 }
 
+export type SoftwareImageStatus =
+  "recommended" | "allowed" | "deprecated" | "blocked"
+
+/** A file of a platform's software (#395). Danbyte keeps what is known about
+ * it, never the file. */
+export interface SoftwareImage {
+  id: string
+  numid: number | null
+  platform: { id: string; name: string }
+  version: string
+  status: SoftwareImageStatus
+  file_name: string
+  size_bytes: number | null
+  checksum: string
+  /** "SHA-512", read from the checksum's length; "" without one. */
+  checksum_type: string
+  source_url: string
+  release_notes_url: string
+  /** The device types it is for; empty = every type of the platform. */
+  device_types: { id: string; name: string }[]
+  /** Devices and VMs of the platform that run this version. */
+  device_count: number
+  vm_count: number
+  description: string
+  tags: Tag[]
+  custom_fields: Record<string, unknown>
+  permissions?: { change: boolean; delete: boolean }
+  created_at: string
+  updated_at: string
+}
+
+export interface SoftwareImageWritePayload {
+  platform_id: string
+  version: string
+  status?: SoftwareImageStatus
+  file_name?: string
+  size_bytes?: number | null
+  checksum?: string
+  source_url?: string
+  release_notes_url?: string
+  device_type_ids?: string[]
+  description?: string
+  tag_ids?: number[]
+  custom_fields?: Record<string, unknown>
+}
+
+/** The version some devices or VMs of a platform should run (#395). */
+export interface SoftwareTarget {
+  id: string
+  platform: { id: string; name: string }
+  device_type: { id: string; name: string } | null
+  role: { id: string; name: string; color: string } | null
+  site: { id: string; name: string } | null
+  version: string
+  description: string
+  permissions?: { change: boolean; delete: boolean }
+  created_at: string
+  updated_at: string
+}
+
+export interface SoftwareTargetWritePayload {
+  platform_id: string
+  device_type_id: string | null
+  role_id: string | null
+  site_id: string | null
+  version: string
+  description?: string
+}
+
+/** What a device or VM should run, and what the software target that says so
+ * names; an empty `set_for` is the platform's own target version. */
+export interface HostSoftwareTarget {
+  version: string
+  set_for: ("site" | "role" | "device_type")[]
+}
+
 /** Where a device's or VM's software version came from (#451). */
 export type SoftwareVersionSource =
   | ""
@@ -14676,8 +14756,10 @@ export interface SoftwareVersionRow {
   version: string
   devices: number
   virtual_machines: number
-  /** Null without a version or a platform target. */
+  /** Null without a version or a target; false when any of them is off. */
   on_target: boolean | null
+  /** How many of them should run another version. */
+  off_target: number
   /** Count per source; "none" for no source. */
   sources: Partial<Record<Exclude<SoftwareVersionSource, ""> | "none", number>>
 }

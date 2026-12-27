@@ -98,6 +98,7 @@ export const OBJECT_DETAIL_ROUTES: Record<string, string> = {
   "api.wirelesslangroup": "/wireless-lan-groups/$id",
   "api.zone": "/zones/$id",
   "compliance.compliancerule": "/compliance-rules/$id",
+  "api.softwareimage": "/software-images/$id",
   "compliance.eolproduct": "/eol-products/$id",
   "core.tag": "/tags/$id",
   "compliance.tagrule": "/tag-rules/$id",

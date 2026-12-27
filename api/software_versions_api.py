@@ -3,8 +3,8 @@ version, per platform.
 
 ``GET /api/lifecycle/versions/`` answers one row per (platform, version) -
 the object's own platform, blank version as its own row - with the device
-and VM counts, whether the version is the platform's target, and how many
-of each source. ``?site=``, ``?platform=`` and ``?role=`` take one id or a
+and VM counts, whether they all should run it (``off_target``: how many should
+run another version), and how many of each source. ``?site=``, ``?platform=`` and ``?role=`` take one id or a
 comma-separated list; ``none`` stands for objects without one. Devices and VMs come through ``rbac.restrict_queryset``
 (site roles count only their sites); an object type the caller cannot view
 is left out. ``facets`` lists the sites, platforms and roles of the visible
@@ -26,6 +26,7 @@ from rest_framework.response import Response
 from auth_api import rbac, working_site
 
 from .models import Device, DeviceRole, Platform, Site, VirtualMachine
+from .software_target import annotate
 from .software_versions import version_sort_key
 from .views import _get_active_tenant
 
@@ -111,7 +112,7 @@ def _facets(tenant, visible) -> dict:
     responses=OpenApiResponse(
         response=OpenApiTypes.OBJECT,
         description="{results: [{platform: {id, name, target_version} | null, version, "
-                    "devices, virtual_machines, on_target: bool | null, sources: "
+                    "devices, virtual_machines, on_target: bool | null, off_target: int, sources: "
                     "{manual, snmp, virtualization, oxidized, import, none}}], "
                     "facets: {site, platform, role: [{id, name, count}]}}",
     ),
@@ -135,17 +136,20 @@ def software_versions_summary(request):
         for q in wanted:
             qs = qs.filter(q)
         grouped = (
-            qs.order_by()
-            .values("platform_id", "software_version", "software_version_source")
+            annotate(qs).order_by()
+            .values("platform_id", "software_version", "software_version_source",
+                    "_software_target")
             .annotate(n=Count("pk"))
         )
         for r in grouped:
             pid = str(r["platform_id"]) if r["platform_id"] else None
             row = rows.setdefault((pid, r["software_version"]), {
                 "platform_ref": pid, "version": r["software_version"],
-                "devices": 0, "virtual_machines": 0, "sources": {},
+                "devices": 0, "virtual_machines": 0, "sources": {}, "on": 0, "off": 0,
             })
             row[key] += r["n"]
+            if r["software_version"] and r["_software_target"]:
+                row["on" if r["software_version"] == r["_software_target"] else "off"] += r["n"]
             source = r["software_version_source"] or "none"
             row["sources"][source] = row["sources"].get(source, 0) + r["n"]
 
@@ -158,13 +162,16 @@ def software_versions_summary(request):
     for row in rows.values():
         p = platforms.get(row.pop("platform_ref") or "")
         target = (p["target_version"] if p else "") or ""
+        on, off = row.pop("on"), row.pop("off")
         results.append({
             "platform": (
                 {"id": str(p["id"]), "name": p["name"], "target_version": target}
                 if p else None
             ),
             **row,
-            "on_target": (row["version"] == target) if row["version"] and target else None,
+            # Software targets may set another version for some of them.
+            "on_target": (off == 0) if on or off else None,
+            "off_target": off,
         })
     results.sort(key=lambda r: (
         r["platform"] is None,

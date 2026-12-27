@@ -37,7 +37,28 @@ On `GET /api/devices/` and `GET /api/virtual-machines/`:
 Writing `software_version` makes its source `manual`, and no sync changes it any more. Write an empty text to give it
 back.
 
+`software_target` on a device or VM is the `version` it should run and what that was `set_for`: `site`, `role`,
+`device_type`, or an empty list for the platform's own target. It is null without a target. In
+`/api/lifecycle/versions/`, `off_target` counts those that should run another version.
+
 `effective_end` on a platform is the date that counts, and `effective_source` says whether it was `entered` or fetched.
+
+## Software images and targets {#software-images}
+
+| Call | What it does |
+|---|---|
+| `/api/software-images/` | Filters: `platform`, `device_type`, `status`, `version`, `search` |
+| `POST /api/software-images/bulk-update/`, `bulk-delete/` | See [Bulk calls](../api.md#bulk-calls) |
+| `/api/software-targets/` | Filters: `platform`, `site`. At least one of `site_id`, `role_id` and `device_type_id` |
+
+- `status` is `recommended`, `allowed`, `deprecated` or `blocked`.
+- `device_type` gives the images for that type and those for every type.
+- `checksum` is hexadecimal. `checksum_type` follows from its length.
+- `source_url` with a password in it is refused.
+- A target is refused when all images of its version are blocked, or none is for its device type.
+
+An Ansible job can ask for the file of a device like this: read `software_target.version` of the device, then
+`GET /api/software-images/?platform=<id>&version=<version>&device_type=<id>`.
 
 ## End-of-life data {#eol}
 

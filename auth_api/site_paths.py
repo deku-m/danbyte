@@ -209,6 +209,8 @@ SITE_PATHS: dict[str, str] = {
     "blueprintdeployment": "site",
     # Where the object of a reported problem was then.
     "problem": "site",
+    # A software target for one site; without a site it is the tenant's (#395).
+    "softwaretarget": "site",
 }
 
 # Site-bound types the one-click site roles do NOT grant (auth_api.api.
@@ -223,6 +225,7 @@ SITE_ROLE_EXCLUDED: frozenset[str] = frozenset({
     "deviceconfigstate",
     "redfishendpoint",
     "portutilizationrule",
+    "softwaretarget",  # policy: which version a site should run
     "zabbixhostlink",
     "zabbixchange",
     "dhcpscope",
@@ -368,6 +371,8 @@ CATALOG_SITE_PATHS: dict[str, str] = {
     # with the profile; a label template only renders as its reader.
     "devicerole": "owning_site",
     "platform": "owning_site",
+    # An image is where its platform is.
+    "softwareimage": "platform__owning_site",
     "deviceprofile": "owning_site",
     "labeltemplate": "owning_site",
 }

@@ -3912,7 +3912,26 @@ def _local_context_data(value):
     return value or None
 
 
-class DeviceSerializer(ArrivalSerializerMixin, TableSerializerMixin, StatusSerializerMixin, ObjectPermsSerializerMixin, CustomFieldsSerializerMixin, TaggableSerializerMixin, NumIdModelSerializer):
+class SoftwareTargetFieldMixin(serializers.Serializer):
+    """``software_target`` on a device or VM (#395): the version it should run,
+    and what sets it."""
+
+    software_target = serializers.SerializerMethodField()
+
+    @extend_schema_field(inline_serializer("HostSoftwareTarget", {
+        "version": serializers.CharField(),
+        # What the software target names; empty = the platform's own version.
+        "set_for": serializers.ListField(child=serializers.ChoiceField(
+            choices=["site", "role", "device_type"])),
+    }, allow_null=True))
+    def get_software_target(self, obj):
+        from .software_target import targets_for
+
+        version, fields = targets_for(self.context, obj.tenant_id).of(obj)
+        return {"version": version, "set_for": fields} if version else None
+
+
+class DeviceSerializer(SoftwareTargetFieldMixin, ArrivalSerializerMixin, TableSerializerMixin, StatusSerializerMixin, ObjectPermsSerializerMixin, CustomFieldsSerializerMixin, TaggableSerializerMixin, NumIdModelSerializer):
     cf_model = "device"
     # Render settings and write-back plumbing: real fields, but not columns
     # anyone reads a device list for (see api.list_fields).
@@ -5002,7 +5021,7 @@ class DeviceSerializer(ArrivalSerializerMixin, TableSerializerMixin, StatusSeria
                   "config_template", "config_template_id", "local_context_data",
                   "status", "status_id",  "serial_number", "asset_tag",
                   "software_version", "software_version_seen_at",
-                  "software_version_source",
+                  "software_version_source", "software_target",
                   "warranty_end", "expected_on", "arrival", "order_ref",
                   "coverage", "lifecycle_next", "vulnerabilities",
                   "vulnerability_summary", "os_updated_on", "locate",
@@ -8395,7 +8414,7 @@ class VirtualMachineGroupSerializer(TaggableSerializerMixin, NumIdModelSerialize
                             "created_at", "updated_at"]
 
 
-class VirtualMachineSerializer(DocumentCountSerializerMixin, TableSerializerMixin, StatusSerializerMixin, CustomFieldsSerializerMixin,
+class VirtualMachineSerializer(SoftwareTargetFieldMixin, DocumentCountSerializerMixin, TableSerializerMixin, StatusSerializerMixin, CustomFieldsSerializerMixin,
                                TaggableSerializerMixin, NumIdModelSerializer):
     cf_model = "virtualmachine"
     # Its own column, Next end of life (vm-columns.tsx).
@@ -8677,7 +8696,7 @@ class VirtualMachineSerializer(DocumentCountSerializerMixin, TableSerializerMixi
                   "vmid", "cpu_type", "sockets", "image", "storage",
                   "hypervisor_options", "missing_since", "local_context_data",
                   "software_version", "software_version_seen_at",
-                  "software_version_source",
+                  "software_version_source", "software_target",
                   "interface_count", "disk_count", "service_count",
                   "certificate_count", "routing_count", "install_count",
                   "ip_count",
@@ -9800,6 +9819,16 @@ class PlatformSerializer(OwningSiteSerializerMixin, ObjectPermsSerializerMixin,
     effective_source = serializers.SerializerMethodField()
     # The OS lifecycle column already draws them.
     list_columns_exclude = ("effective_release", "effective_end", "effective_source")
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        version = attrs.get("target_version")
+        if version and self.instance is not None and version != self.instance.target_version:
+            from .software_target import why_not_target
+
+            if why := why_not_target(self.instance, version):
+                raise serializers.ValidationError({"target_version": why})
+        return attrs
 
     @extend_schema_field(OpenApiTypes.OBJECT)
     def get_eol(self, obj):

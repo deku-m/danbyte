@@ -201,6 +201,7 @@ class _EveryType(_Undo):
         scope = self.live("dhcp-scopes", name="S0", prefix=str(self.prefix.pk),
                           start_range="10.5.0.10", end_range="10.5.0.20")
         zone = self.live("dns-zones", name="lab.example")
+        platform = self.live("platforms", name="IOS XE")
         ospf = self.live("routing/ospf-instances", device_id=d, process_id=1)
         peers = self.live("routing/bgp-peer-groups", name="PG")
         vtep = self.live("routing/vteps", device_id=d2)
@@ -290,6 +291,11 @@ class _EveryType(_Undo):
             "api.sitemarker": ("site-markers", {
                 "latitude": "52.1", "longitude": "5.1", "label": "M",
                 "role_type_id": str(self.role.pk)}, desc),
+            "api.softwareimage": ("software-images", {
+                "platform_id": platform, "version": "17.9.5", "file_name": "a.bin",
+                "device_type_ids": [dt]}, desc),
+            "api.softwaretarget": ("software-targets", {
+                "platform_id": platform, "version": "17.9.5", "site_id": site}, desc),
             "api.supportcontract": ("support-contracts", {
                 "contract_number": "C1",
                 "manufacturer_id": str(self.mtype.manufacturer_id)}, {"contract_number": "C2"}),

@@ -17,6 +17,7 @@ import { ChangeLogPanel } from "@/components/audit/change-log-panel"
 import { JournalPanel } from "@/components/audit/journal-panel"
 import { LifecycleBadge } from "@/components/cells/lifecycle-cell"
 import { LifecycleCard } from "@/components/lifecycle-card"
+import { PlatformSoftwareTab } from "@/components/platform-software-tab"
 import { EolCard } from "@/components/eol-card"
 import { EolBadge } from "@/components/cells/eol-cell"
 import { Loading } from "@/components/loading"
@@ -54,12 +55,20 @@ function PlatformDetail() {
 
 function Body({ platform: p }: { platform: Platform }) {
   const [tab, setTab] = useUrlTab<
-    "overview" | "devices" | "vms" | "vulnerabilities" | "journal" | "history"
+    | "overview"
+    | "software"
+    | "devices"
+    | "vms"
+    | "vulnerabilities"
+    | "journal"
+    | "history"
   >("overview")
   const nav = useNavigate()
   const [deleting, setDeleting] = useState<Platform | null>(null)
   const goBack = useCallback(() => nav({ to: "/platforms" }), [nav])
-  const { humanIds } = useMe()
+  const { humanIds, canDo } = useMe()
+  const canSeeSoftware =
+    canDo("softwareimage", "view") || canDo("softwaretarget", "view")
   const scope = useCatalogScope(p, "platform")
   const vuln = useVulnSettings()
 
@@ -172,6 +181,7 @@ function Body({ platform: p }: { platform: Platform }) {
       }
       tabs={[
         { value: "overview", label: "Overview" },
+        ...(canSeeSoftware ? [{ value: "software", label: "Software" }] : []),
         { value: "devices", label: "Devices", count: p.device_count },
         { value: "vms", label: "Virtual machines", count: p.vm_count },
         ...(vuln.enabled
@@ -196,6 +206,11 @@ function Body({ platform: p }: { platform: Platform }) {
           />
         </div>
       </DetailTab>
+      {canSeeSoftware && (
+        <DetailTab value="software">
+          <PlatformSoftwareTab platform={p} />
+        </DetailTab>
+      )}
       <DetailTab value="devices">
         <EmbeddedDeviceTable filter={{ platform: p.id }} />
       </DetailTab>

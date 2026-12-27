@@ -1332,6 +1332,18 @@ def register_builtins() -> None:
         SupportCoverage, natural_key=["contract", "device"],
         fk_keys={"contract": "contract_number", "device": "name"},
     ))
+    # Software images and targets (#395): an image by platform, version and
+    # file, a target by its platform and what it is set for.
+    from .models import SoftwareImage, SoftwareTarget
+
+    register_io(_handler(
+        SoftwareImage, natural_key=["platform", "version", "file_name"],
+        fk_keys={"platform": "slug"},
+    ))
+    register_io(_handler(
+        SoftwareTarget, natural_key=["platform", "device_type", "role", "site"],
+        fk_keys={"platform": "slug", "device_type": "name", "role": "slug", "site": "name"},
+    ))
     # Applications and installed software (#436): an application by its
     # slug, an install by application, device or VM name and version.
     from .models import Application, InstalledSoftware

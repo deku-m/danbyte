@@ -490,6 +490,9 @@ import { Route as SitesIndexRouteImport } from './routes/sites.index'
 import { Route as SitesIdRouteImport } from './routes/sites.$id'
 import { Route as SitesBulkEditRouteImport } from './routes/sites.bulk-edit'
 import { Route as SitesNewRouteImport } from './routes/sites.new'
+import { Route as SoftwareImagesIndexRouteImport } from './routes/software-images.index'
+import { Route as SoftwareImagesIdRouteImport } from './routes/software-images.$id'
+import { Route as SoftwareImagesNewRouteImport } from './routes/software-images.new'
 import { Route as StaticRoutesIndexRouteImport } from './routes/static-routes.index'
 import { Route as StaticRoutesIdRouteImport } from './routes/static-routes.$id'
 import { Route as StaticRoutesNewRouteImport } from './routes/static-routes.new'
@@ -672,6 +675,7 @@ import { Route as SettingsDeviceLibraryBrowseRouteImport } from './routes/settin
 import { Route as SettingsVulnerabilitiesSyncRouteImport } from './routes/settings.vulnerabilities.sync'
 import { Route as SilencesIdEditRouteImport } from './routes/silences.$id_.edit'
 import { Route as SitesIdEditRouteImport } from './routes/sites.$id_.edit'
+import { Route as SoftwareImagesIdEditRouteImport } from './routes/software-images.$id_.edit'
 import { Route as StaticRoutesIdEditRouteImport } from './routes/static-routes.$id_.edit'
 import { Route as StationsIdEditRouteImport } from './routes/stations.$id_.edit'
 import { Route as StatusesIdEditRouteImport } from './routes/statuses.$id_.edit'
@@ -3111,6 +3115,21 @@ const SitesNewRoute = SitesNewRouteImport.update({
   path: '/new',
   getParentRoute: () => SitesRoute,
 } as any)
+const SoftwareImagesIndexRoute = SoftwareImagesIndexRouteImport.update({
+  id: '/software-images/',
+  path: '/software-images/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SoftwareImagesIdRoute = SoftwareImagesIdRouteImport.update({
+  id: '/software-images/$id',
+  path: '/software-images/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SoftwareImagesNewRoute = SoftwareImagesNewRouteImport.update({
+  id: '/software-images/new',
+  path: '/software-images/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const StaticRoutesIndexRoute = StaticRoutesIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -4024,6 +4043,11 @@ const SitesIdEditRoute = SitesIdEditRouteImport.update({
   path: '/$id/edit',
   getParentRoute: () => SitesRoute,
 } as any)
+const SoftwareImagesIdEditRoute = SoftwareImagesIdEditRouteImport.update({
+  id: '/software-images/$id_/edit',
+  path: '/software-images/$id/edit',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const StaticRoutesIdEditRoute = StaticRoutesIdEditRouteImport.update({
   id: '/$id_/edit',
   path: '/$id/edit',
@@ -4550,6 +4574,8 @@ export interface FileRoutesByFullPath {
   '/sites/$id': typeof SitesIdRoute
   '/sites/bulk-edit': typeof SitesBulkEditRoute
   '/sites/new': typeof SitesNewRoute
+  '/software-images/$id': typeof SoftwareImagesIdRoute
+  '/software-images/new': typeof SoftwareImagesNewRoute
   '/static-routes/$id': typeof StaticRoutesIdRoute
   '/static-routes/new': typeof StaticRoutesNewRoute
   '/stations/$id': typeof StationsIdRoute
@@ -4712,6 +4738,7 @@ export interface FileRoutesByFullPath {
   '/services/': typeof ServicesIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/sites/': typeof SitesIndexRoute
+  '/software-images/': typeof SoftwareImagesIndexRoute
   '/static-routes/': typeof StaticRoutesIndexRoute
   '/stations/': typeof StationsIndexRoute
   '/statuses/': typeof StatusesIndexRoute
@@ -4844,6 +4871,7 @@ export interface FileRoutesByFullPath {
   '/settings/vulnerabilities/sync': typeof SettingsVulnerabilitiesSyncRoute
   '/silences/$id/edit': typeof SilencesIdEditRoute
   '/sites/$id/edit': typeof SitesIdEditRoute
+  '/software-images/$id/edit': typeof SoftwareImagesIdEditRoute
   '/static-routes/$id/edit': typeof StaticRoutesIdEditRoute
   '/stations/$id/edit': typeof StationsIdEditRoute
   '/statuses/$id/edit': typeof StatusesIdEditRoute
@@ -5159,6 +5187,8 @@ export interface FileRoutesByTo {
   '/sites/$id': typeof SitesIdRoute
   '/sites/bulk-edit': typeof SitesBulkEditRoute
   '/sites/new': typeof SitesNewRoute
+  '/software-images/$id': typeof SoftwareImagesIdRoute
+  '/software-images/new': typeof SoftwareImagesNewRoute
   '/static-routes/$id': typeof StaticRoutesIdRoute
   '/static-routes/new': typeof StaticRoutesNewRoute
   '/stations/$id': typeof StationsIdRoute
@@ -5321,6 +5351,7 @@ export interface FileRoutesByTo {
   '/services': typeof ServicesIndexRoute
   '/settings': typeof SettingsIndexRoute
   '/sites': typeof SitesIndexRoute
+  '/software-images': typeof SoftwareImagesIndexRoute
   '/static-routes': typeof StaticRoutesIndexRoute
   '/stations': typeof StationsIndexRoute
   '/statuses': typeof StatusesIndexRoute
@@ -5453,6 +5484,7 @@ export interface FileRoutesByTo {
   '/settings/vulnerabilities/sync': typeof SettingsVulnerabilitiesSyncRoute
   '/silences/$id/edit': typeof SilencesIdEditRoute
   '/sites/$id/edit': typeof SitesIdEditRoute
+  '/software-images/$id/edit': typeof SoftwareImagesIdEditRoute
   '/static-routes/$id/edit': typeof StaticRoutesIdEditRoute
   '/stations/$id/edit': typeof StationsIdEditRoute
   '/statuses/$id/edit': typeof StatusesIdEditRoute
@@ -5855,6 +5887,8 @@ export interface FileRoutesById {
   '/sites/$id': typeof SitesIdRoute
   '/sites/bulk-edit': typeof SitesBulkEditRoute
   '/sites/new': typeof SitesNewRoute
+  '/software-images/$id': typeof SoftwareImagesIdRoute
+  '/software-images/new': typeof SoftwareImagesNewRoute
   '/static-routes/$id': typeof StaticRoutesIdRoute
   '/static-routes/new': typeof StaticRoutesNewRoute
   '/stations/$id': typeof StationsIdRoute
@@ -6017,6 +6051,7 @@ export interface FileRoutesById {
   '/services/': typeof ServicesIndexRoute
   '/settings/': typeof SettingsIndexRoute
   '/sites/': typeof SitesIndexRoute
+  '/software-images/': typeof SoftwareImagesIndexRoute
   '/static-routes/': typeof StaticRoutesIndexRoute
   '/stations/': typeof StationsIndexRoute
   '/statuses/': typeof StatusesIndexRoute
@@ -6149,6 +6184,7 @@ export interface FileRoutesById {
   '/settings/vulnerabilities/sync': typeof SettingsVulnerabilitiesSyncRoute
   '/silences/$id_/edit': typeof SilencesIdEditRoute
   '/sites/$id_/edit': typeof SitesIdEditRoute
+  '/software-images/$id_/edit': typeof SoftwareImagesIdEditRoute
   '/static-routes/$id_/edit': typeof StaticRoutesIdEditRoute
   '/stations/$id_/edit': typeof StationsIdEditRoute
   '/statuses/$id_/edit': typeof StatusesIdEditRoute
@@ -6552,6 +6588,8 @@ export interface FileRouteTypes {
     | '/sites/$id'
     | '/sites/bulk-edit'
     | '/sites/new'
+    | '/software-images/$id'
+    | '/software-images/new'
     | '/static-routes/$id'
     | '/static-routes/new'
     | '/stations/$id'
@@ -6714,6 +6752,7 @@ export interface FileRouteTypes {
     | '/services/'
     | '/settings/'
     | '/sites/'
+    | '/software-images/'
     | '/static-routes/'
     | '/stations/'
     | '/statuses/'
@@ -6846,6 +6885,7 @@ export interface FileRouteTypes {
     | '/settings/vulnerabilities/sync'
     | '/silences/$id/edit'
     | '/sites/$id/edit'
+    | '/software-images/$id/edit'
     | '/static-routes/$id/edit'
     | '/stations/$id/edit'
     | '/statuses/$id/edit'
@@ -7161,6 +7201,8 @@ export interface FileRouteTypes {
     | '/sites/$id'
     | '/sites/bulk-edit'
     | '/sites/new'
+    | '/software-images/$id'
+    | '/software-images/new'
     | '/static-routes/$id'
     | '/static-routes/new'
     | '/stations/$id'
@@ -7323,6 +7365,7 @@ export interface FileRouteTypes {
     | '/services'
     | '/settings'
     | '/sites'
+    | '/software-images'
     | '/static-routes'
     | '/stations'
     | '/statuses'
@@ -7455,6 +7498,7 @@ export interface FileRouteTypes {
     | '/settings/vulnerabilities/sync'
     | '/silences/$id/edit'
     | '/sites/$id/edit'
+    | '/software-images/$id/edit'
     | '/static-routes/$id/edit'
     | '/stations/$id/edit'
     | '/statuses/$id/edit'
@@ -7856,6 +7900,8 @@ export interface FileRouteTypes {
     | '/sites/$id'
     | '/sites/bulk-edit'
     | '/sites/new'
+    | '/software-images/$id'
+    | '/software-images/new'
     | '/static-routes/$id'
     | '/static-routes/new'
     | '/stations/$id'
@@ -8018,6 +8064,7 @@ export interface FileRouteTypes {
     | '/services/'
     | '/settings/'
     | '/sites/'
+    | '/software-images/'
     | '/static-routes/'
     | '/stations/'
     | '/statuses/'
@@ -8150,6 +8197,7 @@ export interface FileRouteTypes {
     | '/settings/vulnerabilities/sync'
     | '/silences/$id_/edit'
     | '/sites/$id_/edit'
+    | '/software-images/$id_/edit'
     | '/static-routes/$id_/edit'
     | '/stations/$id_/edit'
     | '/statuses/$id_/edit'
@@ -8380,6 +8428,8 @@ export interface RootRouteChildren {
   ServicenowIdRoute: typeof ServicenowIdRoute
   ServicesIdRoute: typeof ServicesIdRoute
   SilencesNewRoute: typeof SilencesNewRoute
+  SoftwareImagesIdRoute: typeof SoftwareImagesIdRoute
+  SoftwareImagesNewRoute: typeof SoftwareImagesNewRoute
   TagRulesIdRoute: typeof TagRulesIdRoute
   TagRulesNewRoute: typeof TagRulesNewRoute
   TagRulesReadyMadeRoute: typeof TagRulesReadyMadeRoute
@@ -8439,6 +8489,7 @@ export interface RootRouteChildren {
   ServiceTemplatesIndexRoute: typeof ServiceTemplatesIndexRoute
   ServicenowIndexRoute: typeof ServicenowIndexRoute
   ServicesIndexRoute: typeof ServicesIndexRoute
+  SoftwareImagesIndexRoute: typeof SoftwareImagesIndexRoute
   VirtualMachinesIndexRoute: typeof VirtualMachinesIndexRoute
   VirtualSwitchesIndexRoute: typeof VirtualSwitchesIndexRoute
   VirtualTopologyIndexRoute: typeof VirtualTopologyIndexRoute
@@ -8483,6 +8534,7 @@ export interface RootRouteChildren {
   ScriptsRunsRunIdRoute: typeof ScriptsRunsRunIdRoute
   ServiceTemplatesIdEditRoute: typeof ServiceTemplatesIdEditRoute
   SilencesIdEditRoute: typeof SilencesIdEditRoute
+  SoftwareImagesIdEditRoute: typeof SoftwareImagesIdEditRoute
   TagRulesIdEditRoute: typeof TagRulesIdEditRoute
   VirtualMachinesIdEditRoute: typeof VirtualMachinesIdEditRoute
   VmGroupsIdEditRoute: typeof VmGroupsIdEditRoute
@@ -11869,6 +11921,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SitesNewRouteImport
       parentRoute: typeof SitesRoute
     }
+    '/software-images/': {
+      id: '/software-images/'
+      path: '/software-images'
+      fullPath: '/software-images/'
+      preLoaderRoute: typeof SoftwareImagesIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/software-images/$id': {
+      id: '/software-images/$id'
+      path: '/software-images/$id'
+      fullPath: '/software-images/$id'
+      preLoaderRoute: typeof SoftwareImagesIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/software-images/new': {
+      id: '/software-images/new'
+      path: '/software-images/new'
+      fullPath: '/software-images/new'
+      preLoaderRoute: typeof SoftwareImagesNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/static-routes/': {
       id: '/static-routes/'
       path: '/'
@@ -13142,6 +13215,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/sites/$id/edit'
       preLoaderRoute: typeof SitesIdEditRouteImport
       parentRoute: typeof SitesRoute
+    }
+    '/software-images/$id_/edit': {
+      id: '/software-images/$id_/edit'
+      path: '/software-images/$id/edit'
+      fullPath: '/software-images/$id/edit'
+      preLoaderRoute: typeof SoftwareImagesIdEditRouteImport
+      parentRoute: typeof rootRouteImport
     }
     '/static-routes/$id_/edit': {
       id: '/static-routes/$id_/edit'
@@ -15145,6 +15225,8 @@ const rootRouteChildren: RootRouteChildren = {
   ServicenowIdRoute: ServicenowIdRoute,
   ServicesIdRoute: ServicesIdRoute,
   SilencesNewRoute: SilencesNewRoute,
+  SoftwareImagesIdRoute: SoftwareImagesIdRoute,
+  SoftwareImagesNewRoute: SoftwareImagesNewRoute,
   TagRulesIdRoute: TagRulesIdRoute,
   TagRulesNewRoute: TagRulesNewRoute,
   TagRulesReadyMadeRoute: TagRulesReadyMadeRoute,
@@ -15204,6 +15286,7 @@ const rootRouteChildren: RootRouteChildren = {
   ServiceTemplatesIndexRoute: ServiceTemplatesIndexRoute,
   ServicenowIndexRoute: ServicenowIndexRoute,
   ServicesIndexRoute: ServicesIndexRoute,
+  SoftwareImagesIndexRoute: SoftwareImagesIndexRoute,
   VirtualMachinesIndexRoute: VirtualMachinesIndexRoute,
   VirtualSwitchesIndexRoute: VirtualSwitchesIndexRoute,
   VirtualTopologyIndexRoute: VirtualTopologyIndexRoute,
@@ -15248,6 +15331,7 @@ const rootRouteChildren: RootRouteChildren = {
   ScriptsRunsRunIdRoute: ScriptsRunsRunIdRoute,
   ServiceTemplatesIdEditRoute: ServiceTemplatesIdEditRoute,
   SilencesIdEditRoute: SilencesIdEditRoute,
+  SoftwareImagesIdEditRoute: SoftwareImagesIdEditRoute,
   TagRulesIdEditRoute: TagRulesIdEditRoute,
   VirtualMachinesIdEditRoute: VirtualMachinesIdEditRoute,
   VmGroupsIdEditRoute: VmGroupsIdEditRoute,

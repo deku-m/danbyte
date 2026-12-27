@@ -94,7 +94,8 @@ prefixrole provider providernetwork rack rackkit rackpathway rackrole racktype r
 rearport rearporttemplate redistribution region rir roa room routetarget routingkeychain
 routingpolicy routingpolicyrule rpkicache sensitivitylabel service servicenowchange
 servicenowlink servicetemplate silence site sitemapoutline sitemarker slaagreement slacheckgroup
-slaexclusion slaincidentcause slaincidentfollowup slamember slatemplate snmpsensor staticroute
+slaexclusion slaincidentcause slaincidentfollowup slamember slatemplate snmpsensor softwareimage
+softwaretarget staticroute
 station status supportcontract supportcoverage tag tagrule task tasklabel tasklink taskstatus
 tenantgroup topologyview tunnel tunnelgroup tunneltermination virtchange virtnetwork
 virtplacementrule virtualchassis virtualdisk virtualmachine virtualmachinegroup virtualswitch

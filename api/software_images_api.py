@@ -1,0 +1,363 @@
+"""Software images and targets over the API (#395).
+
+* ``/api/software-images/`` - CRUD, bulk edit and delete, ``?platform=``,
+  ``?status=``, ``?version=``, ``?device_type=`` (the images that fit it) and
+  ``?search=``. A row carries how many devices and VMs run its version.
+* ``/api/software-targets/`` - the version some devices or VMs of a platform
+  should run (:mod:`api.software_target`), ``?platform=`` and ``?site=``.
+
+Danbyte keeps what is known about an image, never the file, and changes
+nothing on a device. An image belongs where its platform does; a target for a
+site is that site's, one without a site is the tenant's.
+"""
+from __future__ import annotations
+
+import uuid
+
+from django.db.models import Count, Exists, F, OuterRef, Q
+from django.db.models.functions import Coalesce
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    extend_schema_field,
+    inline_serializer,
+)
+from rest_framework import serializers
+from rest_framework.exceptions import ValidationError
+
+from core.models import Tag
+from core.tags import TAGS
+
+from . import software_target
+from .bulk_delete import SafeBulkDeleteMixin
+from .bulk_edit import BulkEditMixin, BulkEditSpec
+from .cf_search import cf_text_q
+from .models import (
+    DeviceRole,
+    DeviceType,
+    Platform,
+    Site,
+    SoftwareImage,
+    SoftwareImageStatus,
+    SoftwareTarget,
+)
+from .natural import natural
+from .serializers import (
+    CustomFieldsSerializerMixin,
+    NumIdModelSerializer,
+    ObjectPermsSerializerMixin,
+    TaggableSerializerMixin,
+    TagSerializer,
+    TenantScopedPrimaryKeyRelatedField,
+)
+from .views import _get_active_tenant
+from .viewsets import TenantScopedViewSet
+
+_REF = inline_serializer("SoftwareRef", {
+    "id": serializers.UUIDField(), "name": serializers.CharField(),
+}, allow_null=True)
+
+
+def _ref(obj):
+    if obj is None:
+        return None
+    return {"id": str(obj.pk), "name": getattr(obj, "name", None) or str(obj)}
+
+
+def _uuid(params, name):
+    raw = params.get(name)
+    if not raw:
+        return None
+    try:
+        return uuid.UUID(raw)
+    except ValueError:
+        raise ValidationError({name: "A valid UUID."}) from None
+
+
+def _version(value: str) -> str:
+    value = (value or "").strip()
+    if not value:
+        raise serializers.ValidationError("A version is required.")
+    return value
+
+
+def _cleaned(clean, value):
+    try:
+        return clean(value)
+    except ValueError as exc:
+        raise serializers.ValidationError(str(exc)) from None
+
+
+def _running(request, tenant) -> dict:
+    """``{(platform id, version): {"devices": {device type id: n}, "virtual_machines":
+    {None: n}}}`` of what the caller may view, by effective platform. Two grouped
+    queries, however many images."""
+    from .software_versions_api import _visible
+
+    out: dict = {}
+    if tenant is None:
+        return out
+    for key, qs in _visible(request, tenant):
+        platform = (Coalesce("platform_id", "device_type__platform_id")
+                    if key == "devices" else F("platform_id"))
+        typed = ("device_type_id",) if key == "devices" else ()
+        rows = (
+            qs.exclude(software_version="").order_by().annotate(_plat=platform)
+            .values("_plat", "software_version", *typed).annotate(n=Count("pk"))
+        )
+        for r in rows:
+            counts = out.setdefault((r["_plat"], r["software_version"]), {})
+            counts.setdefault(key, {})[r.get("device_type_id")] = r["n"]
+    return out
+
+
+class SoftwareImageSerializer(
+    CustomFieldsSerializerMixin, TaggableSerializerMixin, ObjectPermsSerializerMixin,
+    NumIdModelSerializer,
+):
+    cf_model = "softwareimage"
+
+    platform = serializers.SerializerMethodField()
+    platform_id = TenantScopedPrimaryKeyRelatedField(
+        source="platform", queryset=Platform.objects.all(), write_only=True,
+    )
+    device_types = serializers.SerializerMethodField()
+    device_type_ids = TenantScopedPrimaryKeyRelatedField(
+        source="device_types", queryset=DeviceType.objects.all(),
+        write_only=True, required=False, many=True,
+    )
+    checksum_type = serializers.SerializerMethodField()
+    device_count = serializers.SerializerMethodField()
+    vm_count = serializers.SerializerMethodField()
+    tags = TagSerializer(many=True, read_only=True)
+    tag_ids = TenantScopedPrimaryKeyRelatedField(
+        source="tags", queryset=Tag.objects.all(),
+        write_only=True, required=False, many=True,
+    )
+
+    class Meta:
+        model = SoftwareImage
+        fields = [
+            "id", "platform", "platform_id", "version", "status", "file_name",
+            "size_bytes", "checksum", "checksum_type", "source_url",
+            "release_notes_url", "device_types", "device_type_ids", "device_count",
+            "vm_count", "description", "tags", "tag_ids", "custom_fields",
+            "permissions", "created_at", "updated_at",
+        ]
+        read_only_fields = ["id", "created_at", "updated_at"]
+        # One field error below instead of DRF's unnamed one.
+        validators = []
+
+    @extend_schema_field(_REF)
+    def get_platform(self, obj):
+        return _ref(obj.platform)
+
+    @extend_schema_field(inline_serializer("SoftwareImageDeviceType", {
+        "id": serializers.UUIDField(), "name": serializers.CharField(),
+    }, many=True))
+    def get_device_types(self, obj):
+        return [{"id": str(t.pk), "name": t.name} for t in obj.device_types.all()]
+
+    def get_checksum_type(self, obj) -> str:
+        return software_target.CHECKSUMS.get(len(obj.checksum), "")
+
+    def _count(self, obj, key) -> int:
+        """How many run the version, of the image's device types only. A VM has
+        no device type, so an image limited to some is on none."""
+        request = self.context.get("request")
+        if request is None:
+            return 0
+        running = getattr(request, "_software_running", None)
+        if running is None:
+            running = request._software_running = _running(request, _get_active_tenant(request))
+        by_type = running.get((obj.platform_id, obj.version), {}).get(key, {})
+        types = {t.pk for t in obj.device_types.all()}
+        return sum(n for pk, n in by_type.items() if not types or pk in types)
+
+    def get_device_count(self, obj) -> int:
+        return self._count(obj, "devices")
+
+    def get_vm_count(self, obj) -> int:
+        return self._count(obj, "virtual_machines")
+
+    def validate_version(self, value):
+        return _version(value)
+
+    def validate_file_name(self, value):
+        value = (value or "").strip()
+        if "/" in value or "\\" in value:
+            raise serializers.ValidationError("Only the name of the file, without a folder.")
+        return value
+
+    def validate_checksum(self, value):
+        return _cleaned(software_target.clean_checksum, value)
+
+    def validate_source_url(self, value):
+        return _cleaned(software_target.clean_source_url, value)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        platform, version, file_name = (
+            attrs.get(k, getattr(self.instance, k, "")) for k in ("platform", "version", "file_name")
+        )
+        if platform:
+            clash = SoftwareImage.objects.filter(
+                platform=platform, version=version, file_name=file_name or "")
+            if self.instance is not None:
+                clash = clash.exclude(pk=self.instance.pk)
+            if clash.exists():
+                field = "file_name" if file_name else "version"
+                raise serializers.ValidationError(
+                    {field: "This platform already has that image."})
+        return attrs
+
+
+class SoftwareTargetSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
+    platform = serializers.SerializerMethodField()
+    platform_id = TenantScopedPrimaryKeyRelatedField(
+        source="platform", queryset=Platform.objects.all(), write_only=True,
+    )
+    device_type = serializers.SerializerMethodField()
+    device_type_id = TenantScopedPrimaryKeyRelatedField(
+        source="device_type", queryset=DeviceType.objects.all(),
+        write_only=True, required=False, allow_null=True,
+    )
+    role = serializers.SerializerMethodField()
+    role_id = TenantScopedPrimaryKeyRelatedField(
+        source="role", queryset=DeviceRole.objects.all(),
+        write_only=True, required=False, allow_null=True,
+    )
+    site = serializers.SerializerMethodField()
+    site_id = TenantScopedPrimaryKeyRelatedField(
+        source="site", queryset=Site.objects.all(),
+        write_only=True, required=False, allow_null=True,
+    )
+
+    class Meta:
+        model = SoftwareTarget
+        fields = [
+            "id", "platform", "platform_id", "device_type", "device_type_id",
+            "role", "role_id", "site", "site_id", "version", "description",
+            "permissions", "created_at", "updated_at",
+        ]
+        read_only_fields = ["id", "created_at", "updated_at"]
+        validators = []
+
+    @extend_schema_field(_REF)
+    def get_platform(self, obj):
+        return _ref(obj.platform)
+
+    @extend_schema_field(_REF)
+    def get_device_type(self, obj):
+        t = obj.device_type
+        return {"id": str(t.pk), "name": t.name} if t else None
+
+    @extend_schema_field(inline_serializer("SoftwareTargetRole", {
+        "id": serializers.UUIDField(), "name": serializers.CharField(),
+        "color": serializers.CharField(),
+    }, allow_null=True))
+    def get_role(self, obj):
+        r = obj.role
+        return {"id": str(r.pk), "name": r.name, "color": r.color} if r else None
+
+    @extend_schema_field(_REF)
+    def get_site(self, obj):
+        return _ref(obj.site)
+
+    def validate_version(self, value):
+        return _version(value)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        now = {k: attrs.get(k, getattr(self.instance, k, None))
+               for k in ("platform", "version", *software_target.WEIGHTS)}
+        scope = {f: now[f] for f in software_target.WEIGHTS}
+        if not any(scope.values()):
+            raise serializers.ValidationError(
+                "Choose a device type, a role or a site. For every device, set the target "
+                "version on the platform.")
+        clash = SoftwareTarget.objects.filter(platform=now["platform"], **{
+            (f if v else f"{f}__isnull"): (v or True) for f, v in scope.items()})
+        if self.instance is not None:
+            clash = clash.exclude(pk=self.instance.pk)
+        if clash.exists():
+            raise serializers.ValidationError("This platform already has a target for these.")
+        changed = self.instance is None or any(
+            getattr(self.instance, k) != now[k] for k in ("platform", "version", "device_type"))
+        if changed and (why := software_target.why_not_target(
+                now["platform"], now["version"], now["device_type"])):
+            raise serializers.ValidationError({"version": why})
+        return attrs
+
+
+class SoftwareImageViewSet(BulkEditMixin, TenantScopedViewSet):
+    queryset = (
+        SoftwareImage.objects.select_related("platform")
+        .prefetch_related(TAGS, "device_types")
+        .order_by(natural("platform__name"), natural("version").desc(), "file_name", "pk")
+    )
+    serializer_class = SoftwareImageSerializer
+    bulk_edit = BulkEditSpec(fields=("status", "description"), custom_fields=True)
+
+    @extend_schema(parameters=[
+        OpenApiParameter("platform", OpenApiTypes.UUID, OpenApiParameter.QUERY),
+        OpenApiParameter("device_type", OpenApiTypes.UUID, OpenApiParameter.QUERY,
+                         description="Images for this device type, or for every type."),
+        OpenApiParameter("status", OpenApiTypes.STR, OpenApiParameter.QUERY,
+                         description=f"One of {', '.join(SoftwareImageStatus.values)}."),
+        OpenApiParameter("version", OpenApiTypes.STR, OpenApiParameter.QUERY),
+        OpenApiParameter("search", OpenApiTypes.STR, OpenApiParameter.QUERY),
+    ])
+    def list(self, request, *args, **kwargs):
+        return super().list(request, *args, **kwargs)
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if not self.request:
+            return qs
+        params = self.request.query_params
+        if s := params.get("search", "").strip():
+            qs = qs.filter(
+                Q(version__icontains=s) | Q(file_name__icontains=s)
+                | Q(platform__name__icontains=s) | Q(description__icontains=s)
+                | Q(checksum__istartswith=s) | cf_text_q(qs.model, s))
+        if pid := _uuid(params, "platform"):
+            qs = qs.filter(platform_id=pid)
+        if tid := _uuid(params, "device_type"):
+            limits = SoftwareImage.device_types.through.objects.filter(
+                softwareimage_id=OuterRef("pk"))
+            qs = qs.filter(~Exists(limits) | Exists(limits.filter(devicetype_id=tid)))
+        if version := params.get("version"):
+            qs = qs.filter(version=version)
+        if status := params.get("status"):
+            if status not in SoftwareImageStatus.values:
+                raise ValidationError(
+                    {"status": f"One of {', '.join(SoftwareImageStatus.values)}."})
+            qs = qs.filter(status=status)
+        return qs
+
+
+class SoftwareTargetViewSet(SafeBulkDeleteMixin, TenantScopedViewSet):
+    rbac_action_map = {"bulk_delete": "delete"}
+    queryset = (
+        SoftwareTarget.objects.select_related("platform", "device_type", "role", "site")
+        .order_by(natural("platform__name"), natural("site__name"), natural("role__name"),
+                  natural("device_type__name"), "pk")
+    )
+    serializer_class = SoftwareTargetSerializer
+
+    @extend_schema(parameters=[
+        OpenApiParameter("platform", OpenApiTypes.UUID, OpenApiParameter.QUERY),
+        OpenApiParameter("site", OpenApiTypes.UUID, OpenApiParameter.QUERY),
+    ])
+    def list(self, request, *args, **kwargs):
+        return super().list(request, *args, **kwargs)
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.request:
+            for name in ("platform", "site"):
+                if value := _uuid(self.request.query_params, name):
+                    qs = qs.filter(**{f"{name}_id": value})
+        return qs

@@ -143,7 +143,9 @@ export function buildSoftwareVersionColumns<T extends SoftwareVersionRow>(
         if (r.on_target === null) return dash
         return (
           <Badge variant={r.on_target ? "success" : "warning"}>
-            {SOFTWARE_TARGET_LABELS[r.on_target ? "on" : "off"]}
+            {!r.on_target && r.off_target < r.devices + r.virtual_machines
+              ? `${r.off_target} off target`
+              : SOFTWARE_TARGET_LABELS[r.on_target ? "on" : "off"]}
           </Badge>
         )
       },

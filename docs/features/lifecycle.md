@@ -36,7 +36,9 @@ you tick it under **Columns**.
 |---|---|
 | *On target* | It runs exactly this version |
 | *Off target* | It runs another |
-| *Unknown* | The device has no version, or the platform no target |
+| *Unknown* | The device has no version, or there is no target |
+
+Another version for one site, role or device type? See [Software images and targets](software-images.md#targets).
 
 To be warned, add the check **Software target** to a [compliance](compliance.md) rule.
 

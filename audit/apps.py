@@ -135,6 +135,8 @@ AUDITED_MODELS = [
     "api.DeviceRole",
     "api.PlatformGroup",
     "api.Platform",
+    "api.SoftwareImage",
+    "api.SoftwareTarget",
     "api.Application",
     "api.InstalledSoftware",
     "api.ApplicationGroup",

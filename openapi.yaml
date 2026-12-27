@@ -44307,9 +44307,9 @@ paths:
                 type: object
                 additionalProperties: {}
           description: '{results: [{platform: {id, name, target_version} | null, version,
-            devices, virtual_machines, on_target: bool | null, sources: {manual, snmp,
-            virtualization, oxidized, import, none}}], facets: {site, platform, role:
-            [{id, name, count}]}}'
+            devices, virtual_machines, on_target: bool | null, off_target: int, sources:
+            {manual, snmp, virtualization, oxidized, import, none}}], facets: {site,
+            platform, role: [{id, name, count}]}}'
   /api/list-fields/:
     get:
       operationId: list_fields_retrieve
@@ -94697,6 +94697,540 @@ paths:
           description: One row per site the caller may view, worst `risk` first. A
             number is null where the caller may not view what it counts. `linked`
             names the numbers the matching filtered list shows too.
+  /api/software-images/:
+    get:
+      operationId: software_images_list
+      description: |-
+        ``bulk-update``, ``bulk-edit-fields`` and ``bulk-delete`` from one
+        :class:`BulkEditSpec`; see the module docstring.
+      parameters:
+      - name: count
+        required: false
+        in: query
+        description: 'With `cursor`: `true` also counts every matching row.'
+        schema:
+          type: boolean
+      - name: cursor
+        required: false
+        in: query
+        description: Read the list in order of id, unmoved by rows added or deleted
+          meanwhile. Empty for the first page, then follow `next`.
+        schema:
+          type: string
+      - in: query
+        name: device_type
+        schema:
+          type: string
+          format: uuid
+        description: Images for this device type, or for every type.
+      - name: page
+        required: false
+        in: query
+        description: A page number within the paginated result set.
+        schema:
+          type: integer
+      - name: page_size
+        required: false
+        in: query
+        description: Number of results to return per page.
+        schema:
+          type: integer
+      - in: query
+        name: platform
+        schema:
+          type: string
+          format: uuid
+      - in: query
+        name: search
+        schema:
+          type: string
+      - in: query
+        name: status
+        schema:
+          type: string
+        description: One of recommended, allowed, deprecated, blocked.
+      - in: query
+        name: version
+        schema:
+          type: string
+      tags:
+      - software-images
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedSoftwareImageList'
+          description: ''
+    post:
+      operationId: software_images_create
+      description: |-
+        ``bulk-update``, ``bulk-edit-fields`` and ``bulk-delete`` from one
+        :class:`BulkEditSpec`; see the module docstring.
+      tags:
+      - software-images
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareImage'
+          description: ''
+  /api/software-images/{id}/:
+    get:
+      operationId: software_images_retrieve
+      description: |-
+        With ``local_elsewhere`` when the row names catalog entries local to
+        another site: ``{"role_id": {id, name, site}}`` (api.local_use).
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software image.
+        required: true
+      tags:
+      - software-images
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareImage'
+          description: ''
+    put:
+      operationId: software_images_update
+      description: |-
+        ``bulk-update``, ``bulk-edit-fields`` and ``bulk-delete`` from one
+        :class:`BulkEditSpec`; see the module docstring.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software image.
+        required: true
+      tags:
+      - software-images
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareImage'
+          description: ''
+    patch:
+      operationId: software_images_partial_update
+      description: |-
+        ``bulk-update``, ``bulk-edit-fields`` and ``bulk-delete`` from one
+        :class:`BulkEditSpec`; see the module docstring.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software image.
+        required: true
+      tags:
+      - software-images
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedSoftwareImageRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedSoftwareImageRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedSoftwareImageRequest'
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareImage'
+          description: ''
+    delete:
+      operationId: software_images_destroy
+      description: |-
+        A single delete refuses what the bulk delete keeps, with the
+        same reason: 409 ``{"detail": "In use: 2 BGP sessions."}``.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software image.
+        required: true
+      tags:
+      - software-images
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '204':
+          description: No response body
+  /api/software-images/bulk-delete/:
+    post:
+      operationId: software_images_bulk_delete_create
+      description: |-
+        ``bulk-update``, ``bulk-edit-fields`` and ``bulk-delete`` from one
+        :class:`BulkEditSpec`; see the module docstring.
+      tags:
+      - software-images
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareImage'
+          description: ''
+  /api/software-images/bulk-edit-fields/:
+    get:
+      operationId: software_images_bulk_edit_fields_retrieve
+      description: |-
+        The bulk-edit dialog's fields, described as
+        ``/api/editable-fields/`` describes a field.
+      tags:
+      - software-images
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareImage'
+          description: ''
+  /api/software-images/bulk-update/:
+    post:
+      operationId: software_images_bulk_update_create
+      description: |-
+        ``bulk-update``, ``bulk-edit-fields`` and ``bulk-delete`` from one
+        :class:`BulkEditSpec`; see the module docstring.
+      tags:
+      - software-images
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareImage'
+          description: ''
+  /api/software-targets/:
+    get:
+      operationId: software_targets_list
+      description: |-
+        Adds ``bulk-delete``; see the module docstring. Declare
+        ``rbac_action_map = {"bulk_delete": "delete"}`` on the viewset.
+      parameters:
+      - name: count
+        required: false
+        in: query
+        description: 'With `cursor`: `true` also counts every matching row.'
+        schema:
+          type: boolean
+      - name: cursor
+        required: false
+        in: query
+        description: Read the list in order of id, unmoved by rows added or deleted
+          meanwhile. Empty for the first page, then follow `next`.
+        schema:
+          type: string
+      - name: page
+        required: false
+        in: query
+        description: A page number within the paginated result set.
+        schema:
+          type: integer
+      - name: page_size
+        required: false
+        in: query
+        description: Number of results to return per page.
+        schema:
+          type: integer
+      - in: query
+        name: platform
+        schema:
+          type: string
+          format: uuid
+      - name: search
+        required: false
+        in: query
+        description: A search term.
+        schema:
+          type: string
+      - in: query
+        name: site
+        schema:
+          type: string
+          format: uuid
+      tags:
+      - software-targets
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedSoftwareTargetList'
+          description: ''
+    post:
+      operationId: software_targets_create
+      description: |-
+        Adds ``bulk-delete``; see the module docstring. Declare
+        ``rbac_action_map = {"bulk_delete": "delete"}`` on the viewset.
+      tags:
+      - software-targets
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SoftwareTargetRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SoftwareTargetRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SoftwareTargetRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareTarget'
+          description: ''
+  /api/software-targets/{id}/:
+    get:
+      operationId: software_targets_retrieve
+      description: |-
+        With ``local_elsewhere`` when the row names catalog entries local to
+        another site: ``{"role_id": {id, name, site}}`` (api.local_use).
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software target.
+        required: true
+      tags:
+      - software-targets
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareTarget'
+          description: ''
+    put:
+      operationId: software_targets_update
+      description: |-
+        Adds ``bulk-delete``; see the module docstring. Declare
+        ``rbac_action_map = {"bulk_delete": "delete"}`` on the viewset.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software target.
+        required: true
+      tags:
+      - software-targets
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SoftwareTargetRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SoftwareTargetRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SoftwareTargetRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareTarget'
+          description: ''
+    patch:
+      operationId: software_targets_partial_update
+      description: |-
+        Adds ``bulk-delete``; see the module docstring. Declare
+        ``rbac_action_map = {"bulk_delete": "delete"}`` on the viewset.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software target.
+        required: true
+      tags:
+      - software-targets
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedSoftwareTargetRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedSoftwareTargetRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedSoftwareTargetRequest'
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareTarget'
+          description: ''
+    delete:
+      operationId: software_targets_destroy
+      description: |-
+        Adds ``bulk-delete``; see the module docstring. Declare
+        ``rbac_action_map = {"bulk_delete": "delete"}`` on the viewset.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software target.
+        required: true
+      tags:
+      - software-targets
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '204':
+          description: No response body
+  /api/software-targets/bulk-delete/:
+    post:
+      operationId: software_targets_bulk_delete_create
+      description: |-
+        Adds ``bulk-delete``; see the module docstring. Declare
+        ``rbac_action_map = {"bulk_delete": "delete"}`` on the viewset.
+      tags:
+      - software-targets
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SoftwareTargetRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SoftwareTargetRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SoftwareTargetRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareTarget'
+          description: ''
   /api/sso-group-mappings/:
     get:
       operationId: sso_group_mappings_list
@@ -123435,8 +123969,8 @@ components:
     Device:
       type: object
       description: |-
-        ``arrival``: ``due`` or ``late`` while the status is a planned one,
-        else null (api.arrival).
+        ``software_target`` on a device or VM (#395): the version it should run,
+        and what sets it.
       properties:
         id:
           type: string
@@ -123630,6 +124164,11 @@ components:
         software_version_source:
           allOf:
           - $ref: '#/components/schemas/SoftwareVersionSourceEnum'
+          readOnly: true
+        software_target:
+          allOf:
+          - $ref: '#/components/schemas/HostSoftwareTarget'
+          nullable: true
           readOnly: true
         warranty_end:
           type: string
@@ -124018,6 +124557,7 @@ components:
       - secondary_ip
       - service_count
       - site
+      - software_target
       - software_version_seen_at
       - software_version_source
       - station
@@ -125171,8 +125711,8 @@ components:
     DeviceRequest:
       type: object
       description: |-
-        ``arrival``: ``due`` or ``late`` while the status is a planned one,
-        else null (api.arrival).
+        ``software_target`` on a device or VM (#395): the version it should run,
+        and what sets it.
       properties:
         name:
           type: string
@@ -131628,6 +132168,18 @@ components:
           maximum: 100
           minimum: 1
           nullable: true
+    HostSoftwareTarget:
+      type: object
+      properties:
+        version:
+          type: string
+        set_for:
+          type: array
+          items:
+            $ref: '#/components/schemas/SetForEnum'
+      required:
+      - set_for
+      - version
     HostVulnerabilities:
       type: object
       properties:
@@ -148466,6 +149018,52 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SnmpSensor'
+    PaginatedSoftwareImageList:
+      type: object
+      required:
+      - count
+      - results
+      properties:
+        count:
+          type: integer
+          example: 123
+        next:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=4
+        previous:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=2
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SoftwareImage'
+    PaginatedSoftwareTargetList:
+      type: object
+      required:
+      - count
+      - results
+      properties:
+        count:
+          type: integer
+          example: 123
+        next:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=4
+        previous:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=2
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SoftwareTarget'
     PaginatedSsoGroupMappingList:
       type: object
       required:
@@ -153116,8 +153714,8 @@ components:
     PatchedDeviceRequest:
       type: object
       description: |-
-        ``arrival``: ``due`` or ``late`` while the status is a planned one,
-        else null (api.arrival).
+        ``software_target`` on a device or VM (#395): the version it should run,
+        and what sets it.
       properties:
         name:
           type: string
@@ -161320,6 +161918,113 @@ components:
             * `auto` - Apply automatically
         enabled:
           type: boolean
+    PatchedSoftwareImageRequest:
+      type: object
+      description: |-
+        Field-level validation of ``custom_fields`` against the active tenant's
+        custom-field definitions. Subclasses set ``cf_model`` to the model slug
+        (e.g. ``"prefix"``) and include ``custom_fields`` in ``Meta.fields``.
+
+        The validator only runs when ``custom_fields`` is in the payload, so a
+        PATCH that doesn't touch it leaves stored values alone.
+      properties:
+        platform_id:
+          type: string
+          format: uuid
+          writeOnly: true
+        version:
+          type: string
+          minLength: 1
+          maxLength: 64
+        status:
+          $ref: '#/components/schemas/SoftwareImageStatusEnum'
+        file_name:
+          type: string
+          maxLength: 255
+        size_bytes:
+          type: integer
+          maximum: 9223372036854775807
+          minimum: 0
+          format: int64
+          nullable: true
+        checksum:
+          type: string
+          maxLength: 128
+        source_url:
+          type: string
+          description: 'Where the file is kept: an http, https, scp, sftp, ftp or
+            tftp address.'
+          maxLength: 500
+        release_notes_url:
+          oneOf:
+          - type: string
+            format: uri
+            maxLength: 500
+          - type: string
+            maxLength: 0
+        device_type_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+            writeOnly: true
+          writeOnly: true
+        description:
+          type: string
+        tag_ids:
+          type: array
+          items:
+            type: integer
+            writeOnly: true
+          writeOnly: true
+        custom_fields:
+          description: User-defined custom fields
+    PatchedSoftwareTargetRequest:
+      type: object
+      description: |-
+        Adds a read-only ``permissions`` field - ``{"change": bool, "delete":
+        bool}`` for the *current user on this specific object*, in the active tenant.
+
+        Unlike the frontend's type-level ``canDo`` map, this is **constraint-aware**:
+        a grant restricted to certain rows (e.g. only ``status=active`` prefixes)
+        reports ``change: false`` for an object outside that set, so the UI can hide
+        an Edit button that would only 403. The API still enforces independently;
+        this is presentation, not the boundary.
+
+        The per-action constraint decision is resolved once per request and cached,
+        so serializing a list stays cheap: superuser / ungranted / unconstrained
+        rows never hit the DB; only a genuinely constrained grant runs one indexed
+        ``pk`` lookup per row.
+
+        Set ``rbac_object_type`` on the serializer to override the slug; it defaults
+        to the model's ``model_name``.
+      properties:
+        platform_id:
+          type: string
+          format: uuid
+          writeOnly: true
+        device_type_id:
+          type: string
+          format: uuid
+          writeOnly: true
+          nullable: true
+        role_id:
+          type: string
+          format: uuid
+          writeOnly: true
+          nullable: true
+        site_id:
+          type: string
+          format: uuid
+          writeOnly: true
+          nullable: true
+        version:
+          type: string
+          minLength: 1
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 255
     PatchedSsoGroupMappingRequest:
       type: object
       properties:
@@ -162642,13 +163347,8 @@ components:
     PatchedVirtualMachineRequest:
       type: object
       description: |-
-        A detail-only ``document_count``: the documents attached to the object
-        (#545), superseded versions included, as the Documents tab lists them.
-
-        Counted only on a single-object read or write - these serializers also
-        render many rows from nested actions (a device's IPs, a cluster's VMs),
-        where a query per row would cost more than the tab count is worth. Any
-        other read uses a ``document_count_annotated`` value or reads 0.
+        ``software_target`` on a device or VM (#395): the version it should run,
+        and what sets it.
       properties:
         name:
           type: string
@@ -173912,6 +174612,16 @@ components:
         * `local` - local
         * `ldap` - ldap
         * `sso` - sso
+    SetForEnum:
+      enum:
+      - site
+      - role
+      - device_type
+      type: string
+      description: |-
+        * `site` - site
+        * `role` - role
+        * `device_type` - device_type
     SetMetricTypeEnum:
       enum:
       - 1
@@ -176279,6 +176989,342 @@ components:
       required:
       - name
       - oid
+    SoftwareImage:
+      type: object
+      description: |-
+        Field-level validation of ``custom_fields`` against the active tenant's
+        custom-field definitions. Subclasses set ``cf_model`` to the model slug
+        (e.g. ``"prefix"``) and include ``custom_fields`` in ``Meta.fields``.
+
+        The validator only runs when ``custom_fields`` is in the payload, so a
+        PATCH that doesn't touch it leaves stored values alone.
+      properties:
+        numid:
+          type: integer
+          readOnly: true
+          nullable: true
+          description: Per-tenant human-readable number (see NumIdSequence).
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        platform:
+          allOf:
+          - $ref: '#/components/schemas/SoftwareRef'
+          nullable: true
+          readOnly: true
+        version:
+          type: string
+          maxLength: 64
+        status:
+          $ref: '#/components/schemas/SoftwareImageStatusEnum'
+        file_name:
+          type: string
+          maxLength: 255
+        size_bytes:
+          type: integer
+          maximum: 9223372036854775807
+          minimum: 0
+          format: int64
+          nullable: true
+        checksum:
+          type: string
+          maxLength: 128
+        checksum_type:
+          type: string
+          readOnly: true
+        source_url:
+          type: string
+          description: 'Where the file is kept: an http, https, scp, sftp, ftp or
+            tftp address.'
+          maxLength: 500
+        release_notes_url:
+          oneOf:
+          - type: string
+            format: uri
+            maxLength: 500
+          - type: string
+            maxLength: 0
+        device_types:
+          type: array
+          items:
+            $ref: '#/components/schemas/SoftwareImageDeviceType'
+          readOnly: true
+        device_count:
+          type: integer
+          readOnly: true
+        vm_count:
+          type: integer
+          readOnly: true
+        description:
+          type: string
+        tags:
+          type: array
+          items:
+            $ref: '#/components/schemas/Tag'
+          readOnly: true
+        custom_fields:
+          description: User-defined custom fields
+        permissions:
+          type: object
+          additionalProperties:
+            type: boolean
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - checksum_type
+      - created_at
+      - device_count
+      - device_types
+      - id
+      - numid
+      - permissions
+      - platform
+      - tags
+      - updated_at
+      - version
+      - vm_count
+    SoftwareImageDeviceType:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+      required:
+      - id
+      - name
+    SoftwareImageRequest:
+      type: object
+      description: |-
+        Field-level validation of ``custom_fields`` against the active tenant's
+        custom-field definitions. Subclasses set ``cf_model`` to the model slug
+        (e.g. ``"prefix"``) and include ``custom_fields`` in ``Meta.fields``.
+
+        The validator only runs when ``custom_fields`` is in the payload, so a
+        PATCH that doesn't touch it leaves stored values alone.
+      properties:
+        platform_id:
+          type: string
+          format: uuid
+          writeOnly: true
+        version:
+          type: string
+          minLength: 1
+          maxLength: 64
+        status:
+          $ref: '#/components/schemas/SoftwareImageStatusEnum'
+        file_name:
+          type: string
+          maxLength: 255
+        size_bytes:
+          type: integer
+          maximum: 9223372036854775807
+          minimum: 0
+          format: int64
+          nullable: true
+        checksum:
+          type: string
+          maxLength: 128
+        source_url:
+          type: string
+          description: 'Where the file is kept: an http, https, scp, sftp, ftp or
+            tftp address.'
+          maxLength: 500
+        release_notes_url:
+          oneOf:
+          - type: string
+            format: uri
+            maxLength: 500
+          - type: string
+            maxLength: 0
+        device_type_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+            writeOnly: true
+          writeOnly: true
+        description:
+          type: string
+        tag_ids:
+          type: array
+          items:
+            type: integer
+            writeOnly: true
+          writeOnly: true
+        custom_fields:
+          description: User-defined custom fields
+      required:
+      - platform_id
+      - version
+    SoftwareImageStatusEnum:
+      enum:
+      - recommended
+      - allowed
+      - deprecated
+      - blocked
+      type: string
+      description: |-
+        * `recommended` - Recommended
+        * `allowed` - Allowed
+        * `deprecated` - Deprecated
+        * `blocked` - Blocked
+    SoftwareRef:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+      required:
+      - id
+      - name
+    SoftwareTarget:
+      type: object
+      description: |-
+        Adds a read-only ``permissions`` field - ``{"change": bool, "delete":
+        bool}`` for the *current user on this specific object*, in the active tenant.
+
+        Unlike the frontend's type-level ``canDo`` map, this is **constraint-aware**:
+        a grant restricted to certain rows (e.g. only ``status=active`` prefixes)
+        reports ``change: false`` for an object outside that set, so the UI can hide
+        an Edit button that would only 403. The API still enforces independently;
+        this is presentation, not the boundary.
+
+        The per-action constraint decision is resolved once per request and cached,
+        so serializing a list stays cheap: superuser / ungranted / unconstrained
+        rows never hit the DB; only a genuinely constrained grant runs one indexed
+        ``pk`` lookup per row.
+
+        Set ``rbac_object_type`` on the serializer to override the slug; it defaults
+        to the model's ``model_name``.
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        platform:
+          allOf:
+          - $ref: '#/components/schemas/SoftwareRef'
+          nullable: true
+          readOnly: true
+        device_type:
+          allOf:
+          - $ref: '#/components/schemas/SoftwareRef'
+          nullable: true
+          readOnly: true
+        role:
+          allOf:
+          - $ref: '#/components/schemas/SoftwareTargetRole'
+          nullable: true
+          readOnly: true
+        site:
+          allOf:
+          - $ref: '#/components/schemas/SoftwareRef'
+          nullable: true
+          readOnly: true
+        version:
+          type: string
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 255
+        permissions:
+          type: object
+          additionalProperties:
+            type: boolean
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - created_at
+      - device_type
+      - id
+      - permissions
+      - platform
+      - role
+      - site
+      - updated_at
+      - version
+    SoftwareTargetRequest:
+      type: object
+      description: |-
+        Adds a read-only ``permissions`` field - ``{"change": bool, "delete":
+        bool}`` for the *current user on this specific object*, in the active tenant.
+
+        Unlike the frontend's type-level ``canDo`` map, this is **constraint-aware**:
+        a grant restricted to certain rows (e.g. only ``status=active`` prefixes)
+        reports ``change: false`` for an object outside that set, so the UI can hide
+        an Edit button that would only 403. The API still enforces independently;
+        this is presentation, not the boundary.
+
+        The per-action constraint decision is resolved once per request and cached,
+        so serializing a list stays cheap: superuser / ungranted / unconstrained
+        rows never hit the DB; only a genuinely constrained grant runs one indexed
+        ``pk`` lookup per row.
+
+        Set ``rbac_object_type`` on the serializer to override the slug; it defaults
+        to the model's ``model_name``.
+      properties:
+        platform_id:
+          type: string
+          format: uuid
+          writeOnly: true
+        device_type_id:
+          type: string
+          format: uuid
+          writeOnly: true
+          nullable: true
+        role_id:
+          type: string
+          format: uuid
+          writeOnly: true
+          nullable: true
+        site_id:
+          type: string
+          format: uuid
+          writeOnly: true
+          nullable: true
+        version:
+          type: string
+          minLength: 1
+          maxLength: 64
+        description:
+          type: string
+          maxLength: 255
+      required:
+      - platform_id
+      - version
+    SoftwareTargetRole:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        color:
+          type: string
+      required:
+      - color
+      - id
+      - name
     SoftwareVersionSourceEnum:
       enum:
       - manual
@@ -181897,13 +182943,8 @@ components:
     VirtualMachine:
       type: object
       description: |-
-        A detail-only ``document_count``: the documents attached to the object
-        (#545), superseded versions included, as the Documents tab lists them.
-
-        Counted only on a single-object read or write - these serializers also
-        render many rows from nested actions (a device's IPs, a cluster's VMs),
-        where a query per row would cost more than the tab count is worth. Any
-        other read uses a ``document_count_annotated`` value or reads 0.
+        ``software_target`` on a device or VM (#395): the version it should run,
+        and what sets it.
       properties:
         numid:
           type: integer
@@ -182048,6 +183089,11 @@ components:
           allOf:
           - $ref: '#/components/schemas/SoftwareVersionSourceEnum'
           readOnly: true
+        software_target:
+          allOf:
+          - $ref: '#/components/schemas/HostSoftwareTarget'
+          nullable: true
+          readOnly: true
         interface_count:
           type: integer
           readOnly: true
@@ -182149,6 +183195,7 @@ components:
       - scan_exempt
       - service_count
       - site
+      - software_target
       - software_version_seen_at
       - software_version_source
       - status
@@ -182349,13 +183396,8 @@ components:
     VirtualMachineRequest:
       type: object
       description: |-
-        A detail-only ``document_count``: the documents attached to the object
-        (#545), superseded versions included, as the Documents tab lists them.
-
-        Counted only on a single-object read or write - these serializers also
-        render many rows from nested actions (a device's IPs, a cluster's VMs),
-        where a query per row would cost more than the tab count is worth. Any
-        other read uses a ``document_count_annotated`` value or reads 0.
+        ``software_target`` on a device or VM (#395): the version it should run,
+        and what sets it.
       properties:
         name:
           type: string

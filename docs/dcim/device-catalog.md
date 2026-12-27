@@ -95,7 +95,8 @@ Device roles**.
 A platform is the operating system of a device or a virtual machine. It also has:
 
 - a **Target version**, the version you want everywhere, and a **Version pattern** that finds the running one. See
-  [Software target](../features/lifecycle.md#software-target);
+  [Software target](../features/lifecycle.md#software-target). Its **Software** tab has the exceptions and the
+  [software images](../features/software-images.md);
 - a **License**, **Package URL** and **CPE** for the [SBOM](../features/sbom.md#package-urls-and-cpes).
 
 A device without a platform uses the one of its type. Its page then says *(from type)*.

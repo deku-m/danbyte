@@ -8188,6 +8188,108 @@ class Platform(NumIdMixin, TimestampedModel, LifecycleMixin, TaggableMixin):
         return self.name
 
 
+# ─── Software images and targets (#395) ─────────────────────────────────────
+
+
+class SoftwareImageStatus(models.TextChoices):
+    RECOMMENDED = "recommended", "Recommended"
+    ALLOWED = "allowed", "Allowed"
+    DEPRECATED = "deprecated", "Deprecated"
+    BLOCKED = "blocked", "Blocked"
+
+
+class SoftwareImage(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
+    """One file of a platform's software: its version, checksum and where it is
+    kept. The file itself stays in the operator's own store; Danbyte never
+    downloads it. A version that comes as several files is several rows."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="software_images"
+    )
+    platform = models.ForeignKey(
+        Platform, on_delete=models.CASCADE, related_name="software_images"
+    )
+    version = models.CharField(max_length=64)
+    file_name = models.CharField(max_length=255, blank=True, default="", db_default="")
+    size_bytes = models.PositiveBigIntegerField(null=True, blank=True)
+    #: Hexadecimal; the length says which algorithm (api.software_target).
+    checksum = models.CharField(max_length=128, blank=True, default="", db_default="")
+    source_url = models.CharField(
+        max_length=500, blank=True, default="", db_default="",
+        help_text="Where the file is kept: an http, https, scp, sftp, ftp or tftp address.",
+    )
+    release_notes_url = models.URLField(
+        max_length=500, blank=True, default="", db_default="")
+    status = models.CharField(
+        max_length=12, choices=SoftwareImageStatus.choices,
+        default=SoftwareImageStatus.ALLOWED, db_default=SoftwareImageStatus.ALLOWED,
+    )
+    #: The hardware the file is for; none = every device type of the platform.
+    device_types = models.ManyToManyField(
+        "DeviceType", blank=True, related_name="software_images")
+    description = models.TextField(blank=True, default="", db_default="")
+
+    class Meta:
+        ordering = ["platform__name", "version", "file_name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "platform", "version", "file_name"],
+                name="uniq_softwareimage_platform_version_file",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.version} ({self.file_name})" if self.file_name else self.version
+
+
+class SoftwareTarget(TimestampedModel):
+    """The version some devices or VMs of a platform should run instead of the
+    platform's own ``target_version``: those of a device type, a role, a site,
+    or any mix. :mod:`api.software_target` says which one counts."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant, on_delete=models.CASCADE, related_name="software_targets"
+    )
+    platform = models.ForeignKey(
+        Platform, on_delete=models.CASCADE, related_name="software_targets"
+    )
+    device_type = models.ForeignKey(
+        "DeviceType", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="software_targets",
+    )
+    role = models.ForeignKey(
+        "DeviceRole", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="software_targets",
+    )
+    site = models.ForeignKey(
+        Site, on_delete=models.CASCADE, null=True, blank=True,
+        related_name="software_targets",
+    )
+    version = models.CharField(max_length=64)
+    description = models.CharField(max_length=255, blank=True, default="", db_default="")
+
+    class Meta:
+        ordering = ["platform__name", "created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["platform", "device_type", "role", "site"],
+                name="uniq_softwaretarget_platform_scope",
+                nulls_distinct=False,
+            ),
+            models.CheckConstraint(
+                condition=models.Q(device_type__isnull=False)
+                | models.Q(role__isnull=False) | models.Q(site__isnull=False),
+                name="softwaretarget_has_scope",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        parts = [str(x) for x in (self.device_type, self.role, self.site) if x is not None]
+        return f"{self.platform}: {', '.join(parts)}"
+
+
 # ─── Applications and installed software (#436) ─────────────────────────────
 
 

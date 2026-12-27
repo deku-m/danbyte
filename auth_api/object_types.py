@@ -258,6 +258,9 @@ _ENTRIES: list[tuple[str, str, str]] = [
     ("api.DeviceRole", "Device roles", "DCIM"),
     ("api.PlatformGroup", "Platform groups", "DCIM"),
     ("api.Platform", "Platforms", "DCIM"),
+    # Images and the versions devices should run (#395).
+    ("api.SoftwareImage", "Software images", "DCIM"),
+    ("api.SoftwareTarget", "Software targets", "DCIM"),
     # Applications and installed software (#436).
     ("api.Application", "Applications", "DCIM"),
     ("api.InstalledSoftware", "Installed software", "DCIM"),

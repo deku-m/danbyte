@@ -862,6 +862,9 @@ def _listing_qs(model, object_type, rules):
     if any(r.check_type == "software_target" for r in rules):
         qs = qs.select_related(
             "platform", *(("device_type__platform",) if object_type == "device" else ()))
+        from api.software_target import annotate
+
+        qs = annotate(qs)
     return qs
 
 
@@ -965,7 +968,7 @@ def _scan(plan, object_type: str, base, rules, cap: int | None = None):
             # The coverage end rides the row: no query per device.
             qs = annotate_devices(qs)
             names["coverage_end_annotated"] = "coverage_end_annotated"
-        platforms = {}
+        platforms, targets = {}, None
         if checks & {"eol_status", "software_target"}:
             from api.models import Platform
 
@@ -975,7 +978,13 @@ def _scan(plan, object_type: str, base, rules, cap: int | None = None):
             }
             names["platform_id"] = "platform_id"
         if "software_target" in checks:
+            from api.software_target import WEIGHTS, Targets
+
+            targets = Targets(plan.tenant.pk)
             names["software_version"] = "software_version"
+            for field in WEIGHTS:
+                if any(f.name == field for f in model._meta.concrete_fields):
+                    names[f"{field}_id"] = f"{field}_id"
             if object_type == "device":
                 names["device_type_id"] = "device_type_id"
                 names["_type_platform"] = "device_type__platform_id"
@@ -992,6 +1001,8 @@ def _scan(plan, object_type: str, base, rules, cap: int | None = None):
                 if obj.device_type_id:
                     obj.device_type = SimpleNamespace(
                         platform=platforms.get(obj._type_platform))
+                if targets is not None:
+                    obj._software_target = targets.of(obj)[0]
                 if installs:
                     obj.installed_software = installs.get(obj.pk, _Row.installed_software)
                 judge(obj, light, tags.get(obj.pk, frozenset()))

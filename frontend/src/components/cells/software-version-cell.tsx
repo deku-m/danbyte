@@ -1,6 +1,6 @@
 import type { ColumnDef } from "@tanstack/react-table"
 
-import type { SoftwareVersionSource } from "@/lib/api"
+import type { HostSoftwareTarget, SoftwareVersionSource } from "@/lib/api"
 import { useDateFormat } from "@/lib/datetime"
 import { SortHeader } from "@/components/data-table"
 import { dash } from "@/components/cells/dash"
@@ -10,7 +10,8 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 
-// Software version against the platform's target version (#395).
+// Software version against the version it should run (#395): the platform's
+// target version, or a software target's.
 //
 //   <SoftwareVersionText version="17.9.4a" target="17.9.5" />  → 17.9.4a · target 17.9.5
 //   softwareVersionColumn<Row>({ get: r => r.software_version })
@@ -26,19 +27,46 @@ export function softwareVersionLabel(
   return [version, target ? `target ${target}` : ""].filter(Boolean).join(" · ")
 }
 
+const SET_FOR_LABELS: Record<HostSoftwareTarget["set_for"][number], string> = {
+  site: "site",
+  role: "role",
+  device_type: "device type",
+}
+
+/** "Target set for this site and role", nothing for the platform's own. */
+export function targetSetForLabel(
+  setFor?: HostSoftwareTarget["set_for"]
+): string {
+  if (!setFor?.length) return ""
+  const names = setFor.map((f) => SET_FOR_LABELS[f])
+  const last = names.pop()
+  return `Target set for this ${names.length ? `${names.join(", ")} and ` : ""}${last}`
+}
+
 export function SoftwareVersionText({
   version,
   target,
+  setFor,
 }: {
   version?: string | null
   target?: string | null
+  /** What a software target names, shown on hover. */
+  setFor?: HostSoftwareTarget["set_for"]
 }) {
   const label = softwareVersionLabel(version, target)
   if (!label) return null
-  return (
+  const text = (
     <span className="font-mono text-xs whitespace-nowrap text-muted-foreground">
       {label}
     </span>
+  )
+  const hint = targetSetForLabel(setFor)
+  if (!hint) return text
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{text}</TooltipTrigger>
+      <TooltipContent variant="panel">{hint}</TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -143,7 +171,7 @@ export function softwareVersionColumn<T>(opts: {
   }
 }
 
-/** The platform's target version, hidden until picked from Columns; its
+/** The version it should run, hidden until picked from Columns; its
  * facet buckets rows on or off target. */
 export function softwareTargetColumn<T>(opts: {
   target: (row: T) => string | null | undefined

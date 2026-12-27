@@ -80,6 +80,7 @@ export const DOCS_LINKS: Record<string, string> = {
   "/vulnerabilities": "features/vulnerabilities/",
   "/programs": "features/search/#programs",
   "/windows-updates": "features/windows-updates/",
+  "/software-images": "features/software-images/",
   "/eol-products": "features/end-of-life-data/#custom-products",
   "/racks": "dcim/racks/",
   "/rack-types": "dcim/racks/",
