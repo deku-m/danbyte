@@ -25,6 +25,8 @@ export type IntegrationSettings = {
   discovery_enabled: boolean
   servicenow_enabled: boolean
   catalyst_enabled: boolean
+  upgrades_enabled: boolean
+  upgrades_solo_enabled: boolean
 }
 
 export interface IntegrationCard {
@@ -199,6 +201,20 @@ export const INTEGRATION_CARDS: IntegrationCard[] = [
     description:
       "Import switches, routers, access points and interfaces, after you review them.",
     configure: { to: "/catalyst", label: "Connections" },
+  },
+  {
+    key: "upgrades_enabled",
+    label: "Software upgrades",
+    info: "Danbyte doesn't sign in to the devices. It sends each one to your own AWX, webhook or script, through an automation target that is marked for software upgrades, and follows how it goes.",
+    description:
+      "Plan upgrades, have them approved and run them in batches, with a result per device.",
+    configure: { to: "/upgrades", label: "Upgrades" },
+  },
+  {
+    key: "upgrades_solo_enabled",
+    label: "Upgrades without approval",
+    info: "Off: somebody else than who made or last changed an upgrade must approve it before it can start. On: one person can do it all.",
+    description: "Let one person plan and start a software upgrade.",
   },
   {
     key: "discovery_enabled",

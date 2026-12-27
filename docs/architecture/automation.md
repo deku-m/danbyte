@@ -49,6 +49,15 @@ A waiting step has its deadline in the database. The scheduler's job `scripts` f
 
 `dry_run` and the pipeline's fields are added after the extra vars, so a target can't overwrite them.
 
+## Software upgrades {#upgrades}
+
+An upgrade job (`integrations/upgrades.py`) makes a deploy run of its own for each device, so each has its own result, deadline and log. `advance` takes over results and starts the next batch. It runs when a device is done and in the scheduler's job `scripts`, each minute, with the job's row locked, so a device never starts twice.
+
+- AWX doesn't report back. The same scheduler job asks it about each run it started for an upgrade. When AWX can't be reached, nothing fails: it is asked again until the deadline.
+- What the runner gets under `upgrade` is added after the extra vars.
+- A result is what the runner said. Danbyte never writes the new version on the device, because a version set by hand stops the next sync from updating it.
+- The job keeps that it had a maintenance (`in_window`). When the maintenance is deleted, it pauses and doesn't start at any time.
+
 ## Scripts {#scripts}
 
 Each run gets an API token of its own, for the account it runs as, that ends with the run. A script therefore has no other way to the data than the API, with the same rights and the same change log.

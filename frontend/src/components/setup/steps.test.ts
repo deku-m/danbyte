@@ -203,6 +203,8 @@ describe("integrationsPatch", () => {
     discovery_enabled: false,
     servicenow_enabled: false,
     catalyst_enabled: false,
+    upgrades_enabled: false,
+    upgrades_solo_enabled: false,
   }
   it("sends only the switches that changed", () => {
     const d = {

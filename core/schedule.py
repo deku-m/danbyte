@@ -358,9 +358,10 @@ SCHEDULE: tuple[ScheduledTask, ...] = (
         commands=("run_scripts", "sweep_deploy_pipelines"),
         every=MINUTE,
         title="Scheduled scripts",
-        does="Starts the scripts that are due and ends deployment steps that wait too long.",
-        stops="Scheduled scripts no longer start. A deployment step without an answer waits "
-              "forever.",
+        does="Starts the scripts that are due, continues software upgrades and ends deployment "
+             "steps that wait too long.",
+        stops="Scheduled scripts no longer start, and software upgrades stop after the devices "
+              "that are busy. A deployment step without an answer waits forever.",
     ),
     ScheduledTask(
         unit="danbyte-background-runs",

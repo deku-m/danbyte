@@ -237,3 +237,24 @@ def why_not_target(platform, version: str, device_type=None) -> str:
         return f"No image of {version} is for the {device_type.name}."
     return ""
 
+
+def image_for(images, device_type):
+    """``(image, why not)``: the one of ``images`` (of one platform and version,
+    with their device types) to install on a ``device_type``. One made for the
+    type goes before one for every type, then the better status."""
+    from .models import SoftwareImageStatus
+
+    version = images[0].version if images else ""
+    usable = [i for i in images if i.status != SoftwareImageStatus.BLOCKED]
+    if images and not usable:
+        return None, f"{version} is blocked under Software images."
+    order = [SoftwareImageStatus.RECOMMENDED, SoftwareImageStatus.ALLOWED,
+             SoftwareImageStatus.DEPRECATED]
+    fits = []
+    for i in usable:
+        types = {t.pk for t in i.device_types.all()}
+        if not types or device_type.pk in types:
+            fits.append((not types, order.index(i.status), i.file_name, str(i.pk), i))
+    if not fits:
+        return None, f"There is no software image of this version for the {device_type.name}."
+    return min(fits, key=lambda f: f[:4])[4], ""

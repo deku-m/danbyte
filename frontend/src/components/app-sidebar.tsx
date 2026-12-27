@@ -12,6 +12,7 @@ import {
   AppWindow,
   ArrowDownUp,
   BellRing,
+  CircleArrowUp,
   CircleCheck,
   BookOpen,
   Bookmark,
@@ -240,6 +241,7 @@ type NavItem = {
     | "servicenow"
     | "catalyst"
     | "discovery"
+    | "upgrades"
   >
   /** Also require this deployment-wide feature to be on. */
   feature?: "vulnerabilities"
@@ -1006,6 +1008,13 @@ export const sections: NavSection[] = [
             url: "/software-images",
             icon: FileDown,
             objectType: "softwareimage",
+          },
+          {
+            title: "Software upgrades",
+            url: "/upgrades",
+            icon: CircleArrowUp,
+            objectType: "upgradejob",
+            integration: ["upgrades"],
           },
           {
             title: "End-of-life products",

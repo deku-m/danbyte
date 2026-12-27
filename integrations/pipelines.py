@@ -316,6 +316,9 @@ def on_step_final(deploy_run_ids) -> None:
         .values_list("pipeline_run_id", "tenant_id")
     ):
         enqueue_advance(pr, tenant_id)
+    from .upgrades import on_runs_final
+
+    on_runs_final(deploy_run_ids)
 
 
 # ── cancel, timeouts ─────────────────────────────────────────────────────────

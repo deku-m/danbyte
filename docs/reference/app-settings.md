@@ -1165,6 +1165,28 @@ Level: tenant. Who: administrators of the tenant.
 
 More: [Cisco Catalyst Center](../features/catalyst-center.md).
 
+### Software upgrades {#integrations-upgrades}
+
+**Settings → Integrations → Integrations → Software upgrades**  
+Level: tenant. Who: administrators of the tenant.
+
+| Setting | What it does | Default |
+|---|---|---|
+| **On** | Plan upgrades, have them approved and run them in batches with your own automation, with a result per device. | Off |
+
+More: [Software upgrades](../features/software-upgrades.md).
+
+### Upgrades without approval {#integrations-upgrades-solo}
+
+**Settings → Integrations → Integrations → Upgrades without approval**  
+Level: tenant. Who: administrators of the tenant.
+
+| Setting | What it does | Default |
+|---|---|---|
+| **On** | Let one person plan and start a software upgrade. Off, somebody else must approve it. | Off |
+
+More: [Software upgrades](../features/software-upgrades.md#approve).
+
 ### Discovery {#integrations-discovery}
 
 **Settings → Integrations → Integrations → Discovery**  

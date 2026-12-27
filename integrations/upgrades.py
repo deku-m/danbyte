@@ -1,0 +1,599 @@
+"""Software upgrade jobs (#395): bring devices to a version, in batches.
+
+Danbyte plans and follows. The tenant's own runner (AWX, a webhook or a script)
+signs in to the device and installs the image. Each device is a dispatch of its
+own, a :class:`DeployRun` that waits for its result, so each has its own
+outcome:
+
+* a script ends with its script run, and a webhook reports back with a signed
+  callback (``script_targets``);
+* AWX doesn't report, so :func:`poll_awx` asks it every minute;
+* past the job's timeout the device counts as failed (``pipelines.sweep_timeouts``).
+
+:func:`advance` moves a job on. It runs when a device is done and every minute
+(:func:`tick`, on the scripts tick), and may run any number of times: the row
+lock keeps two workers from starting the same device. The next batch starts when
+the one before it is done. Before each batch it checks again that the
+integration is on, the tenant is active, who started the job is still active and
+may run it, the target is on and still marked for upgrades, the maintenance is
+on, and per device that it is still there, still theirs to change, not on the
+version yet, not in another job, and has an image that isn't blocked.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+
+from django.db import transaction
+from django.utils import timezone
+
+from .dispatch import UPGRADE
+
+logger = logging.getLogger("danbyte.deploy")
+
+EVENT = UPGRADE
+SLUG = "upgradejob"
+#: The kinds that tell or can be asked how it went. A plugin's kind can't.
+KINDS = ("awx", "webhook", "script")
+AWX_OK = "successful"
+AWX_BAD = ("failed", "error", "canceled")
+#: AWX jobs asked about in one tick.
+POLL_LIMIT = 200
+
+
+# ── what may be upgraded ─────────────────────────────────────────────────────
+
+
+def solo(tenant) -> bool:
+    from .toggles import integration_enabled
+
+    return integration_enabled(tenant, "upgrades_solo")
+
+
+def why_not_target(target) -> str:
+    """Why an automation target can't do upgrades, or ""."""
+    if not target.enabled:
+        return f"The target {target.name} is disabled."
+    if not target.upgrades:
+        return f"The target {target.name} is not marked for software upgrades."
+    if target.kind not in KINDS:
+        return f"The target {target.name} can't tell how an upgrade went."
+    if target.kind == "webhook" and not target.token:
+        return f"The target {target.name} needs a secret to report back with."
+    return ""
+
+
+def images_of(platform_id, version) -> list:
+    from api.models import SoftwareImage
+
+    return list(SoftwareImage.objects.filter(platform_id=platform_id, version=version)
+                .prefetch_related("device_types"))
+
+
+def busy_devices(device_ids, but=None) -> dict:
+    """``{device id: job}`` of the devices in another job that isn't finished."""
+    from .models import UpgradeDevice, UpgradeJob
+
+    rows = UpgradeDevice.objects.filter(
+        device_id__in=device_ids,
+        status__in=(UpgradeDevice.Status.PENDING, UpgradeDevice.Status.RUNNING),
+    ).exclude(job__status__in=UpgradeJob.FINAL).select_related("job")
+    if but is not None:
+        rows = rows.exclude(job_id=but)
+    return {r.device_id: r.job for r in rows}
+
+
+def why_not_device(device, platform_id, version, images, busy) -> str:
+    """Why ``device`` can't go to ``version``, or "". ``device`` with its
+    device type; ``busy`` from :func:`busy_devices`."""
+    from api.software_target import image_for
+
+    if (device.platform_id or device.device_type.platform_id) != platform_id:
+        return "It is on another platform."
+    if device.software_version == version:
+        return "It already runs this version."
+    if device.pk in busy:
+        return f"It is in the upgrade {busy[device.pk].name}."
+    return image_for(images, device.device_type)[1] or ("" if images else (
+        "There is no software image of this version."))
+
+
+# ── making and changing a job ────────────────────────────────────────────────
+
+
+def lay_out(job, devices) -> None:
+    """The rows of a job that hasn't started: ``devices`` in order, in batches."""
+    from .models import UpgradeDevice
+
+    job.devices.all().delete()
+    UpgradeDevice.objects.bulk_create([
+        UpgradeDevice(job=job, device=d, device_name=d.name or str(d.pk), position=n,
+                      batch=batch_of(job, n), from_version=d.software_version)
+        for n, d in enumerate(devices)
+    ])
+
+
+def batch_of(job, n: int) -> int:
+    if n < job.first_devices:
+        return 0
+    return 1 + (n - job.first_devices) // max(job.batch_size, 1)
+
+
+def needs_approval(job) -> bool:
+    return (job.status in job.EDITABLE and job.approved_at is None
+            and not solo(job.tenant))
+
+
+def why_not_approve(job, user) -> str:
+    """Why ``user`` may not be the second person, or ""."""
+    from auth_api import rbac
+
+    if job.status not in job.EDITABLE or job.approved_at is not None:
+        return "This upgrade doesn't wait for approval."
+    if not rbac.has_action(user, job.tenant, SLUG, "approve"):
+        return "You need the right to approve software upgrades."
+    if user.pk in (job.created_by_id, job.changed_by_id):
+        return "You worked on this upgrade, so somebody else must approve it."
+    if hidden_devices(job, user, "view"):
+        return "It has devices that you can't see."
+    return ""
+
+
+def hidden_devices(job, user, action) -> int:
+    """How many devices still to do ``user`` may not ``action``."""
+    from api.models import Device
+    from auth_api import rbac
+
+    ids = set(job.devices.filter(status__in=("pending", "failed"), device__isnull=False)
+              .values_list("device_id", flat=True))
+    may = rbac.restrict_queryset(
+        Device.objects.filter(tenant_id=job.tenant_id, pk__in=ids),
+        user, job.tenant, "device", action)
+    return len(ids - set(may.values_list("pk", flat=True)))
+
+
+def why_not_run(job, user) -> str:
+    """Why ``user`` may not start this job or go on with it, or ""."""
+    from auth_api import rbac
+
+    if needs_approval(job):
+        return "Somebody else must approve this upgrade first."
+    if not rbac.has_action(user, job.tenant, SLUG, "run"):
+        return "You need the right to run software upgrades."
+    if hidden_devices(job, user, "change"):
+        return "It has devices that you may not change."
+    if job.target is None:
+        return "The automation target was deleted."
+    if why := why_not_target(job.target):
+        return why
+    if job.target.kind == "script":
+        from .script_targets import may_start
+
+        script = job.target.script
+        if script is None:
+            return "No script is set on the target."
+        return may_start(user, script) or ""
+    return ""
+
+
+# ── the maintenance ──────────────────────────────────────────────────────────
+
+
+def window(job, now=None) -> tuple[bool, str]:
+    """``(may start now, why it never will)``. Closed with no reason means:
+    not yet."""
+    if not job.in_window:
+        return True, ""
+    event = job.maintenance
+    now = now or timezone.now()
+    if event is None:
+        return False, "The maintenance was deleted."
+    if not event.is_open:
+        return False, "The maintenance is closed."
+    # A tentative maintenance is a rumour, for alerts and here.
+    sure = event.status.suppresses_alerts
+    rule = event.rule
+    if rule is not None:
+        if rule.at(now) is not None:
+            return sure, ""
+        return False, "" if rule.next_window(now) else "The maintenance is over."
+    if event.ends_at is not None and event.ends_at <= now:
+        return False, "The maintenance is over."
+    return sure and event.starts_at <= now, ""
+
+
+def waits_for(job, now=None) -> str:
+    """Why a scheduled job doesn't start yet, in a sentence."""
+    event = job.maintenance
+    if job.status != job.Status.SCHEDULED or event is None or window(job, now)[0]:
+        return ""
+    if not event.status.suppresses_alerts:
+        return (f"The maintenance {event.name} is {event.status.name}. It must have a status "
+                "that mutes alerts.")
+    return f"It starts with the maintenance {event.name}."
+
+
+# ── moving a job on ──────────────────────────────────────────────────────────
+
+
+def _locked(job_id):
+    from .models import UpgradeJob
+
+    return (UpgradeJob.objects.select_for_update(of=("self",))
+            .select_related("tenant", "target", "maintenance__status", "started_by", "platform")
+            .filter(pk=job_id).first())
+
+
+def _set(job, status, detail="", *, final=False) -> None:
+    job.status = status
+    job.detail = detail[:2000]
+    if final:
+        job.finished_at = timezone.now()
+    job.save(update_fields=["status", "detail", "finished_at", "updated_at"])
+
+
+def _collect(job) -> None:
+    """Take over the outcome of the devices whose dispatch is final."""
+    for row in job.devices.filter(status="running").select_related("deploy_run"):
+        run = row.deploy_run
+        if run is not None and run.status not in run.FINAL_STATUSES:
+            continue
+        row.status = "succeeded" if run is not None and run.status == "succeeded" else "failed"
+        row.detail = run.detail if run is not None else "Its deploy run was deleted."
+        row.finished_at = (run.finished_at if run is not None else None) or timezone.now()
+        row.save(update_fields=["status", "detail", "finished_at", "updated_at"])
+
+
+def _why_stop(job) -> str:
+    """What makes the whole job stop here, or ""."""
+    from .toggles import integration_enabled
+
+    if not job.tenant.is_active:
+        return "The tenant is inactive."
+    if not integration_enabled(job.tenant, "upgrades"):
+        return "Software upgrades are turned off under Settings → Integrations."
+    if job.started_by is None or not job.started_by.is_active:
+        return "Who started this upgrade is no longer active."
+    if job.target is None:
+        return "The automation target was deleted."
+    if job.platform is None:
+        return "The platform was deleted."
+    from auth_api import rbac
+
+    if not rbac.has_action(job.started_by, job.tenant, SLUG, "run"):
+        return f"{job.started_by.get_username()} may no longer run software upgrades."
+    return why_not_target(job.target)
+
+
+def _failures(n: int) -> str:
+    return "1 device failed." if n == 1 else f"{n} devices failed."
+
+
+def advance(job_id) -> str | None:
+    """Move a job on: take over results, then start the next batch, wait, pause
+    or finish. Returns the job's status."""
+    with transaction.atomic():
+        job = _locked(job_id)
+        if job is None:
+            return None
+        starts = _step(job)
+        status = job.status
+        for args in starts:
+            _dispatch(job, *args)
+    return status
+
+
+def _step(job) -> list[tuple]:
+    S = job.Status
+    _collect(job)
+    if job.status not in job.ACTIVE:
+        return []
+    while True:
+        rows = list(job.devices.all())
+        if any(r.status == "running" for r in rows):
+            return []
+        failed = sum(r.status == "failed" for r in rows)
+        news = failed - job.accepted_failures
+        pending = [r for r in rows if r.status == "pending"]
+        if not pending:
+            if failed:
+                _set(job, S.FAILED, _failures(failed), final=True)
+            else:
+                _set(job, S.SUCCEEDED, final=True)
+            return []
+        # The first batch is done and nobody looked at it yet.
+        fresh = (not job.first_checked and pending[0].batch > 0
+                 and any(r.batch == 0 for r in rows)
+                 and not any(r.batch for r in rows if r.status != "pending"))
+        if news > 0 and (news >= job.max_failures or fresh):
+            _set(job, S.PAUSED, f"{_failures(failed)} No more devices start.")
+            return []
+        if fresh and job.pause_after_first:
+            _set(job, S.PAUSED, "The first devices are done. Look at them, then continue.")
+            return []
+        if why := _why_stop(job):
+            _set(job, S.PAUSED, why)
+            return []
+        may, never = window(job)
+        if never:
+            _set(job, S.PAUSED, never)
+            return []
+        if not may:
+            if job.status != S.SCHEDULED:
+                _set(job, S.SCHEDULED)
+            return []
+        if job.status != S.RUNNING:
+            _set(job, S.RUNNING)
+        batch = [r for r in pending if r.batch == pending[0].batch]
+        if starts := _start_batch(job, batch):
+            return starts
+        # Nothing in it could start: those rows have their outcome now.
+
+
+def _start_batch(job, rows) -> list[tuple]:
+    from api.models import Device
+    from auth_api import rbac
+
+    from .models import DeployRun
+
+    now = timezone.now()
+    ids = [r.device_id for r in rows if r.device_id]
+    # Locked: a device in two jobs starts in one of them.
+    devices = {d.pk: d for d in Device.objects.select_for_update(of=("self",))
+               .filter(tenant_id=job.tenant_id, pk__in=ids)
+               .select_related("device_type", "platform", "primary_ip", "site").order_by("pk")}
+    mine = set(rbac.restrict_queryset(
+        Device.objects.filter(tenant_id=job.tenant_id, pk__in=ids),
+        job.started_by, job.tenant, "device", "change").values_list("pk", flat=True))
+    images = images_of(job.platform_id, job.version)
+    busy = {pk: other for pk, other in busy_devices(ids, but=job.pk).items()
+            if other.devices.filter(device_id=pk, status="running").exists()}
+    starts = []
+    for row in rows:
+        device = devices.get(row.device_id)
+        row.attempt += 1
+        row.started_at = now
+        row.finished_at = None
+        if device is None:
+            why = "The device was deleted."
+        elif device.pk not in mine:
+            why = f"{job.started_by.get_username()} may not change this device."
+        elif device.software_version == job.version:
+            row.status, row.finished_at = "succeeded", now
+            row.detail = "It already ran this version, so nothing was started."
+            row.save()
+            continue
+        else:
+            why = why_not_device(device, job.platform_id, job.version, images, busy)
+        if why:
+            row.status, row.detail, row.finished_at = "failed", why, now
+            row.save()
+            continue
+        from api.software_target import image_for
+
+        image, _why = image_for(images, device.device_type)
+        run = DeployRun.objects.create(
+            tenant=job.tenant, target=job.target, target_name=job.target.name, event=EVENT,
+            device_ids=[str(device.pk)], status="queued", attempt=row.attempt,
+            wait_for_result=True,
+            result_deadline=now + timedelta(minutes=job.timeout_minutes),
+        )
+        row.status, row.detail = "running", ""
+        row.from_version = device.software_version
+        row.image_file = image.file_name
+        row.deploy_run = run
+        row.save()
+        starts.append((str(run.pk), str(job.target_id), str(device.pk),
+                       {EVENT: payload(job, device, image)}, str(job.started_by_id)))
+    return starts
+
+
+def payload(job, device, image) -> dict:
+    """What the runner gets under ``upgrade``, after the target's extra vars, so
+    that those can't change it."""
+    from api.software_target import CHECKSUMS
+
+    ip = device.primary_ip
+    return {
+        "job_id": str(job.pk),
+        "job": job.name,
+        "device": {
+            "id": str(device.pk), "name": device.name,
+            "primary_ip": str(ip.ip_address).split("/")[0] if ip else None,
+            "platform": job.platform.slug, "device_type": device.device_type.name,
+            "site": device.site.name if device.site else None,
+        },
+        "from_version": device.software_version,
+        "version": job.version,
+        "image": {
+            "id": str(image.pk), "file_name": image.file_name, "size_bytes": image.size_bytes,
+            "checksum": image.checksum,
+            "checksum_type": CHECKSUMS.get(len(image.checksum), "").replace("-", "").lower(),
+            "source_url": image.source_url,
+        },
+    }
+
+
+def _dispatch(job, run_id, target_id, device_id, context, user_id) -> None:
+    args = (run_id, target_id, device_id, context, user_id)
+
+    def go():
+        try:
+            from jobs import followups
+
+            followups.enqueue(send, *args, kind="upgrade", tenant_id=job.tenant_id)
+        except Exception:  # noqa: BLE001 - Redis down: start it from here
+            send(*args)
+
+    transaction.on_commit(go)
+
+
+def send(run_id, target_id, device_id, context, user_id) -> None:
+    """Hand one device to the runner. A run that got its outcome while this
+    waited (it was too late) is not sent anymore."""
+    from .dispatch import dispatch_deploy
+    from .models import DeployRun
+
+    if not DeployRun.objects.filter(pk=run_id, status="queued").exists():
+        return
+    result = dispatch_deploy(target_id, [device_id], event=EVENT, run_id=run_id,
+                             user_id=user_id, pipeline=context)
+    if not result["ok"]:
+        on_runs_final([run_id])
+
+
+def enqueue_advance(job_id, tenant_id) -> None:
+    """Move the job on once the current transaction commits. Never raises."""
+
+    def go():
+        try:
+            from jobs import followups
+
+            followups.enqueue(advance, str(job_id), kind="upgrade", tenant_id=tenant_id)
+        except Exception:  # noqa: BLE001 - Redis down: from here
+            try:
+                advance(job_id)
+            except Exception:  # noqa: BLE001 - the next tick tries again
+                logger.exception("upgrade %s could not go on", job_id)
+
+    transaction.on_commit(go)
+
+
+def on_runs_final(deploy_run_ids) -> None:
+    """A device's deploy run became final."""
+    from .models import UpgradeDevice
+
+    for job_id, tenant_id in set(
+        UpgradeDevice.objects.filter(deploy_run_id__in=list(deploy_run_ids))
+        .values_list("job_id", "job__tenant_id")
+    ):
+        enqueue_advance(job_id, tenant_id)
+
+
+# ── what a person does ───────────────────────────────────────────────────────
+
+
+def approve(job, user) -> None:
+    job.approved_by, job.approved_at = user, timezone.now()
+    job.status = job.Status.READY
+    job.save(update_fields=["approved_by", "approved_at", "status", "updated_at"])
+
+
+def start(job, user) -> None:
+    """Start a ready job, or go on with a paused one."""
+    if job.status == job.Status.PAUSED:
+        job.accepted_failures = job.devices.filter(status="failed").count()
+        job.first_checked = not job.devices.filter(status__in=("pending", "running"),
+                                                   batch=0).exists()
+    job.started_by = user
+    job.started_at = job.started_at or timezone.now()
+    may, _never = window(job)
+    job.status = job.Status.RUNNING if may else job.Status.SCHEDULED
+    job.detail = ""
+    job.finished_at = None
+    job.save()
+    enqueue_advance(job.pk, job.tenant_id)
+
+
+def retry(job, user) -> int:
+    """Put the failed devices back, in front of what is left, and go on. One
+    of the first batch goes in the first batch again."""
+    failed = list(job.devices.filter(status="failed").order_by("batch", "position"))
+    left = list(job.devices.filter(status="pending").order_by("batch", "position"))
+    last = max(job.devices.exclude(status__in=("failed", "pending"))
+               .values_list("batch", flat=True), default=0)
+    n = 0
+    for row in [*failed, *left]:
+        if row.batch:
+            row.batch = max(last, 0) + 1 + n // max(job.batch_size, 1)
+            n += 1
+        row.status, row.detail, row.finished_at = "pending", "", None
+        row.save(update_fields=["batch", "status", "detail", "finished_at", "updated_at"])
+    job.status = job.Status.PAUSED
+    start(job, user)
+    return len(failed)
+
+
+def pause(job) -> None:
+    _set(job, job.Status.PAUSED, "Paused by a person. Devices that were busy finish.")
+
+
+def cancel(job) -> None:
+    job.devices.filter(status="pending").update(
+        status="skipped", detail="The upgrade was cancelled.", finished_at=timezone.now())
+    _set(job, job.Status.CANCELLED, "Devices that were busy finish.", final=True)
+
+
+# ── every minute ─────────────────────────────────────────────────────────────
+
+
+def poll_awx() -> int:
+    """Ask AWX how the jobs went that upgrades wait for."""
+    from core.ssrf import safe_get
+
+    from .models import DeployRun
+    from .script_targets import finalise
+
+    runs = DeployRun.objects.filter(
+        status="launched", wait_for_result=True, target__kind="awx", target__enabled=True,
+        tenant__is_active=True,
+    ).exclude(external_id="").select_related("target").order_by("target_id", "created_at")
+    down, closed = set(), []
+    for run in runs[:POLL_LIMIT]:
+        t = run.target
+        if t.pk in down:
+            continue
+        try:
+            resp = safe_get(
+                f"{t.base_url.rstrip('/')}/api/v2/jobs/{run.external_id}/",
+                headers={"Authorization": f"Bearer {t.token or ''}"}, timeout=10,
+                verify=t.ssl_verify)
+            job = resp.json() if resp.status_code == 200 else None
+        except Exception as exc:  # noqa: BLE001 - not reachable: ask again next time
+            logger.warning("AWX %s did not answer: %s", t.name, exc)
+            down.add(t.pk)
+            continue
+        if resp.status_code == 404:
+            outcome, detail = "failed", f"AWX no longer has job {run.external_id}."
+        elif not isinstance(job, dict):
+            down.add(t.pk)
+            continue
+        elif job.get("status") == AWX_OK:
+            outcome, detail = "succeeded", f"AWX job {run.external_id} succeeded."
+        elif job.get("status") in AWX_BAD:
+            outcome = "failed"
+            detail = f"AWX job {run.external_id}: {job['status']}."
+            if why := str(job.get("job_explanation") or "").strip():
+                detail += f" {why}"
+        else:
+            continue
+        if finalise(run.pk, outcome, detail):
+            closed.append(run.pk)
+    on_runs_final(closed)
+    return len(closed)
+
+
+def tick(now=None) -> None:
+    """Every minute: results from AWX, dispatches that never left the queue, and
+    every job that may go on."""
+    from .models import DeployRun, UpgradeJob
+    from .script_targets import finalise
+
+    now = now or timezone.now()
+    try:
+        poll_awx()
+    except Exception:  # noqa: BLE001
+        logger.exception("asking AWX about upgrades failed")
+    for pk in DeployRun.objects.filter(
+        event=EVENT, status="queued", result_deadline__lt=now
+    ).values_list("pk", flat=True):
+        finalise(pk, "failed", "It was never sent to the runner. Is a worker running?")
+    from django.db.models import Q
+
+    due = UpgradeJob.objects.filter(
+        Q(status__in=UpgradeJob.ACTIVE) | Q(devices__status="running"))
+    for job_id in list(due.values_list("pk", flat=True).distinct()):
+        try:
+            advance(job_id)
+        except Exception:  # noqa: BLE001 - one job never holds up the others
+            logger.exception("upgrade %s could not go on", job_id)

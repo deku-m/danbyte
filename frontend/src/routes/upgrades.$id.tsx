@@ -1,0 +1,377 @@
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Check, Pause, Play, RotateCcw, Square } from "lucide-react"
+import { useCallback, useMemo, useState } from "react"
+
+import { api } from "@/lib/api"
+import type { UpgradeJob, UpgradeJobDetail } from "@/lib/api"
+import { apiErrorToast } from "@/lib/api-toast"
+import { useMe } from "@/lib/use-me"
+import { useUrlTab } from "@/lib/use-url-tab"
+import { DeleteButton, EditButton } from "@/components/action-ribbon"
+import { ChangeLogPanel } from "@/components/audit/change-log-panel"
+import { JournalPanel } from "@/components/audit/journal-panel"
+import { TimeCell } from "@/components/cells/time-ago"
+import {
+  UpgradeStatusBadge,
+  isUpgradeActive,
+} from "@/components/cells/upgrade-status"
+import {
+  UpgradeProgress,
+  buildUpgradeDeviceColumns,
+} from "@/components/columns/upgrade-columns"
+import { ConfirmDialog } from "@/components/confirm-dialog"
+import { DataTable } from "@/components/data-table"
+import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
+import { KvCard, dash, mono } from "@/components/kv-card"
+import type { KvRow } from "@/components/kv-card"
+import { Loading } from "@/components/loading"
+import { QueryError } from "@/components/query-error"
+import { Button } from "@/components/ui/button"
+import { Section } from "@/components/ui/section"
+import { UpgradeDeleteDialog } from "@/components/upgrade-delete-dialog"
+
+export const Route = createFileRoute("/upgrades/$id")({
+  component: UpgradePage,
+})
+
+type Act = "approve" | "start" | "pause" | "cancel" | "retry"
+
+function UpgradePage() {
+  const { id } = Route.useParams()
+  const q = useQuery({
+    queryKey: ["upgrade", id],
+    queryFn: () => api<UpgradeJobDetail>(`/api/upgrades/${id}/`),
+    refetchInterval: (s) =>
+      s.state.data && isUpgradeActive(s.state.data) ? 5000 : false,
+  })
+  if (q.isLoading) return <Loading />
+  if (q.isError)
+    return (
+      <div className="p-6">
+        <QueryError error={q.error} />
+      </div>
+    )
+  if (!q.data) return null
+  return <Body job={q.data} />
+}
+
+const plural = (n: number) => (n === 1 ? "1 device" : `${n} devices`)
+
+/** What pressing the button does, before it does it. */
+function confirmText(act: Act, j: UpgradeJobDetail) {
+  const left = j.counts.pending
+  const when = j.maintenance
+    ? `They start while the maintenance ${j.maintenance.name} is on.`
+    : "This starts right away."
+  if (act === "cancel")
+    return {
+      title: `Cancel ${j.name}?`,
+      description: `${plural(left)} will not be upgraded, and this can't be started again. Devices that are busy finish.`,
+      label: "Cancel upgrade",
+      pending: "Cancelling…",
+    }
+  if (act === "retry")
+    return {
+      title: `Retry ${plural(j.counts.failed)}?`,
+      description: `${when} The failed ones go first${left ? `, then the ${plural(left)} that are left` : ""}. A device may restart.`,
+      label: "Retry failed",
+      pending: "Starting…",
+    }
+  const go = j.status === "paused"
+  return {
+    title: go ? `Continue ${j.name}?` : `Start ${j.name}?`,
+    description: `${plural(left)} go to ${j.version} with ${j.target.name}. ${when} A device may restart.`,
+    label: go ? "Continue" : "Start",
+    pending: "Starting…",
+  }
+}
+
+/** The one thing to know now: why it waits or stopped, or what to do. */
+function note(j: UpgradeJobDetail): string {
+  if (j.waits_for) return j.waits_for
+  if (j.detail) return j.detail
+  if (j.status !== "waiting" && j.status !== "ready") return ""
+  if (j.needs_approval)
+    return j.why_not_approve || "It waits for your approval."
+  return j.why_not_run
+}
+
+function Body({ job: j }: { job: UpgradeJobDetail }) {
+  const [tab, setTab] = useUrlTab<"overview" | "journal" | "history">(
+    "overview"
+  )
+  const nav = useNavigate()
+  const qc = useQueryClient()
+  const { canDo } = useMe()
+  const [asking, setAsking] = useState<Act | null>(null)
+  const [deleting, setDeleting] = useState<UpgradeJob | null>(null)
+  const goBack = useCallback(() => nav({ to: "/upgrades" }), [nav])
+
+  const act = useMutation({
+    mutationFn: (what: Act) =>
+      api<UpgradeJobDetail>(`/api/upgrades/${j.id}/${what}/`, {
+        method: "POST",
+      }),
+    onSuccess: (r) => {
+      qc.setQueryData(["upgrade", j.id], r)
+      qc.invalidateQueries({ queryKey: ["upgrades"] })
+      setAsking(null)
+    },
+    onError: (e) => {
+      apiErrorToast(e)
+      setAsking(null)
+      qc.invalidateQueries({ queryKey: ["upgrade", j.id] })
+    },
+  })
+
+  const editable = j.status === "waiting" || j.status === "ready"
+  const final = ["succeeded", "failed", "cancelled"].includes(j.status)
+  const canRun = canDo("upgradejob", "run")
+  const mayStart = canRun && !j.why_not_run
+  const active = j.status === "running" || j.status === "scheduled"
+  const message = note(j)
+  const columns = useMemo(
+    () => buildUpgradeDeviceColumns(j.version),
+    [j.version]
+  )
+  const text = confirmText(asking ?? "start", j)
+
+  const what: KvRow[] = [
+    {
+      label: "Platform",
+      value: j.platform.id ? (
+        <Link
+          to="/platforms/$id"
+          params={{ id: j.platform.id }}
+          className="link"
+        >
+          {j.platform.name}
+        </Link>
+      ) : (
+        j.platform.name
+      ),
+    },
+    { label: "Version", value: mono(j.version), copy: j.version },
+    {
+      label: "Automation target",
+      value: j.target.id ? (
+        <Link
+          to="/automation-targets/$id"
+          params={{ id: j.target.id }}
+          className="link"
+        >
+          {j.target.name}
+        </Link>
+      ) : (
+        j.target.name
+      ),
+    },
+    {
+      label: "Maintenance",
+      value: j.maintenance?.id ? (
+        <Link
+          to="/maintenance/$id/edit"
+          params={{ id: j.maintenance.id }}
+          className="link"
+        >
+          {j.maintenance.name}
+        </Link>
+      ) : (
+        (j.maintenance?.name ?? "None")
+      ),
+    },
+    {
+      label: "Order",
+      value: (
+        <span className="whitespace-normal">
+          {[
+            j.first_devices ? `${plural(j.first_devices)} first` : null,
+            j.first_devices && j.pause_after_first
+              ? "then wait for a person"
+              : null,
+            `${j.batch_size} at the same time`,
+          ]
+            .filter(Boolean)
+            .join(", ")}
+        </span>
+      ),
+    },
+    { label: "Stops after", value: `${plural(j.max_failures)} failed` },
+    { label: "Time per device", value: `${j.timeout_minutes} minutes` },
+    {
+      label: "Description",
+      value: j.description ? (
+        <span className="whitespace-normal">{j.description}</span>
+      ) : (
+        dash
+      ),
+    },
+  ]
+  const who: KvRow[] = [
+    { label: "Devices done", value: <UpgradeProgress counts={j.counts} /> },
+    {
+      label: "Made",
+      value: <Who name={j.created_by_name} at={j.created_at} />,
+    },
+    {
+      label: "Approved",
+      value: <Who name={j.approved_by_name} at={j.approved_at} />,
+    },
+    {
+      label: "Started",
+      value: <Who name={j.started_by_name} at={j.started_at} />,
+    },
+    { label: "Finished", value: <Who name={null} at={j.finished_at} /> },
+  ]
+
+  return (
+    <DetailShell
+      backTo="/upgrades"
+      backLabel="Software upgrades"
+      title={j.name}
+      presence={{ type: "upgradejob", id: j.id }}
+      actions={
+        <>
+          {canRun && active && (
+            <Button
+              writes="POST /api/upgrades/{}/pause/"
+              size="sm"
+              variant="outline"
+              onClick={() => act.mutate("pause")}
+              disabled={act.isPending}
+            >
+              <Pause className="h-3.5 w-3.5" /> Pause
+            </Button>
+          )}
+          {canRun && !final && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setAsking("cancel")}
+              disabled={act.isPending}
+            >
+              <Square className="h-3.5 w-3.5" /> Cancel upgrade
+            </Button>
+          )}
+          {mayStart &&
+            j.counts.failed > 0 &&
+            j.counts.running === 0 &&
+            (j.status === "paused" || j.status === "failed") && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setAsking("retry")}
+                disabled={act.isPending}
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> Retry failed
+              </Button>
+            )}
+          {j.needs_approval && !j.why_not_approve && (
+            <Button
+              writes="POST /api/upgrades/{}/approve/"
+              size="sm"
+              onClick={() => act.mutate("approve")}
+              disabled={act.isPending}
+            >
+              <Check className="h-3.5 w-3.5" /> Approve
+            </Button>
+          )}
+          {mayStart && (editable || j.status === "paused") && (
+            <Button
+              size="sm"
+              onClick={() => setAsking("start")}
+              disabled={act.isPending}
+            >
+              <Play className="h-3.5 w-3.5" />
+              {j.status === "paused" ? "Continue" : "Start"}
+            </Button>
+          )}
+        </>
+      }
+      edit={
+        editable &&
+        (j.permissions?.change ?? canDo("upgradejob", "change")) && (
+          <EditButton to="/upgrades/$id/edit" params={{ id: j.id }} />
+        )
+      }
+      remove={
+        !isUpgradeActive(j) &&
+        (j.permissions?.delete ?? canDo("upgradejob", "delete")) && (
+          <DeleteButton onClick={() => setDeleting(j)} />
+        )
+      }
+      hero={
+        <DetailHero
+          title={j.name}
+          badges={<UpgradeStatusBadge status={j.status} />}
+          subtitle={message || undefined}
+        />
+      }
+      tabs={[
+        { value: "overview", label: "Overview" },
+        { value: "journal", label: "Journal" },
+        { value: "history", label: "Change log" },
+      ]}
+      tab={tab}
+      onTabChange={(v) => setTab(v)}
+    >
+      <DetailTab value="overview">
+        <div className="grid grid-cols-1 gap-6">
+          <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+            <KvCard title="Upgrade" rows={what} />
+            <KvCard title="Progress" rows={who} />
+          </div>
+          <Section title="Devices" count={j.counts.total}>
+            <DataTable
+              data={j.devices}
+              columns={columns}
+              tableId="upgrade-devices"
+              flexColumn="detail"
+              embedded
+              searchable={j.devices.length > 10}
+            />
+            {j.hidden_devices > 0 && (
+              <p className="mt-2 text-xs text-muted-foreground">
+                {plural(j.hidden_devices)} in it that you can't see.
+              </p>
+            )}
+          </Section>
+        </div>
+      </DetailTab>
+      <DetailTab value="journal">
+        <JournalPanel objectType="integrations.upgradejob" objectId={j.id} />
+      </DetailTab>
+      <DetailTab value="history">
+        <ChangeLogPanel objectType="integrations.upgradejob" objectId={j.id} />
+      </DetailTab>
+      <ConfirmDialog
+        open={!!asking}
+        onOpenChange={(o) => !o && setAsking(null)}
+        title={text.title}
+        description={text.description}
+        confirmLabel={text.label}
+        pendingLabel={text.pending}
+        destructive={asking === "cancel"}
+        pending={act.isPending}
+        writes="POST /api/upgrades/{}/{}/"
+        onConfirm={() => asking && act.mutate(asking)}
+      />
+      <UpgradeDeleteDialog
+        job={deleting}
+        onOpenChange={(o) => !o && setDeleting(null)}
+        onDeleted={goBack}
+      />
+    </DetailShell>
+  )
+}
+
+function Who({ name, at }: { name: string | null; at: string | null }) {
+  if (!at) return dash
+  return (
+    <span className="flex flex-wrap items-center gap-x-2">
+      {name && <span>{name}</span>}
+      <TimeCell iso={at} />
+    </span>
+  )
+}

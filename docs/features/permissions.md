@@ -62,6 +62,7 @@ To see what somebody can do, open the user. A line at the top says it in words.
 | **view credits**, **view cost** | SLAs, support contracts | See the money |
 | **merge** | Change sets | [Put the changes live](change-sets.md#permissions) |
 | **approve**, **approve business** | Change sets | [Approve](change-sets/approval.md#permissions) them |
+| **run**, **approve** | Software upgrades | [Start or approve](software-upgrades.md#permissions) them |
 | **grant superuser** | Users | Make somebody a superuser, or take it away. Only without a limit to tenants. [Who can give it](#grant-superuser) |
 
 *Change* never includes them, so give each one yourself. Administrators have **deploy**, the money and those on change sets from the start. Operators have **merge**.

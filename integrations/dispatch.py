@@ -20,6 +20,8 @@ logger = logging.getLogger("danbyte.deploy")
 #: The event of the scheduled drift check. A run with it only looks: it is
 #: always a dry run, and only a target marked for it takes it.
 DRIFT = "drift"
+#: One device of a software upgrade job (``integrations.upgrades``).
+UPGRADE = "upgrade"
 
 
 def _device_payload(tenant, device_ids):
@@ -36,14 +38,14 @@ def _device_payload(tenant, device_ids):
 # plugin can add more (or override) via integrations.providers.
 
 
-def _awx_asks_for_job_type(url, headers, target) -> bool:
-    """Whether the job template lets a launch choose its job type (*Prompt on
-    launch*). AWX starts one that doesn't as the template says, and only lists
-    ``job_type`` under ``ignored_fields``, so it is read before."""
+def _awx_asks_for(what, url, headers, target) -> bool:
+    """Whether the job template lets a launch choose its job type or variables
+    (*Prompt on launch*). AWX starts one that doesn't as the template says, and
+    only lists the field under ``ignored_fields``, so it is read before."""
     resp = safe_get(url, headers=headers, timeout=15, verify=target.ssl_verify)
     if resp.status_code != 200:
         raise RuntimeError(f"AWX did not show the job template ({resp.status_code}).")
-    return bool(resp.json().get("ask_job_type_on_launch"))
+    return bool(resp.json().get(f"ask_{what}_on_launch"))
 
 
 def _awx_provider(target, payload, event):
@@ -57,11 +59,15 @@ def _awx_provider(target, payload, event):
     body = {"extra_vars": payload}
     how = ""
     if event == DRIFT:
-        if _awx_asks_for_job_type(url, headers, target):
+        if _awx_asks_for("job_type", url, headers, target):
             body["job_type"] = "check"
             how = " in check mode"
         else:
             how = " with the job type of its template"
+    if event == UPGRADE and not _awx_asks_for("variables", url, headers, target):
+        return "failed", (
+            "The job template would not get the device and the image. Turn on Prompt on "
+            "launch for its variables in AWX.")
     resp = safe_post(
         url,
         json=body,
@@ -72,11 +78,23 @@ def _awx_provider(target, payload, event):
     if resp.status_code in (200, 201, 202):
         job = ""
         try:
-            job = f" (job {resp.json().get('id')})"
+            number = resp.json().get("id")
+            job = f" (job {number})"
+            _remember_job(number)
         except Exception:  # noqa: BLE001
             pass
         return "launched", f"AWX job launched{how}{job}."
     return "failed", f"AWX returned {resp.status_code}: {resp.text[:300]}"
+
+
+def _remember_job(number) -> None:
+    """Keep the AWX job id on the deploy run, to ask later how it went."""
+    from .models import DeployRun
+    from .script_targets import current_dispatch
+
+    ctx = current_dispatch.get()
+    if ctx is not None and ctx.run is not None and isinstance(number, int):
+        DeployRun.objects.filter(pk=ctx.run.pk).update(external_id=str(number))
 
 
 def _webhook_provider(target, payload, event):
@@ -360,11 +378,12 @@ def connect() -> None:
         DeployPipelineRun,
         DeployPipelineStep,
         DeployRun,
+        UpgradeJob,
         Webhook,
     )
 
     skip = {AutomationTarget, DeployRun, Webhook, DeployPipeline, DeployPipelineRun,
-            DeployPipelineStep}
+            DeployPipelineStep, UpgradeJob}
     for slug, entry in _registry().items():
         model = entry["model"]
         if model in skip:

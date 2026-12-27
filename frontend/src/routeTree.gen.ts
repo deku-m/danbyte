@@ -522,6 +522,9 @@ import { Route as TunnelGroupsNewRouteImport } from './routes/tunnel-groups.new'
 import { Route as TunnelsIndexRouteImport } from './routes/tunnels.index'
 import { Route as TunnelsIdRouteImport } from './routes/tunnels.$id'
 import { Route as TunnelsNewRouteImport } from './routes/tunnels.new'
+import { Route as UpgradesIndexRouteImport } from './routes/upgrades.index'
+import { Route as UpgradesIdRouteImport } from './routes/upgrades.$id'
+import { Route as UpgradesNewRouteImport } from './routes/upgrades.new'
 import { Route as UsersIndexRouteImport } from './routes/users.index'
 import { Route as UsersNewRouteImport } from './routes/users.new'
 import { Route as VirtualChassisIndexRouteImport } from './routes/virtual-chassis.index'
@@ -685,6 +688,7 @@ import { Route as TagsIdEditRouteImport } from './routes/tags.$id_.edit'
 import { Route as TenantsIdEditRouteImport } from './routes/tenants.$id_.edit'
 import { Route as TunnelGroupsIdEditRouteImport } from './routes/tunnel-groups.$id_.edit'
 import { Route as TunnelsIdEditRouteImport } from './routes/tunnels.$id_.edit'
+import { Route as UpgradesIdEditRouteImport } from './routes/upgrades.$id_.edit'
 import { Route as UsersIdEditRouteImport } from './routes/users.$id_.edit'
 import { Route as VirtualChassisIdEditRouteImport } from './routes/virtual-chassis.$id_.edit'
 import { Route as VirtualMachinesIdEditRouteImport } from './routes/virtual-machines.$id_.edit'
@@ -3275,6 +3279,21 @@ const TunnelsNewRoute = TunnelsNewRouteImport.update({
   path: '/new',
   getParentRoute: () => TunnelsRoute,
 } as any)
+const UpgradesIndexRoute = UpgradesIndexRouteImport.update({
+  id: '/upgrades/',
+  path: '/upgrades/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const UpgradesIdRoute = UpgradesIdRouteImport.update({
+  id: '/upgrades/$id',
+  path: '/upgrades/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const UpgradesNewRoute = UpgradesNewRouteImport.update({
+  id: '/upgrades/new',
+  path: '/upgrades/new',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const UsersIndexRoute = UsersIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -4093,6 +4112,11 @@ const TunnelsIdEditRoute = TunnelsIdEditRouteImport.update({
   path: '/$id/edit',
   getParentRoute: () => TunnelsRoute,
 } as any)
+const UpgradesIdEditRoute = UpgradesIdEditRouteImport.update({
+  id: '/upgrades/$id_/edit',
+  path: '/upgrades/$id/edit',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const UsersIdEditRoute = UsersIdEditRouteImport.update({
   id: '/$id_/edit',
   path: '/$id/edit',
@@ -4596,6 +4620,8 @@ export interface FileRoutesByFullPath {
   '/tunnel-groups/new': typeof TunnelGroupsNewRoute
   '/tunnels/$id': typeof TunnelsIdRoute
   '/tunnels/new': typeof TunnelsNewRoute
+  '/upgrades/$id': typeof UpgradesIdRoute
+  '/upgrades/new': typeof UpgradesNewRoute
   '/users/new': typeof UsersNewRoute
   '/virtual-chassis/$id': typeof VirtualChassisIdRoute
   '/virtual-chassis/bulk-edit': typeof VirtualChassisBulkEditRoute
@@ -4748,6 +4774,7 @@ export interface FileRoutesByFullPath {
   '/topology/': typeof TopologyIndexRoute
   '/tunnel-groups/': typeof TunnelGroupsIndexRoute
   '/tunnels/': typeof TunnelsIndexRoute
+  '/upgrades/': typeof UpgradesIndexRoute
   '/users/': typeof UsersIndexRoute
   '/virtual-chassis/': typeof VirtualChassisIndexRoute
   '/virtual-machines/': typeof VirtualMachinesIndexRoute
@@ -4881,6 +4908,7 @@ export interface FileRoutesByFullPath {
   '/tenants/$id/edit': typeof TenantsIdEditRoute
   '/tunnel-groups/$id/edit': typeof TunnelGroupsIdEditRoute
   '/tunnels/$id/edit': typeof TunnelsIdEditRoute
+  '/upgrades/$id/edit': typeof UpgradesIdEditRoute
   '/users/$id/edit': typeof UsersIdEditRoute
   '/virtual-chassis/$id/edit': typeof VirtualChassisIdEditRoute
   '/virtual-machines/$id/edit': typeof VirtualMachinesIdEditRoute
@@ -5209,6 +5237,8 @@ export interface FileRoutesByTo {
   '/tunnel-groups/new': typeof TunnelGroupsNewRoute
   '/tunnels/$id': typeof TunnelsIdRoute
   '/tunnels/new': typeof TunnelsNewRoute
+  '/upgrades/$id': typeof UpgradesIdRoute
+  '/upgrades/new': typeof UpgradesNewRoute
   '/users/new': typeof UsersNewRoute
   '/virtual-chassis/$id': typeof VirtualChassisIdRoute
   '/virtual-chassis/bulk-edit': typeof VirtualChassisBulkEditRoute
@@ -5361,6 +5391,7 @@ export interface FileRoutesByTo {
   '/topology': typeof TopologyIndexRoute
   '/tunnel-groups': typeof TunnelGroupsIndexRoute
   '/tunnels': typeof TunnelsIndexRoute
+  '/upgrades': typeof UpgradesIndexRoute
   '/users': typeof UsersIndexRoute
   '/virtual-chassis': typeof VirtualChassisIndexRoute
   '/virtual-machines': typeof VirtualMachinesIndexRoute
@@ -5494,6 +5525,7 @@ export interface FileRoutesByTo {
   '/tenants/$id/edit': typeof TenantsIdEditRoute
   '/tunnel-groups/$id/edit': typeof TunnelGroupsIdEditRoute
   '/tunnels/$id/edit': typeof TunnelsIdEditRoute
+  '/upgrades/$id/edit': typeof UpgradesIdEditRoute
   '/users/$id/edit': typeof UsersIdEditRoute
   '/virtual-chassis/$id/edit': typeof VirtualChassisIdEditRoute
   '/virtual-machines/$id/edit': typeof VirtualMachinesIdEditRoute
@@ -5909,6 +5941,8 @@ export interface FileRoutesById {
   '/tunnel-groups/new': typeof TunnelGroupsNewRoute
   '/tunnels/$id': typeof TunnelsIdRoute
   '/tunnels/new': typeof TunnelsNewRoute
+  '/upgrades/$id': typeof UpgradesIdRoute
+  '/upgrades/new': typeof UpgradesNewRoute
   '/users/new': typeof UsersNewRoute
   '/virtual-chassis/$id': typeof VirtualChassisIdRoute
   '/virtual-chassis/bulk-edit': typeof VirtualChassisBulkEditRoute
@@ -6061,6 +6095,7 @@ export interface FileRoutesById {
   '/topology/': typeof TopologyIndexRoute
   '/tunnel-groups/': typeof TunnelGroupsIndexRoute
   '/tunnels/': typeof TunnelsIndexRoute
+  '/upgrades/': typeof UpgradesIndexRoute
   '/users/': typeof UsersIndexRoute
   '/virtual-chassis/': typeof VirtualChassisIndexRoute
   '/virtual-machines/': typeof VirtualMachinesIndexRoute
@@ -6194,6 +6229,7 @@ export interface FileRoutesById {
   '/tenants/$id_/edit': typeof TenantsIdEditRoute
   '/tunnel-groups/$id_/edit': typeof TunnelGroupsIdEditRoute
   '/tunnels/$id_/edit': typeof TunnelsIdEditRoute
+  '/upgrades/$id_/edit': typeof UpgradesIdEditRoute
   '/users/$id_/edit': typeof UsersIdEditRoute
   '/virtual-chassis/$id_/edit': typeof VirtualChassisIdEditRoute
   '/virtual-machines/$id_/edit': typeof VirtualMachinesIdEditRoute
@@ -6610,6 +6646,8 @@ export interface FileRouteTypes {
     | '/tunnel-groups/new'
     | '/tunnels/$id'
     | '/tunnels/new'
+    | '/upgrades/$id'
+    | '/upgrades/new'
     | '/users/new'
     | '/virtual-chassis/$id'
     | '/virtual-chassis/bulk-edit'
@@ -6762,6 +6800,7 @@ export interface FileRouteTypes {
     | '/topology/'
     | '/tunnel-groups/'
     | '/tunnels/'
+    | '/upgrades/'
     | '/users/'
     | '/virtual-chassis/'
     | '/virtual-machines/'
@@ -6895,6 +6934,7 @@ export interface FileRouteTypes {
     | '/tenants/$id/edit'
     | '/tunnel-groups/$id/edit'
     | '/tunnels/$id/edit'
+    | '/upgrades/$id/edit'
     | '/users/$id/edit'
     | '/virtual-chassis/$id/edit'
     | '/virtual-machines/$id/edit'
@@ -7223,6 +7263,8 @@ export interface FileRouteTypes {
     | '/tunnel-groups/new'
     | '/tunnels/$id'
     | '/tunnels/new'
+    | '/upgrades/$id'
+    | '/upgrades/new'
     | '/users/new'
     | '/virtual-chassis/$id'
     | '/virtual-chassis/bulk-edit'
@@ -7375,6 +7417,7 @@ export interface FileRouteTypes {
     | '/topology'
     | '/tunnel-groups'
     | '/tunnels'
+    | '/upgrades'
     | '/users'
     | '/virtual-chassis'
     | '/virtual-machines'
@@ -7508,6 +7551,7 @@ export interface FileRouteTypes {
     | '/tenants/$id/edit'
     | '/tunnel-groups/$id/edit'
     | '/tunnels/$id/edit'
+    | '/upgrades/$id/edit'
     | '/users/$id/edit'
     | '/virtual-chassis/$id/edit'
     | '/virtual-machines/$id/edit'
@@ -7922,6 +7966,8 @@ export interface FileRouteTypes {
     | '/tunnel-groups/new'
     | '/tunnels/$id'
     | '/tunnels/new'
+    | '/upgrades/$id'
+    | '/upgrades/new'
     | '/users/new'
     | '/virtual-chassis/$id'
     | '/virtual-chassis/bulk-edit'
@@ -8074,6 +8120,7 @@ export interface FileRouteTypes {
     | '/topology/'
     | '/tunnel-groups/'
     | '/tunnels/'
+    | '/upgrades/'
     | '/users/'
     | '/virtual-chassis/'
     | '/virtual-machines/'
@@ -8207,6 +8254,7 @@ export interface FileRouteTypes {
     | '/tenants/$id_/edit'
     | '/tunnel-groups/$id_/edit'
     | '/tunnels/$id_/edit'
+    | '/upgrades/$id_/edit'
     | '/users/$id_/edit'
     | '/virtual-chassis/$id_/edit'
     | '/virtual-machines/$id_/edit'
@@ -8433,6 +8481,8 @@ export interface RootRouteChildren {
   TagRulesIdRoute: typeof TagRulesIdRoute
   TagRulesNewRoute: typeof TagRulesNewRoute
   TagRulesReadyMadeRoute: typeof TagRulesReadyMadeRoute
+  UpgradesIdRoute: typeof UpgradesIdRoute
+  UpgradesNewRoute: typeof UpgradesNewRoute
   VirtualMachinesIdRoute: typeof VirtualMachinesIdRoute
   VirtualMachinesNewRoute: typeof VirtualMachinesNewRoute
   VirtualSwitchesIdRoute: typeof VirtualSwitchesIdRoute
@@ -8490,6 +8540,7 @@ export interface RootRouteChildren {
   ServicenowIndexRoute: typeof ServicenowIndexRoute
   ServicesIndexRoute: typeof ServicesIndexRoute
   SoftwareImagesIndexRoute: typeof SoftwareImagesIndexRoute
+  UpgradesIndexRoute: typeof UpgradesIndexRoute
   VirtualMachinesIndexRoute: typeof VirtualMachinesIndexRoute
   VirtualSwitchesIndexRoute: typeof VirtualSwitchesIndexRoute
   VirtualTopologyIndexRoute: typeof VirtualTopologyIndexRoute
@@ -8536,6 +8587,7 @@ export interface RootRouteChildren {
   SilencesIdEditRoute: typeof SilencesIdEditRoute
   SoftwareImagesIdEditRoute: typeof SoftwareImagesIdEditRoute
   TagRulesIdEditRoute: typeof TagRulesIdEditRoute
+  UpgradesIdEditRoute: typeof UpgradesIdEditRoute
   VirtualMachinesIdEditRoute: typeof VirtualMachinesIdEditRoute
   VmGroupsIdEditRoute: typeof VmGroupsIdEditRoute
   VulnerabilitiesExceptionsIdRoute: typeof VulnerabilitiesExceptionsIdRoute
@@ -12145,6 +12197,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof TunnelsNewRouteImport
       parentRoute: typeof TunnelsRoute
     }
+    '/upgrades/': {
+      id: '/upgrades/'
+      path: '/upgrades'
+      fullPath: '/upgrades/'
+      preLoaderRoute: typeof UpgradesIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/upgrades/$id': {
+      id: '/upgrades/$id'
+      path: '/upgrades/$id'
+      fullPath: '/upgrades/$id'
+      preLoaderRoute: typeof UpgradesIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/upgrades/new': {
+      id: '/upgrades/new'
+      path: '/upgrades/new'
+      fullPath: '/upgrades/new'
+      preLoaderRoute: typeof UpgradesNewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/users/': {
       id: '/users/'
       path: '/'
@@ -13285,6 +13358,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/tunnels/$id/edit'
       preLoaderRoute: typeof TunnelsIdEditRouteImport
       parentRoute: typeof TunnelsRoute
+    }
+    '/upgrades/$id_/edit': {
+      id: '/upgrades/$id_/edit'
+      path: '/upgrades/$id/edit'
+      fullPath: '/upgrades/$id/edit'
+      preLoaderRoute: typeof UpgradesIdEditRouteImport
+      parentRoute: typeof rootRouteImport
     }
     '/users/$id_/edit': {
       id: '/users/$id_/edit'
@@ -15230,6 +15310,8 @@ const rootRouteChildren: RootRouteChildren = {
   TagRulesIdRoute: TagRulesIdRoute,
   TagRulesNewRoute: TagRulesNewRoute,
   TagRulesReadyMadeRoute: TagRulesReadyMadeRoute,
+  UpgradesIdRoute: UpgradesIdRoute,
+  UpgradesNewRoute: UpgradesNewRoute,
   VirtualMachinesIdRoute: VirtualMachinesIdRoute,
   VirtualMachinesNewRoute: VirtualMachinesNewRoute,
   VirtualSwitchesIdRoute: VirtualSwitchesIdRoute,
@@ -15287,6 +15369,7 @@ const rootRouteChildren: RootRouteChildren = {
   ServicenowIndexRoute: ServicenowIndexRoute,
   ServicesIndexRoute: ServicesIndexRoute,
   SoftwareImagesIndexRoute: SoftwareImagesIndexRoute,
+  UpgradesIndexRoute: UpgradesIndexRoute,
   VirtualMachinesIndexRoute: VirtualMachinesIndexRoute,
   VirtualSwitchesIndexRoute: VirtualSwitchesIndexRoute,
   VirtualTopologyIndexRoute: VirtualTopologyIndexRoute,
@@ -15333,6 +15416,7 @@ const rootRouteChildren: RootRouteChildren = {
   SilencesIdEditRoute: SilencesIdEditRoute,
   SoftwareImagesIdEditRoute: SoftwareImagesIdEditRoute,
   TagRulesIdEditRoute: TagRulesIdEditRoute,
+  UpgradesIdEditRoute: UpgradesIdEditRoute,
   VirtualMachinesIdEditRoute: VirtualMachinesIdEditRoute,
   VmGroupsIdEditRoute: VmGroupsIdEditRoute,
   VulnerabilitiesExceptionsIdRoute: VulnerabilitiesExceptionsIdRoute,

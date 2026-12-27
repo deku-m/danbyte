@@ -14692,6 +14692,114 @@ export interface SoftwareImage {
   updated_at: string
 }
 
+export type UpgradeJobStatus =
+  | "waiting"
+  | "ready"
+  | "scheduled"
+  | "running"
+  | "paused"
+  | "succeeded"
+  | "failed"
+  | "cancelled"
+
+export type UpgradeDeviceStatus =
+  "pending" | "running" | "succeeded" | "failed" | "skipped"
+
+/** Brings devices of one platform to one version (#395). The tenant's own
+ * runner installs; Danbyte plans and follows. */
+export interface UpgradeJob {
+  id: string
+  numid: number | null
+  name: string
+  description: string
+  /** `id` is null once the object was deleted; the name stays. */
+  platform: { id: string | null; name: string }
+  version: string
+  target: { id: string | null; name: string }
+  maintenance: {
+    id: string | null
+    name: string
+    starts_at?: string | null
+    ends_at?: string | null
+  } | null
+  first_devices: number
+  pause_after_first: boolean
+  batch_size: number
+  max_failures: number
+  timeout_minutes: number
+  status: UpgradeJobStatus
+  status_display: string
+  /** Why it paused or failed. */
+  detail: string
+  /** Why a scheduled one doesn't start yet. */
+  waits_for: string
+  counts: Record<UpgradeDeviceStatus | "total", number>
+  created_by_name: string | null
+  approved_by_name: string | null
+  approved_at: string | null
+  started_by_name: string | null
+  started_at: string | null
+  finished_at: string | null
+  permissions?: { change: boolean; delete: boolean }
+  created_at: string
+  updated_at: string
+}
+
+export interface UpgradeDevice {
+  id: string
+  device: string | null
+  device_name: string
+  /** 0 is the first batch. */
+  batch: number
+  from_version: string
+  /** What the device reports now. */
+  current_version: string
+  status: UpgradeDeviceStatus
+  status_display: string
+  detail: string
+  image_file: string
+  attempt: number
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface UpgradeJobDetail extends UpgradeJob {
+  devices: UpgradeDevice[]
+  /** Devices in it that the caller can't see. */
+  hidden_devices: number
+  needs_approval: boolean
+  /** Why the caller can't approve or run it; "" when they can. */
+  why_not_approve: string
+  why_not_run: string
+}
+
+export interface UpgradeCandidate {
+  id: string
+  name: string
+  site: string | null
+  role: string | null
+  device_type: string
+  software_version: string
+  software_target: string
+  why_not: string
+  suggested: boolean
+}
+
+export interface UpgradeJobWritePayload {
+  name: string
+  description: string
+  platform_id: string
+  version: string
+  target_id: string
+  maintenance_id: string | null
+  device_ids: string[]
+  first_devices: number
+  pause_after_first: boolean
+  batch_size: number
+  max_failures: number
+  timeout_minutes: number
+}
+
 export interface SoftwareImageWritePayload {
   platform_id: string
   version: string
@@ -15893,6 +16001,8 @@ export interface AutomationTarget {
   auto_on_change: boolean
   /** The scheduled drift check starts it for every device. */
   drift_check: boolean
+  /** Software upgrade jobs may use it. */
+  upgrades: boolean
   object_types: string[]
   created_at: string
   updated_at: string
@@ -15910,6 +16020,7 @@ export interface AutomationTargetWritePayload {
   extra_vars?: Record<string, unknown>
   auto_on_change?: boolean
   drift_check?: boolean
+  upgrades?: boolean
   object_types?: string[]
 }
 

@@ -124,6 +124,7 @@ describe("app sidebar sections", () => {
       "/vulnerabilities",
       "/windows-updates",
       "/software-images",
+      "/upgrades",
       "/eol-products",
       "/support-contracts",
     ])

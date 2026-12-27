@@ -19,6 +19,7 @@ const INTEGRATION_NAMES: Record<string, string> = {
   oxidized: "Oxidized",
   servicenow: "ServiceNow",
   catalyst: "Catalyst Center",
+  upgrades: "Software upgrades",
 }
 
 /** Nav URL → the toggles that open it, from the same sidebar model that hides

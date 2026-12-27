@@ -21,6 +21,7 @@ import {
   invalidateSoftwareTargets,
 } from "@/components/software-target-dialog"
 import { Button } from "@/components/ui/button"
+import { PlanUpgradeButton } from "@/components/plan-upgrade-button"
 
 /** A platform's Software tab (#395): what its devices should run, and the
  * images there are of it. */
@@ -187,13 +188,19 @@ function Images({ platform }: { platform: Platform }) {
   return (
     <section className="space-y-2">
       <Head title="Images">
-        {canDo("softwareimage", "add") && (
-          <Button size="sm" variant="outline" asChild>
-            <Link to="/software-images/new" search={{ platform: platform.id }}>
-              Add image
-            </Link>
-          </Button>
-        )}
+        <span className="flex flex-wrap items-center gap-2">
+          <PlanUpgradeButton platformId={platform.id} />
+          {canDo("softwareimage", "add") && (
+            <Button size="sm" variant="outline" asChild>
+              <Link
+                to="/software-images/new"
+                search={{ platform: platform.id }}
+              >
+                Add image
+              </Link>
+            </Button>
+          )}
+        </span>
       </Head>
       {q.isLoading ? (
         <Loading />

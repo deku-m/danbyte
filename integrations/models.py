@@ -146,6 +146,13 @@ class AutomationTarget(TimestampedModel):
         help_text="Use for scheduled drift checks. Only for jobs that check and "
                   "never change a device.",
     )
+    #: Software upgrade jobs may use this target. Only for a job that installs
+    #: the image it is told to: any other would do its own work instead.
+    upgrades = models.BooleanField(
+        default=False, db_default=False,
+        help_text="Use for software upgrades. Only for jobs that install the image "
+                  "Danbyte sends.",
+    )
     object_types = models.JSONField(
         default=list,
         help_text="Object-type slugs this target can deploy (default: device).",
@@ -229,6 +236,8 @@ class DeployRun(TimestampedModel):
     #: ``launched`` until the callback, or fails at ``result_deadline``.
     wait_for_result = models.BooleanField(default=False, db_default=False)
     result_deadline = models.DateTimeField(null=True, blank=True)
+    #: What the runner calls this run (the AWX job id), to ask how it went.
+    external_id = models.CharField(max_length=64, blank=True, default="", db_default="")
     #: Lines a runner reported through the result callback. Append-only,
     #: capped (see ``script_targets.LOG_LIMIT``).
     log = models.TextField(blank=True, default="", db_default="")
@@ -376,6 +385,143 @@ class DeployPipelineRun(NumIdMixin, TimestampedModel):
     def event(self) -> str:
         """The deploy event each step is dispatched with."""
         return "auto" if self.trigger == "on_change" else "manual"
+
+
+class UpgradeJob(NumIdMixin, TimestampedModel):
+    """Bring some devices of one platform to one software version (#395).
+
+    Danbyte never installs anything: each device is one dispatch
+    (:class:`DeployRun`) to the tenant's own runner. The devices go in batches,
+    the first ones alone, and too many failures stop the job. See
+    ``integrations.upgrades``."""
+
+    class Status(models.TextChoices):
+        WAITING = "waiting", "Waiting for approval"
+        READY = "ready", "Ready"
+        SCHEDULED = "scheduled", "Scheduled"
+        RUNNING = "running", "Running"
+        PAUSED = "paused", "Paused"
+        SUCCEEDED = "succeeded", "Succeeded"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    #: What may still be changed: nothing has started.
+    EDITABLE = (Status.WAITING, Status.READY)
+    #: Devices may start by themselves.
+    ACTIVE = (Status.SCHEDULED, Status.RUNNING)
+    FINAL = (Status.SUCCEEDED, Status.FAILED, Status.CANCELLED)
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        "core.Tenant", on_delete=models.CASCADE, related_name="upgrade_jobs"
+    )
+    name = models.CharField(max_length=128)
+    description = models.TextField(blank=True, default="")
+    platform = models.ForeignKey(
+        "api.Platform", on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    platform_name = models.CharField(max_length=128)
+    version = models.CharField(max_length=128)
+    target = models.ForeignKey(
+        AutomationTarget, on_delete=models.SET_NULL, null=True, related_name="upgrade_jobs"
+    )
+    target_name = models.CharField(max_length=128)
+
+    #: How many go first, alone. 0: no first batch.
+    first_devices = models.PositiveSmallIntegerField(default=1)
+    #: Wait for a person after the first batch.
+    pause_after_first = models.BooleanField(default=True)
+    #: How many go at the same time after that.
+    batch_size = models.PositiveSmallIntegerField(default=5)
+    #: Stop at this many failed devices.
+    max_failures = models.PositiveSmallIntegerField(default=1)
+    #: Failed devices that a person accepted by going on: not counted again.
+    accepted_failures = models.PositiveSmallIntegerField(default=0)
+    #: A person went on after the first batch.
+    first_checked = models.BooleanField(default=False)
+    #: How long the runner may take for one device.
+    timeout_minutes = models.PositiveIntegerField(default=60)
+
+    #: Devices start only while this maintenance is on. ``in_window`` stays
+    #: when it is deleted, so that the job doesn't start at any time instead.
+    maintenance = models.ForeignKey(
+        "monitoring.MaintenanceEvent", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="upgrade_jobs",
+    )
+    in_window = models.BooleanField(default=False)
+
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.WAITING)
+    #: Why it paused or failed, in a sentence.
+    detail = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    #: Who changed it last: they don't approve it either.
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    approved_at = models.DateTimeField(null=True, blank=True)
+    #: Who pressed Start (or went on with it) last. It runs with their rights.
+    started_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["tenant", "status"])]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class UpgradeDevice(TimestampedModel):
+    """One device in an :class:`UpgradeJob` and how it went."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Waiting"
+        RUNNING = "running", "Running"
+        SUCCEEDED = "succeeded", "Succeeded"
+        FAILED = "failed", "Failed"
+        SKIPPED = "skipped", "Not done"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    job = models.ForeignKey(UpgradeJob, on_delete=models.CASCADE, related_name="devices")
+    device = models.ForeignKey(
+        "api.Device", on_delete=models.SET_NULL, null=True, related_name="upgrades"
+    )
+    device_name = models.CharField(max_length=255)
+    #: 0 is the first batch. Batches go in order.
+    batch = models.PositiveSmallIntegerField(default=0)
+    position = models.PositiveIntegerField(default=0)
+    from_version = models.CharField(max_length=128, blank=True, default="")
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    detail = models.TextField(blank=True, default="")
+    #: The file that was sent, as it was called then.
+    image_file = models.CharField(max_length=255, blank=True, default="")
+    deploy_run = models.OneToOneField(
+        DeployRun, on_delete=models.SET_NULL, null=True, related_name="upgrade_device"
+    )
+    attempt = models.PositiveSmallIntegerField(default=0)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["job", "batch", "position"]
+        constraints = [
+            models.UniqueConstraint(fields=["job", "device"], name="uniq_upgradedevice_job_device"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.device_name} · {self.status}"
+
+    @property
+    def tenant_id(self):
+        return self.job.tenant_id if self.job_id else None
 
 
 class ConfigPush(TimestampedModel):
@@ -661,6 +807,12 @@ class IntegrationSettings(SettingsRow):
     #: Read devices from a Cisco Catalyst Center. Off until an admin turns it
     #: on; Danbyte never writes to the controller.
     catalyst_enabled = models.BooleanField(default=False, db_default=False)
+    #: Software upgrade jobs (#395): Danbyte plans and follows, the tenant's own
+    #: runner installs. Off until an admin turns it on, and re-checked before
+    #: each device.
+    upgrades_enabled = models.BooleanField(default=False, db_default=False)
+    #: An upgrade job may start without a second person who approves it.
+    upgrades_solo_enabled = models.BooleanField(default=False, db_default=False)
 
     class Meta:
         verbose_name_plural = "integration settings"

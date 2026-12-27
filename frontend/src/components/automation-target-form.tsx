@@ -49,6 +49,7 @@ export function AutomationTargetForm({
     target?.auto_on_change ?? false
   )
   const [driftCheck, setDriftCheck] = useState(target?.drift_check ?? false)
+  const [upgrades, setUpgrades] = useState(target?.upgrades ?? false)
   const [extraVars, setExtraVars] = useState(
     target?.extra_vars && Object.keys(target.extra_vars).length
       ? JSON.stringify(target.extra_vars, null, 2)
@@ -68,6 +69,7 @@ export function AutomationTargetForm({
     setSslVerify(target.ssl_verify)
     setAutoOnChange(target.auto_on_change)
     setDriftCheck(target.drift_check)
+    setUpgrades(target.upgrades)
     setExtraVars(
       Object.keys(target.extra_vars ?? {}).length
         ? JSON.stringify(target.extra_vars, null, 2)
@@ -98,6 +100,7 @@ export function AutomationTargetForm({
         ssl_verify: sslVerify,
         auto_on_change: autoOnChange,
         drift_check: driftCheck,
+        upgrades,
         extra_vars: extra,
         object_types: ["device"],
       }
@@ -229,6 +232,12 @@ export function AutomationTargetForm({
           checked={driftCheck}
           onChange={setDriftCheck}
           hint="Only for jobs that check and never change a device"
+        />
+        <FormCheckbox
+          label="Use for software upgrades"
+          checked={upgrades}
+          onChange={setUpgrades}
+          hint="Only for jobs that install the image Danbyte sends"
         />
         <FormTextarea
           label="Extra vars (JSON)"

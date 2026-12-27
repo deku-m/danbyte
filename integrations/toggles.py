@@ -29,6 +29,8 @@ KEYS = {
     "discovery": "discovery_enabled",
     "servicenow": "servicenow_enabled",
     "catalyst": "catalyst_enabled",
+    "upgrades": "upgrades_enabled",
+    "upgrades_solo": "upgrades_solo_enabled",
 }
 
 #: Keys that also need a deployment-wide switch: the tenant toggle alone

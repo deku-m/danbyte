@@ -85,6 +85,9 @@ CAPABILITY_VERBS: dict[str, list[str]] = {
     # Execute a script, and mark one trusted (trusted scripts reach the
     # database directly, so that verb is its own grant).
     "script": ["run", "trust"],
+    # A software upgrade job (#395). run: start it, go on with it and retry.
+    # approve: be the second person. Neither is implied by change.
+    "upgradejob": ["run", "approve"],
     # Make a blueprint's objects at a site (#542). Never implied by change or
     # add; each object still needs add on its own type at that site.
     "blueprint": ["deploy"],
@@ -450,6 +453,7 @@ _ENTRIES: list[tuple[str, str, str]] = [
     ("integrations.DeployRun", "Config deploy runs", "Integrations"),
     ("integrations.DeployPipeline", "Deploy pipelines", "Integrations"),
     ("integrations.DeployPipelineRun", "Deploy pipeline runs", "Integrations"),
+    ("integrations.UpgradeJob", "Software upgrades", "Integrations"),
     ("integrations.DeviceConfigSnapshot", "Device config snapshots", "Integrations"),
     ("integrations.DeviceConfigState", "Device config state", "Integrations"),
     ("integrations.WindowsServerConnection", "Windows server connections", "Integrations"),

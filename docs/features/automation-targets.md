@@ -20,7 +20,7 @@ Danbyte can start a job in AWX, call a webhook or run a [script](scripts.md) for
 
 An internal address must be [allowed first](external-sync.md#turning-it-on). The token is never shown again.
 
-**Extra vars (JSON)** go along each time. **Auto-deploy on change** starts it when a device is saved. **Use for scheduled drift checks** is only for jobs that check and never change a device, see [Config drift](iac-runner.md#scheduled-drift-checks).
+**Extra vars (JSON)** go along each time. **Auto-deploy on change** starts it when a device is saved. **Use for scheduled drift checks** is only for jobs that check and never change a device, see [Config drift](iac-runner.md#scheduled-drift-checks). **Use for software upgrades** is only for jobs that install the image Danbyte sends, see [Software upgrades](software-upgrades.md).
 
 ## Deploy {#deploy-runs-retries-and-remediate}
 
@@ -31,7 +31,7 @@ Open the device, its **Config** tab, and press **Deploy**. Choose one target or 
 | Status | |
 |---|---|
 | `queued` | Waits for a worker |
-| `launched` | The runner has it. AWX stays at this, and so does a webhook that doesn't report back |
+| `launched` | The runner has it. AWX stays at this, except in a [software upgrade](software-upgrades.md), and so does a webhook that doesn't report back |
 | `succeeded`, `failed` | The result |
 
 ## Report back from a webhook {#reporting-the-outcome-from-a-webhook-runner}

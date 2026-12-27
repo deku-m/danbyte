@@ -137,6 +137,7 @@ CHANGES: dict[str, frozenset[str]] = {k: frozenset(v) for k, v in {
     "integrations.netboximportrun": ("finished_at", "started_at"),
     "integrations.servicenowconnection": ("setup_at",),
     # Which servers somebody chose. What an account holds is written past it.
+    "integrations.upgradejob": ("approved_at", "finished_at", "started_at"),
     "integrations.virtualizationsource": ("services",),
     "monitoring.maintenanceevent": ("ends_at", "starts_at"),
     "monitoring.monitoringgap": ("ends_at", "removed_at", "starts_at"),

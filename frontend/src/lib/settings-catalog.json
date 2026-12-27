@@ -1952,6 +1952,33 @@
       "docs": "features/catalyst-center/"
     },
     {
+      "key": "integrations.upgrades",
+      "label": "Software upgrades",
+      "description": "Plan and follow software upgrades that your own automation runs",
+      "page": "integrations",
+      "keywords": [
+        "upgrade",
+        "firmware",
+        "software",
+        "awx",
+        "ansible",
+        "approval"
+      ],
+      "scopes": ["tenant"],
+      "tab": "integrations",
+      "docs": "features/software-upgrades/"
+    },
+    {
+      "key": "integrations.upgrades-solo",
+      "label": "Upgrades without approval",
+      "description": "Let one person plan and start a software upgrade",
+      "page": "integrations",
+      "keywords": ["upgrade", "approval", "second person", "four eyes"],
+      "scopes": ["tenant"],
+      "tab": "integrations",
+      "docs": "features/software-upgrades/#approve"
+    },
+    {
       "key": "integrations.discovery",
       "label": "Discovery",
       "description": "Let this tenant scan its hosts",

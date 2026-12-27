@@ -7,7 +7,7 @@ icon: lucide/file-down
 Keep a list of the software versions you use, with their file, checksum and whether they may still be used. And say which
 version each device should run, also when that isn't the same everywhere.
 
-Danbyte only writes this down. It doesn't download a file, and it changes nothing on a device.
+Danbyte only writes this down. It doesn't download a file, and it changes nothing on a device. To bring devices to a version with your own automation, see [Software upgrades](software-upgrades.md).
 
 ## Add an image {#images}
 

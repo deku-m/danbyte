@@ -107,6 +107,11 @@ function Body({ target: t }: { target: AutomationTarget }) {
                   drift checks
                 </Badge>
               )}
+              {t.upgrades && (
+                <Badge variant="secondary" className="text-[10px]">
+                  software upgrades
+                </Badge>
+              )}
             </>
           }
           subtitle={
@@ -250,6 +255,7 @@ function TargetOverview({
   const scope: KvRow[] = [
     { label: "Auto-deploy on change", value: yesNo(t.auto_on_change) },
     { label: "Scheduled drift checks", value: yesNo(t.drift_check) },
+    { label: "Software upgrades", value: yesNo(t.upgrades) },
     {
       label: "Object types",
       value: t.object_types.length ? (

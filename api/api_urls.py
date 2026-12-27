@@ -165,6 +165,7 @@ from integrations.netbox_api import (
     netbox_imports,
     netbox_test,
 )
+from integrations.upgrades_api import UpgradeJobViewSet
 from integrations.pipelines_api import DeployPipelineRunViewSet, DeployPipelineViewSet
 from integrations.script_targets import DeployResultView
 from integrations.servicenow_api import ServiceNowConnectionViewSet
@@ -675,6 +676,7 @@ router.register(r"virt-placement-rules", VirtPlacementRuleViewSet,
                 basename="virt-placement-rule")
 router.register(r"deploy-runs",   DeployRunViewSet,   basename="deploy-run")
 router.register(r"deploy-pipelines", DeployPipelineViewSet, basename="deploy-pipeline")
+router.register(r"upgrades", UpgradeJobViewSet, basename="upgrade")
 router.register(r"deploy-pipeline-runs", DeployPipelineRunViewSet,
                 basename="deploy-pipeline-run")
 router.register(r"config-states", DeviceConfigStateViewSet, basename="config-state")

@@ -302,6 +302,7 @@ AUDITED_MODELS = [
     "integrations.CatalystFieldMap",
     "integrations.CatalystLink",
     "integrations.IntegrationSettings",
+    "integrations.UpgradeJob",
     "integrations.DhcpScope",
     "integrations.DhcpReservation",
     "integrations.DnsZone",

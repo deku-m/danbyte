@@ -1,0 +1,116 @@
+---
+icon: lucide/circle-arrow-up
+---
+
+# Software upgrades
+
+Bring devices to another software version, a few at a time. Danbyte plans it, asks for approval, starts each device in turn
+and stops when too many fail. The upgrade itself is done by your own [automation](automation-targets.md): an AWX job, a
+webhook or a script. Danbyte doesn't sign in to the device and doesn't send it the file.
+
+This is off until an administrator turns on **Software upgrades** under **Settings → Integrations**.
+
+## Before the first one {#prepare}
+
+1. Add the version as a [software image](software-images.md#images), with its file name, checksum and where it is kept.
+2. Make a job in AWX, a webhook or a script that upgrades **one** device. It gets the device and the image, see
+   [What your job gets](#payload).
+3. Add it as an [automation target](automation-targets.md), and tick **Use for software upgrades**. Only a job that installs
+   the image Danbyte sends should have this.
+
+=== "AWX"
+
+    In the job template, turn on **Prompt on launch** for the variables. Without it the job never hears which image to
+    install, so Danbyte refuses to start it. Turn on **Concurrent jobs** too, or the devices of a batch wait for each other.
+    Danbyte asks AWX every minute how the job went.
+
+=== "Webhook"
+
+    Give the target a secret, and let your program
+    [report back](automation-targets.md#reporting-the-outcome-from-a-webhook-runner) when the device is done.
+
+=== "Script"
+
+    The device is a success when the [script](scripts.md#as-a-deploy-target) ends without an error.
+
+!!! warning
+    Try your job on a test device first. Danbyte believes what the job says. It doesn't check the device before or after.
+
+## Plan an upgrade {#plan}
+
+1. Open **Software & lifecycle → Software upgrades** and press **Plan upgrade**. The button is also on a software image and
+   on the **Software** tab of a platform.
+2. Choose the **Platform**, the **Version** and the **Automation target**.
+3. Tick the devices. **Select the … that should run it** ticks the ones that have this version as their
+   [target](software-images.md#targets) and don't run it yet. The column **Why not** says why a device can't be ticked.
+4. Say how it should go, and save.
+
+| Field | |
+|---|---|
+| **Maintenance** | Devices start only while this [maintenance](maintenance.md) is on, and has a status that mutes alerts, such as *Confirmed*. A repeating one works too: the rest continues the next time. A device that is busy when it ends still finishes |
+| **Devices that go first** | They go alone. When one of them fails, the upgrade stops. With 0 there is no first batch |
+| **Wait for me after the first** | The rest starts when somebody presses **Continue** |
+| **Devices at the same time after that** | The next batch starts when all of the one before are done |
+| **Stop after failed devices** | No more devices start once so many failed |
+| **Minutes per device** | Without a result by then, the device counts as failed |
+
+A device can be in one unfinished upgrade at a time. An upgrade has at most 500 devices.
+
+## Approve and start {#approve}
+
+Somebody else than who made it, or changed it last, presses **Approve**. They must be allowed to see all its devices. A change
+after that needs a new approval. To do without, turn on **Upgrades without approval** under **Settings → Integrations**.
+
+Then press **Start**. Before each batch, Danbyte checks again that the integration, the target and the person who pressed
+Start are still allowed to do this, that the image isn't blocked, and that the device doesn't run the version already.
+
+## While it runs {#run}
+
+| Status | |
+|---|---|
+| *Waiting for approval*, *Ready* | Nothing started. You can still change it |
+| *Scheduled* | It waits for the maintenance |
+| *Running* | Devices are being upgraded |
+| *Paused* | No more devices start. The page says why. **Continue** goes on |
+| *Succeeded*, *Failed* | All devices are done. *Failed* means at least one failed |
+| *Cancelled* | Ended for good |
+
+- **Pause** and **Cancel upgrade** never stop a device that is busy. Stop that one in AWX.
+- **Retry failed** does the failed devices again, before the ones that are left. The others aren't touched.
+- **Continue** after a failure accepts it: the count of **Stop after failed devices** starts again.
+- **Reports now** is the version Danbyte last read from the device, for example over SNMP. It follows after the next read, so
+  it can be behind the result.
+
+!!! note
+    A device that took too long is *Failed* here, but its job may still be going. Look in AWX before you retry it.
+
+## What your job gets {#payload}
+
+The usual [fields of a deploy](../reference/api/automation.md#deploy), with `event` set to `upgrade`, one device, and:
+
+```json
+{"upgrade": {
+  "job_id": "<id>", "job": "Access switches to 17.9.5",
+  "device": {"id": "<id>", "name": "sw-ams-01", "primary_ip": "10.0.0.11",
+             "platform": "ios-xe", "device_type": "C9300-48P", "site": "Amsterdam"},
+  "from_version": "17.9.4a", "version": "17.9.5",
+  "image": {"id": "<id>", "file_name": "cat9k_iosxe.17.09.05.SPA.bin",
+            "size_bytes": 1234567890, "checksum": "…", "checksum_type": "sha512",
+            "source_url": "https://files.example.com/cat9k.bin"}}}
+```
+
+When a version has several images, the device gets one for its own device type before one for every type, and then the one
+with the better status. In a playbook these are variables, such as `upgrade.image.file_name`. The host to work on is
+`upgrade.device`.
+
+## Permissions
+
+| To | You need |
+|---|---|
+| See upgrades | *view* on software upgrades. Devices you may not see are only counted |
+| Plan one | *add* or *change* on software upgrades, and *change* on every device in it |
+| Approve | *approve* on software upgrades, and *view* on every device in it |
+| Start, continue, retry | *run* on software upgrades, *change* on every device still to do, and for a script the right to run it |
+| Pause, cancel | *run* on software upgrades |
+
+The calls are on [Automation API](../reference/api/automation.md#upgrades).

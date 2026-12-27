@@ -74,7 +74,7 @@ What a runner gets:
  "device_ids": ["<id>"], "limit": "<id>", "run_id": "<id>", "dry_run": false}
 ```
 
-- `event` is `manual`, `bulk`, `auto`, `drift` or `provision`. The target's extra vars are added.
+- `event` is `manual`, `bulk`, `auto`, `drift`, `provision` or `upgrade`. The target's extra vars are added.
 - In a pipeline it also has `pipeline_run_id`, `pipeline`, `step` (from 1) and `steps`: the earlier ones with `status` and the `url` of their files.
 - **Result:** `status` is `running`, `succeeded` or `failed`. `detail` is up to 2,000 characters. `log` is a list of lines, at most 256 KB for a run.
 - A wrong signature, or a target without a secret, is a 403. A run that is already done is a 409, so an answer that is sent twice changes nothing.
@@ -94,6 +94,21 @@ A provision also has `virtual_machines` and `represents_device_ids`:
  "disks": [{"key": "scsi0", "name": "", "size_gb": 16, "storage": "ceph-vm",
             "controller": "scsi", "disk_format": ""}]}
 ```
+
+## Software upgrades {#upgrades}
+
+These answer 404 until **Software upgrades** is on under Settings → Integrations.
+
+| Call | What it does |
+|---|---|
+| `/api/upgrades/` | Filters: `status`, `platform`, `search`. One of them has `devices`, and `why_not_approve` and `why_not_run` for you |
+| `GET /api/upgrades/candidates/?platform=<id>&version=<version>` | The devices you may change, with `why_not` and `suggested` |
+| `POST /api/upgrades/<id>/approve/` | Not by who made it or changed it last |
+| `POST /api/upgrades/<id>/start/` | Also goes on with a paused one |
+| `POST /api/upgrades/<id>/pause/`, `…/cancel/` | Busy devices finish |
+| `POST /api/upgrades/<id>/retry/` | The failed devices again |
+
+To make one, send `name`, `platform_id`, `version`, `target_id` and `device_ids`. `maintenance_id`, `first_devices`, `pause_after_first`, `batch_size`, `max_failures`, `timeout_minutes` and `description` can be left out. A change is refused once it was started. What the runner gets is on [Software upgrades](../../features/software-upgrades.md#payload).
 
 ## Many at once {#bulk}
 

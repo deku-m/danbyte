@@ -1,0 +1,435 @@
+"""Software upgrade jobs over the API (#395): ``/api/upgrades/``.
+
+CRUD plus ``approve``, ``start`` (also to go on with a paused one), ``pause``,
+``cancel`` and ``retry``, and ``candidates/`` with the devices of a platform and
+why each can or can't go to a version. The rules are in
+:mod:`integrations.upgrades`; 404 while the integration is off.
+"""
+from __future__ import annotations
+
+import uuid
+
+from django.db import transaction
+from django.db.models import Count, Q
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from rest_framework import serializers
+from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.response import Response
+
+from api.models import Device, Platform
+from api.serializers import (
+    NumIdModelSerializer,
+    ObjectPermsSerializerMixin,
+    TenantScopedPrimaryKeyRelatedField,
+)
+from api.viewsets import TenantScopedViewSet
+from auth_api import rbac
+from auth_api.people_scope import PersonName
+from monitoring.models import MaintenanceEvent, MaintenanceEventKind
+
+from . import upgrades
+from .models import AutomationTarget, UpgradeDevice, UpgradeJob
+from .toggles import IntegrationToggleMixin
+
+MAX_DEVICES = 500
+MAX_TIMEOUT_MINUTES = 24 * 60
+
+def _devices(user, tenant, verb):
+    return rbac.restrict_queryset(
+        Device.objects.filter(tenant=tenant), user, tenant, "device", verb)
+
+
+def _uuid(params, name):
+    try:
+        return uuid.UUID(params.get(name) or "")
+    except ValueError:
+        raise ValidationError({name: "A valid UUID."}) from None
+
+
+class UpgradeDeviceSerializer(serializers.ModelSerializer):
+    status_display = serializers.CharField(source="get_status_display", read_only=True)
+    #: What the device reports now: the proof, next to what the runner said.
+    current_version = serializers.CharField(
+        source="device.software_version", read_only=True, default="")
+
+    class Meta:
+        model = UpgradeDevice
+        fields = ["id", "device", "device_name", "batch", "from_version", "current_version",
+                  "status", "status_display", "detail", "image_file", "attempt",
+                  "started_at", "finished_at"]
+        read_only_fields = fields
+
+
+class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
+    platform = serializers.SerializerMethodField()
+    platform_id = TenantScopedPrimaryKeyRelatedField(
+        source="platform", queryset=Platform.objects.all(), write_only=True)
+    target = serializers.SerializerMethodField()
+    target_id = TenantScopedPrimaryKeyRelatedField(
+        source="target", queryset=AutomationTarget.objects.all(), write_only=True)
+    maintenance = serializers.SerializerMethodField()
+    maintenance_id = TenantScopedPrimaryKeyRelatedField(
+        source="maintenance", queryset=MaintenanceEvent.objects.all(),
+        write_only=True, required=False, allow_null=True)
+    device_ids = serializers.ListField(
+        child=serializers.UUIDField(), write_only=True, allow_empty=False,
+        max_length=MAX_DEVICES)
+    first_devices = serializers.IntegerField(min_value=0, max_value=50, default=1)
+    batch_size = serializers.IntegerField(min_value=1, max_value=100, default=5)
+    max_failures = serializers.IntegerField(min_value=1, max_value=MAX_DEVICES, default=1)
+    timeout_minutes = serializers.IntegerField(
+        min_value=5, max_value=MAX_TIMEOUT_MINUTES, default=60)
+    status_display = serializers.CharField(source="get_status_display", read_only=True)
+    waits_for = serializers.SerializerMethodField()
+    counts = serializers.SerializerMethodField()
+    created_by_name = PersonName(source="created_by")
+    approved_by_name = PersonName(source="approved_by")
+    started_by_name = PersonName(source="started_by")
+
+    class Meta:
+        model = UpgradeJob
+        fields = [
+            "id", "name", "description", "platform", "platform_id", "version",
+            "target", "target_id", "maintenance", "maintenance_id", "in_window",
+            "device_ids", "first_devices", "pause_after_first", "batch_size",
+            "max_failures", "timeout_minutes", "status", "status_display", "detail",
+            "waits_for", "counts", "created_by_name", "approved_by_name", "approved_at",
+            "started_by_name", "started_at", "finished_at", "permissions",
+            "created_at", "updated_at",
+        ]
+        read_only_fields = ["id", "in_window", "status", "detail", "approved_at",
+                            "started_at", "finished_at", "created_at", "updated_at"]
+
+    @staticmethod
+    def _ref(obj, name=""):
+        if obj is None:
+            return {"id": None, "name": name} if name else None
+        return {"id": str(obj.pk), "name": obj.name}
+
+    def get_platform(self, obj) -> dict | None:
+        return self._ref(obj.platform, obj.platform_name)
+
+    def get_target(self, obj) -> dict | None:
+        return self._ref(obj.target, obj.target_name)
+
+    def get_maintenance(self, obj) -> dict | None:
+        event = obj.maintenance
+        if event is None:
+            return {"id": None, "name": "Deleted maintenance"} if obj.in_window else None
+        found = event.window_at() if event.is_open else None
+        return {**self._ref(event), "starts_at": found and found[0], "ends_at": found and found[1]}
+
+    def get_waits_for(self, obj) -> str:
+        return upgrades.waits_for(obj)
+
+    def get_counts(self, obj) -> dict:
+        """How many devices are in each state, also the ones the caller can't see."""
+        if hasattr(obj, "n_total"):
+            out = {s: getattr(obj, f"n_{s}") for s in UpgradeDevice.Status.values}
+        else:
+            out = dict.fromkeys(UpgradeDevice.Status.values, 0)
+            out.update(obj.devices.order_by().values_list("status").annotate(Count("pk")))
+        out["total"] = sum(out.values())
+        return out
+
+    def validate_version(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("A version is required.")
+        return value
+
+    def validate_device_ids(self, value):
+        ids = list(dict.fromkeys(value))
+        request = self.context["request"]
+        tenant = self.context["view"]._tenant_or_403()
+        found = {d.pk: d for d in _devices(request.user, tenant, "change").filter(pk__in=ids)
+                 .select_related("device_type")}
+        if len(found) != len(ids):
+            raise serializers.ValidationError(
+                "Some of these devices don't exist, or you may not change them.")
+        return [found[pk] for pk in ids]
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        now = self.instance
+        if now is not None and now.status not in now.EDITABLE:
+            raise serializers.ValidationError("An upgrade that was started can't be changed.")
+        user = self.context["request"].user
+        if now is not None and "device_ids" not in attrs:
+            if upgrades.hidden_devices(now, user, "change"):
+                raise serializers.ValidationError(
+                    {"device_ids": "It has devices that you may not change."})
+            devices = [r.device for r in now.devices.select_related("device__device_type")
+                       if r.device is not None]
+        else:
+            if now is not None and upgrades.hidden_devices(now, user, "view"):
+                raise serializers.ValidationError(
+                    {"device_ids": "It has devices that you can't see."})
+            devices = attrs["device_ids"]
+        platform = attrs.get("platform") or getattr(now, "platform", None)
+        version = attrs.get("version") or getattr(now, "version", "")
+        if platform is None:
+            raise serializers.ValidationError({"platform_id": "Choose a platform."})
+        images = upgrades.images_of(platform.pk, version)
+        if not images:
+            raise serializers.ValidationError(
+                {"version": "There is no software image of this version. Add one first."})
+        target = attrs.get("target") or getattr(now, "target", None)
+        if target is None:
+            raise serializers.ValidationError({"target_id": "Choose an automation target."})
+        if why := upgrades.why_not_target(target):
+            raise serializers.ValidationError({"target_id": why})
+        if (event := attrs.get("maintenance")) is not None:
+            if event.kind != MaintenanceEventKind.MAINTENANCE:
+                raise serializers.ValidationError(
+                    {"maintenance_id": "Choose a maintenance, not an outage."})
+            if why := upgrades.window(UpgradeJob(in_window=True, maintenance=event))[1]:
+                raise serializers.ValidationError({"maintenance_id": why})
+        busy = upgrades.busy_devices([d.pk for d in devices], but=now and now.pk)
+        wrong = [f"{d.name}: {why}" for d in devices
+                 if (why := upgrades.why_not_device(d, platform.pk, version, images, busy))]
+        if wrong:
+            more = [f"And {len(wrong) - 10} more."] if len(wrong) > 10 else []
+            raise serializers.ValidationError({"device_ids": wrong[:10] + more})
+        attrs["device_ids"] = devices
+        return attrs
+
+    def _stamp(self, data) -> list:
+        devices = data.pop("device_ids")
+        for name in ("platform", "target"):
+            if name in data:
+                data[f"{name}_name"] = data[name].name
+        if "maintenance" in data:
+            data["in_window"] = data["maintenance"] is not None
+        # Any change needs a new look.
+        data.update(status=UpgradeJob.Status.WAITING, approved_by=None, approved_at=None,
+                    changed_by=self.context["request"].user)
+        return devices
+
+    @transaction.atomic
+    def create(self, data):
+        devices = self._stamp(data)
+        if upgrades.solo(data["tenant"]):
+            data["status"] = UpgradeJob.Status.READY
+        job = super().create({**data, "created_by": self.context["request"].user})
+        upgrades.lay_out(job, devices)
+        return job
+
+    @transaction.atomic
+    def update(self, job, data):
+        devices = self._stamp(data)
+        if upgrades.solo(job.tenant):
+            data["status"] = UpgradeJob.Status.READY
+        job = super().update(job, data)
+        upgrades.lay_out(job, devices)
+        return job
+
+
+class UpgradeJobDetailSerializer(UpgradeJobSerializer):
+    """One job, with its devices and what the caller may do with it."""
+
+    devices = serializers.SerializerMethodField()
+    hidden_devices = serializers.SerializerMethodField()
+    needs_approval = serializers.SerializerMethodField()
+    why_not_approve = serializers.SerializerMethodField()
+    why_not_run = serializers.SerializerMethodField()
+
+    class Meta(UpgradeJobSerializer.Meta):
+        fields = [*UpgradeJobSerializer.Meta.fields, "devices", "hidden_devices",
+                  "needs_approval", "why_not_approve", "why_not_run"]
+
+    def _rows(self, obj):
+        rows = getattr(obj, "_rows_seen", None)
+        if rows is None:
+            user = self.context["request"].user
+            every = list(obj.devices.select_related("device"))
+            seen = set(_devices(user, obj.tenant, "view").filter(
+                pk__in=[r.device_id for r in every if r.device_id]).values_list("pk", flat=True))
+            # A deleted device can't be checked, so its name is for who sees every device.
+            all_seen = rbac.has_unscoped_action(user, obj.tenant, "device", "view")
+            rows = obj._rows_seen = (
+                [r for r in every if r.device_id in seen or (r.device_id is None and all_seen)],
+                len(every))
+        return rows
+
+    def get_devices(self, obj) -> list[dict]:
+        return UpgradeDeviceSerializer(self._rows(obj)[0], many=True).data
+
+    def get_hidden_devices(self, obj) -> int:
+        rows, total = self._rows(obj)
+        return total - len(rows)
+
+    def get_needs_approval(self, obj) -> bool:
+        return upgrades.needs_approval(obj)
+
+    def get_why_not_approve(self, obj) -> str:
+        return upgrades.why_not_approve(obj, self.context["request"].user)
+
+    def get_why_not_run(self, obj) -> str:
+        return upgrades.why_not_run(obj, self.context["request"].user)
+
+
+_CANDIDATES = inline_serializer("UpgradeCandidate", {
+    "id": serializers.UUIDField(), "name": serializers.CharField(),
+    "site": serializers.CharField(allow_null=True),
+    "role": serializers.CharField(allow_null=True),
+    "device_type": serializers.CharField(),
+    "software_version": serializers.CharField(allow_blank=True),
+    "software_target": serializers.CharField(allow_blank=True),
+    "why_not": serializers.CharField(allow_blank=True),
+    "suggested": serializers.BooleanField(),
+}, many=True)
+
+
+class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
+    integration_keys = ("upgrades",)
+    queryset = (
+        UpgradeJob.objects.select_related(
+            "tenant", "platform", "target__script", "maintenance__status", "created_by",
+            "approved_by", "started_by")
+        .annotate(n_total=Count("devices"), **{
+            f"n_{s}": Count("devices", filter=Q(devices__status=s))
+            for s in UpgradeDevice.Status.values})
+        .order_by("-created_at")
+    )
+    serializer_class = UpgradeJobSerializer
+    rbac_action_map = {"candidates": "view", "approve": "approve", "start": "run",
+                       "pause": "run", "cancel": "run", "retry": "run"}
+
+    def get_serializer_class(self):
+        # The list and what is written carry no devices.
+        return UpgradeJobDetailSerializer if self.action == "retrieve" else UpgradeJobSerializer
+
+    @extend_schema(parameters=[
+        OpenApiParameter("status", OpenApiTypes.STR, OpenApiParameter.QUERY,
+                         description=f"One of {', '.join(UpgradeJob.Status.values)}."),
+        OpenApiParameter("platform", OpenApiTypes.UUID, OpenApiParameter.QUERY),
+        OpenApiParameter("search", OpenApiTypes.STR, OpenApiParameter.QUERY),
+    ])
+    def list(self, request, *args, **kwargs):
+        return super().list(request, *args, **kwargs)
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if not self.request:
+            return qs
+        params = self.request.query_params
+        if s := params.get("search", "").strip():
+            qs = qs.filter(Q(name__icontains=s) | Q(version__icontains=s)
+                           | Q(platform_name__icontains=s))
+        if status := params.get("status"):
+            if status not in UpgradeJob.Status.values:
+                raise ValidationError(
+                    {"status": f"One of {', '.join(UpgradeJob.Status.values)}."})
+            qs = qs.filter(status=status)
+        if params.get("platform") and self.action == "list":
+            qs = qs.filter(platform_id=_uuid(params, "platform"))
+        return qs
+
+    def perform_destroy(self, instance):
+        if (instance.status in UpgradeJob.ACTIVE
+                or instance.devices.filter(status="running").exists()):
+            raise ValidationError({"detail": "This upgrade is still going. Cancel it first."})
+        super().perform_destroy(instance)
+
+    def _act(self, request, when, check, do):
+        """``do`` on the locked job. ``when``: the statuses it goes with."""
+        pk = self.get_object().pk
+        with transaction.atomic():
+            job = upgrades._locked(pk)
+            if job is None or job.status not in when:
+                state = job.get_status_display().lower() if job else "deleted"
+                raise ValidationError({"detail": f"This upgrade is {state}."})
+            if why := check and check(job, request.user):
+                raise PermissionDenied(why)
+            do(job)
+        job = self.get_queryset().filter(pk=pk).first()
+        return Response(UpgradeJobDetailSerializer(
+            job, context=self.get_serializer_context()).data)
+
+    @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
+    @action(detail=True, methods=["post"])
+    def approve(self, request, pk=None):
+        """Be the second person. Not for who made it or changed it last."""
+        return self._act(request, UpgradeJob.EDITABLE, upgrades.why_not_approve,
+                         lambda job: upgrades.approve(job, request.user))
+
+    @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
+    @action(detail=True, methods=["post"])
+    def start(self, request, pk=None):
+        """Start it, or go on with a paused one. With a maintenance the devices
+        wait until it is on."""
+        return self._act(request, (*UpgradeJob.EDITABLE, UpgradeJob.Status.PAUSED),
+                         upgrades.why_not_run, lambda job: upgrades.start(job, request.user))
+
+    @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
+    @action(detail=True, methods=["post"])
+    def pause(self, request, pk=None):
+        """No more devices start. The ones that are busy finish."""
+        return self._act(request, UpgradeJob.ACTIVE, None, upgrades.pause)
+
+    @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        """End it for good. The devices that are busy finish."""
+        when = [s for s in UpgradeJob.Status if s not in UpgradeJob.FINAL]
+        return self._act(request, when, None, upgrades.cancel)
+
+    @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
+    @action(detail=True, methods=["post"])
+    def retry(self, request, pk=None):
+        """The failed devices again, before what is left."""
+
+        def do(job):
+            if job.devices.filter(status="running").exists():
+                raise ValidationError({"detail": "Wait until the busy devices are done."})
+            if not upgrades.retry(job, request.user):
+                raise ValidationError({"detail": "No device failed."})
+
+        return self._act(request, (UpgradeJob.Status.PAUSED, UpgradeJob.Status.FAILED),
+                         upgrades.why_not_run, do)
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("platform", OpenApiTypes.UUID, OpenApiParameter.QUERY, required=True),
+            OpenApiParameter("version", OpenApiTypes.STR, OpenApiParameter.QUERY, required=True),
+            OpenApiParameter("job", OpenApiTypes.UUID, OpenApiParameter.QUERY,
+                             description="The job being changed: its own devices count as free."),
+        ],
+        responses=_CANDIDATES,
+    )
+    @action(detail=False, methods=["get"], pagination_class=None)
+    def candidates(self, request):
+        """The devices of a platform that the caller may change, and per device
+        why it can't go to the version."""
+        from api.natural import natural
+        from api.software_target import Targets
+
+        tenant = self._tenant_or_403()
+        platform_id = _uuid(request.query_params, "platform")
+        version = request.query_params.get("version", "").strip()
+        if not version:
+            raise ValidationError({"version": "A version is required."})
+        job = _uuid(request.query_params, "job") if request.query_params.get("job") else None
+        rows = list(
+            _devices(request.user, tenant, "change")
+            .filter(Q(platform_id=platform_id)
+                    | Q(platform__isnull=True, device_type__platform_id=platform_id))
+            .select_related("device_type__platform", "platform", "site", "role")
+            .order_by(natural("name"), "pk"))
+        images = upgrades.images_of(platform_id, version)
+        busy = upgrades.busy_devices([d.pk for d in rows], but=job)
+        targets = Targets(tenant.pk)
+        out = []
+        for d in rows:
+            why = upgrades.why_not_device(d, platform_id, version, images, busy)
+            goal = targets.of(d)[0]
+            out.append({
+                "id": str(d.pk), "name": d.name, "site": d.site.name if d.site else None,
+                "role": d.role.name if d.role else None, "device_type": d.device_type.name,
+                "software_version": d.software_version, "software_target": goal,
+                "why_not": why, "suggested": not why and goal == version,
+            })
+        return Response(out)

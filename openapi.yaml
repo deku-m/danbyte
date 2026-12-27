@@ -101239,6 +101239,395 @@ paths:
       responses:
         '204':
           description: No response body
+  /api/upgrades/:
+    get:
+      operationId: upgrades_list
+      description: |-
+        404 the whole viewset while the integration is off for the active tenant.
+
+        ``integration_keys`` holds one or more toggle keys; any enabled key opens
+        the viewset (a Windows connection can serve DHCP and DNS, so its endpoint
+        stays reachable while either toggle is on).
+      parameters:
+      - name: count
+        required: false
+        in: query
+        description: 'With `cursor`: `true` also counts every matching row.'
+        schema:
+          type: boolean
+      - name: cursor
+        required: false
+        in: query
+        description: Read the list in order of id, unmoved by rows added or deleted
+          meanwhile. Empty for the first page, then follow `next`.
+        schema:
+          type: string
+      - name: page
+        required: false
+        in: query
+        description: A page number within the paginated result set.
+        schema:
+          type: integer
+      - name: page_size
+        required: false
+        in: query
+        description: Number of results to return per page.
+        schema:
+          type: integer
+      - in: query
+        name: platform
+        schema:
+          type: string
+          format: uuid
+      - in: query
+        name: search
+        schema:
+          type: string
+      - in: query
+        name: status
+        schema:
+          type: string
+        description: One of waiting, ready, scheduled, running, paused, succeeded,
+          failed, cancelled.
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedUpgradeJobList'
+          description: ''
+    post:
+      operationId: upgrades_create
+      description: |-
+        404 the whole viewset while the integration is off for the active tenant.
+
+        ``integration_keys`` holds one or more toggle keys; any enabled key opens
+        the viewset (a Windows connection can serve DHCP and DNS, so its endpoint
+        stays reachable while either toggle is on).
+      tags:
+      - upgrades
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpgradeJobRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/UpgradeJobRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UpgradeJobRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeJob'
+          description: ''
+  /api/upgrades/{id}/:
+    get:
+      operationId: upgrades_retrieve
+      description: |-
+        With ``local_elsewhere`` when the row names catalog entries local to
+        another site: ``{"role_id": {id, name, site}}`` (api.local_use).
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeJobDetail'
+          description: ''
+    put:
+      operationId: upgrades_update
+      description: |-
+        404 the whole viewset while the integration is off for the active tenant.
+
+        ``integration_keys`` holds one or more toggle keys; any enabled key opens
+        the viewset (a Windows connection can serve DHCP and DNS, so its endpoint
+        stays reachable while either toggle is on).
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpgradeJobRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/UpgradeJobRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UpgradeJobRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeJob'
+          description: ''
+    patch:
+      operationId: upgrades_partial_update
+      description: |-
+        404 the whole viewset while the integration is off for the active tenant.
+
+        ``integration_keys`` holds one or more toggle keys; any enabled key opens
+        the viewset (a Windows connection can serve DHCP and DNS, so its endpoint
+        stays reachable while either toggle is on).
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedUpgradeJobRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedUpgradeJobRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedUpgradeJobRequest'
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeJob'
+          description: ''
+    delete:
+      operationId: upgrades_destroy
+      description: |-
+        404 the whole viewset while the integration is off for the active tenant.
+
+        ``integration_keys`` holds one or more toggle keys; any enabled key opens
+        the viewset (a Windows connection can serve DHCP and DNS, so its endpoint
+        stays reachable while either toggle is on).
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '204':
+          description: No response body
+  /api/upgrades/{id}/approve/:
+    post:
+      operationId: upgrades_approve_create
+      description: Be the second person. Not for who made it or changed it last.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeJobDetail'
+          description: ''
+  /api/upgrades/{id}/cancel/:
+    post:
+      operationId: upgrades_cancel_create
+      description: End it for good. The devices that are busy finish.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeJobDetail'
+          description: ''
+  /api/upgrades/{id}/pause/:
+    post:
+      operationId: upgrades_pause_create
+      description: No more devices start. The ones that are busy finish.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeJobDetail'
+          description: ''
+  /api/upgrades/{id}/retry/:
+    post:
+      operationId: upgrades_retry_create
+      description: The failed devices again, before what is left.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeJobDetail'
+          description: ''
+  /api/upgrades/{id}/start/:
+    post:
+      operationId: upgrades_start_create
+      description: |-
+        Start it, or go on with a paused one. With a maintenance the devices
+        wait until it is on.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeJobDetail'
+          description: ''
+  /api/upgrades/candidates/:
+    get:
+      operationId: upgrades_candidates_list
+      description: |-
+        The devices of a platform that the caller may change, and per device
+        why it can't go to the version.
+      parameters:
+      - in: query
+        name: job
+        schema:
+          type: string
+          format: uuid
+        description: 'The job being changed: its own devices count as free.'
+      - in: query
+        name: platform
+        schema:
+          type: string
+          format: uuid
+        required: true
+      - name: search
+        required: false
+        in: query
+        description: A search term.
+        schema:
+          type: string
+      - in: query
+        name: version
+        schema:
+          type: string
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/UpgradeCandidate'
+          description: ''
   /api/users/:
     get:
       operationId: users_list
@@ -112335,6 +112724,10 @@ components:
           type: boolean
           description: Use for scheduled drift checks. Only for jobs that check and
             never change a device.
+        upgrades:
+          type: boolean
+          description: Use for software upgrades. Only for jobs that install the image
+            Danbyte sends.
         object_types:
           description: 'Object-type slugs this target can deploy (default: device).'
         created_at:
@@ -112394,6 +112787,10 @@ components:
           type: boolean
           description: Use for scheduled drift checks. Only for jobs that check and
             never change a device.
+        upgrades:
+          type: boolean
+          description: Use for software upgrades. Only for jobs that install the image
+            Danbyte sends.
         object_types:
           description: 'Object-type slugs this target can deploy (default: device).'
       required:
@@ -149501,6 +149898,29 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TunnelTermination'
+    PaginatedUpgradeJobList:
+      type: object
+      required:
+      - count
+      - results
+      properties:
+        count:
+          type: integer
+          example: 123
+        next:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=4
+        previous:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=2
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/UpgradeJob'
     PaginatedUserList:
       type: object
       required:
@@ -150854,6 +151274,10 @@ components:
           type: boolean
           description: Use for scheduled drift checks. Only for jobs that check and
             never change a device.
+        upgrades:
+          type: boolean
+          description: Use for software upgrades. Only for jobs that install the image
+            Danbyte sends.
         object_types:
           description: 'Object-type slugs this target can deploy (default: device).'
     PatchedAuxPortRequest:
@@ -162799,6 +163223,78 @@ components:
           maximum: 32767
           minimum: 0
           nullable: true
+    PatchedUpgradeJobRequest:
+      type: object
+      description: |-
+        Adds a read-only ``permissions`` field - ``{"change": bool, "delete":
+        bool}`` for the *current user on this specific object*, in the active tenant.
+
+        Unlike the frontend's type-level ``canDo`` map, this is **constraint-aware**:
+        a grant restricted to certain rows (e.g. only ``status=active`` prefixes)
+        reports ``change: false`` for an object outside that set, so the UI can hide
+        an Edit button that would only 403. The API still enforces independently;
+        this is presentation, not the boundary.
+
+        The per-action constraint decision is resolved once per request and cached,
+        so serializing a list stays cheap: superuser / ungranted / unconstrained
+        rows never hit the DB; only a genuinely constrained grant runs one indexed
+        ``pk`` lookup per row.
+
+        Set ``rbac_object_type`` on the serializer to override the slug; it defaults
+        to the model's ``model_name``.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description:
+          type: string
+        platform_id:
+          type: string
+          format: uuid
+          writeOnly: true
+        version:
+          type: string
+          minLength: 1
+          maxLength: 128
+        target_id:
+          type: string
+          format: uuid
+          writeOnly: true
+        maintenance_id:
+          type: string
+          format: uuid
+          writeOnly: true
+          nullable: true
+        device_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          writeOnly: true
+          maxItems: 500
+        first_devices:
+          type: integer
+          maximum: 50
+          minimum: 0
+          default: 1
+        pause_after_first:
+          type: boolean
+        batch_size:
+          type: integer
+          maximum: 100
+          minimum: 1
+          default: 5
+        max_failures:
+          type: integer
+          maximum: 500
+          minimum: 1
+          default: 1
+        timeout_minutes:
+          type: integer
+          maximum: 1440
+          minimum: 5
+          default: 60
     PatchedUserRequest:
       type: object
       properties:
@@ -177959,6 +178455,26 @@ components:
         * `failed` - Failed
         * `timeout` - Timed out
         * `canceled` - Canceled
+    Status7c7Enum:
+      enum:
+      - waiting
+      - ready
+      - scheduled
+      - running
+      - paused
+      - succeeded
+      - failed
+      - cancelled
+      type: string
+      description: |-
+        * `waiting` - Waiting for approval
+        * `ready` - Ready
+        * `scheduled` - Scheduled
+        * `running` - Running
+        * `paused` - Paused
+        * `succeeded` - Succeeded
+        * `failed` - Failed
+        * `cancelled` - Cancelled
     Status860Enum:
       enum:
       - queued
@@ -181115,6 +181631,437 @@ components:
       description: |-
         * `stable` - Stable only
         * `any` - Any (incl. prerelease)
+    UpgradeCandidate:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        site:
+          type: string
+          nullable: true
+        role:
+          type: string
+          nullable: true
+        device_type:
+          type: string
+        software_version:
+          type: string
+        software_target:
+          type: string
+        why_not:
+          type: string
+        suggested:
+          type: boolean
+      required:
+      - device_type
+      - id
+      - name
+      - role
+      - site
+      - software_target
+      - software_version
+      - suggested
+      - why_not
+    UpgradeJob:
+      type: object
+      description: |-
+        Adds a read-only ``permissions`` field - ``{"change": bool, "delete":
+        bool}`` for the *current user on this specific object*, in the active tenant.
+
+        Unlike the frontend's type-level ``canDo`` map, this is **constraint-aware**:
+        a grant restricted to certain rows (e.g. only ``status=active`` prefixes)
+        reports ``change: false`` for an object outside that set, so the UI can hide
+        an Edit button that would only 403. The API still enforces independently;
+        this is presentation, not the boundary.
+
+        The per-action constraint decision is resolved once per request and cached,
+        so serializing a list stays cheap: superuser / ungranted / unconstrained
+        rows never hit the DB; only a genuinely constrained grant runs one indexed
+        ``pk`` lookup per row.
+
+        Set ``rbac_object_type`` on the serializer to override the slug; it defaults
+        to the model's ``model_name``.
+      properties:
+        numid:
+          type: integer
+          readOnly: true
+          nullable: true
+          description: Per-tenant human-readable number (see NumIdSequence).
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        name:
+          type: string
+          maxLength: 128
+        description:
+          type: string
+        platform:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        version:
+          type: string
+          maxLength: 128
+        target:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        maintenance:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        in_window:
+          type: boolean
+          readOnly: true
+        first_devices:
+          type: integer
+          maximum: 50
+          minimum: 0
+          default: 1
+        pause_after_first:
+          type: boolean
+        batch_size:
+          type: integer
+          maximum: 100
+          minimum: 1
+          default: 5
+        max_failures:
+          type: integer
+          maximum: 500
+          minimum: 1
+          default: 1
+        timeout_minutes:
+          type: integer
+          maximum: 1440
+          minimum: 5
+          default: 60
+        status:
+          allOf:
+          - $ref: '#/components/schemas/Status7c7Enum'
+          readOnly: true
+        status_display:
+          type: string
+          readOnly: true
+        detail:
+          type: string
+          readOnly: true
+        waits_for:
+          type: string
+          readOnly: true
+        counts:
+          type: object
+          additionalProperties: {}
+          description: How many devices are in each state, also the ones the caller
+            can't see.
+          readOnly: true
+        created_by_name:
+          type: string
+          readOnly: true
+        approved_by_name:
+          type: string
+          readOnly: true
+        approved_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+        started_by_name:
+          type: string
+          readOnly: true
+        started_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+        finished_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+        permissions:
+          type: object
+          additionalProperties:
+            type: boolean
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - approved_at
+      - approved_by_name
+      - counts
+      - created_at
+      - created_by_name
+      - detail
+      - finished_at
+      - id
+      - in_window
+      - maintenance
+      - name
+      - numid
+      - permissions
+      - platform
+      - started_at
+      - started_by_name
+      - status
+      - status_display
+      - target
+      - updated_at
+      - version
+      - waits_for
+    UpgradeJobDetail:
+      type: object
+      description: One job, with its devices and what the caller may do with it.
+      properties:
+        numid:
+          type: integer
+          readOnly: true
+          nullable: true
+          description: Per-tenant human-readable number (see NumIdSequence).
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        name:
+          type: string
+          maxLength: 128
+        description:
+          type: string
+        platform:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        version:
+          type: string
+          maxLength: 128
+        target:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        maintenance:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          readOnly: true
+        in_window:
+          type: boolean
+          readOnly: true
+        first_devices:
+          type: integer
+          maximum: 50
+          minimum: 0
+          default: 1
+        pause_after_first:
+          type: boolean
+        batch_size:
+          type: integer
+          maximum: 100
+          minimum: 1
+          default: 5
+        max_failures:
+          type: integer
+          maximum: 500
+          minimum: 1
+          default: 1
+        timeout_minutes:
+          type: integer
+          maximum: 1440
+          minimum: 5
+          default: 60
+        status:
+          allOf:
+          - $ref: '#/components/schemas/Status7c7Enum'
+          readOnly: true
+        status_display:
+          type: string
+          readOnly: true
+        detail:
+          type: string
+          readOnly: true
+        waits_for:
+          type: string
+          readOnly: true
+        counts:
+          type: object
+          additionalProperties: {}
+          description: How many devices are in each state, also the ones the caller
+            can't see.
+          readOnly: true
+        created_by_name:
+          type: string
+          readOnly: true
+        approved_by_name:
+          type: string
+          readOnly: true
+        approved_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+        started_by_name:
+          type: string
+          readOnly: true
+        started_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+        finished_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+        permissions:
+          type: object
+          additionalProperties:
+            type: boolean
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        devices:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+          readOnly: true
+        hidden_devices:
+          type: integer
+          readOnly: true
+        needs_approval:
+          type: boolean
+          readOnly: true
+        why_not_approve:
+          type: string
+          readOnly: true
+        why_not_run:
+          type: string
+          readOnly: true
+      required:
+      - approved_at
+      - approved_by_name
+      - counts
+      - created_at
+      - created_by_name
+      - detail
+      - devices
+      - finished_at
+      - hidden_devices
+      - id
+      - in_window
+      - maintenance
+      - name
+      - needs_approval
+      - numid
+      - permissions
+      - platform
+      - started_at
+      - started_by_name
+      - status
+      - status_display
+      - target
+      - updated_at
+      - version
+      - waits_for
+      - why_not_approve
+      - why_not_run
+    UpgradeJobRequest:
+      type: object
+      description: |-
+        Adds a read-only ``permissions`` field - ``{"change": bool, "delete":
+        bool}`` for the *current user on this specific object*, in the active tenant.
+
+        Unlike the frontend's type-level ``canDo`` map, this is **constraint-aware**:
+        a grant restricted to certain rows (e.g. only ``status=active`` prefixes)
+        reports ``change: false`` for an object outside that set, so the UI can hide
+        an Edit button that would only 403. The API still enforces independently;
+        this is presentation, not the boundary.
+
+        The per-action constraint decision is resolved once per request and cached,
+        so serializing a list stays cheap: superuser / ungranted / unconstrained
+        rows never hit the DB; only a genuinely constrained grant runs one indexed
+        ``pk`` lookup per row.
+
+        Set ``rbac_object_type`` on the serializer to override the slug; it defaults
+        to the model's ``model_name``.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+        description:
+          type: string
+        platform_id:
+          type: string
+          format: uuid
+          writeOnly: true
+        version:
+          type: string
+          minLength: 1
+          maxLength: 128
+        target_id:
+          type: string
+          format: uuid
+          writeOnly: true
+        maintenance_id:
+          type: string
+          format: uuid
+          writeOnly: true
+          nullable: true
+        device_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          writeOnly: true
+          maxItems: 500
+        first_devices:
+          type: integer
+          maximum: 50
+          minimum: 0
+          default: 1
+        pause_after_first:
+          type: boolean
+        batch_size:
+          type: integer
+          maximum: 100
+          minimum: 1
+          default: 5
+        max_failures:
+          type: integer
+          maximum: 500
+          minimum: 1
+          default: 1
+        timeout_minutes:
+          type: integer
+          maximum: 1440
+          minimum: 5
+          default: 60
+      required:
+      - device_ids
+      - name
+      - platform_id
+      - target_id
+      - version
     User:
       type: object
       properties:

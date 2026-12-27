@@ -225,7 +225,8 @@ class AutomationTargetSerializer(serializers.ModelSerializer):
         fields = ["id", "name", "kind", "kind_display", "enabled", "base_url",
                   "script", "script_name",
                   "job_template_id", "token", "token_set", "ssl_verify",
-                  "extra_vars", "auto_on_change", "drift_check", "object_types",
+                  "extra_vars", "auto_on_change", "drift_check", "upgrades",
+                  "object_types",
                   "created_at", "updated_at"]
         read_only_fields = ["id", "kind_display", "token_set", "script_name",
                             "created_at", "updated_at"]
@@ -235,7 +236,7 @@ class AutomationTargetViewSet(BulkEditMixin, TenantScopedViewSet):
     queryset = AutomationTarget.objects.all().order_by("name")
     serializer_class = AutomationTargetSerializer
     # The endpoint and the token belong to one target: not bulk edits. Nor is
-    # ``drift_check``: each job has to be looked at before it runs on a schedule.
+    # ``drift_check`` and ``upgrades``: each job has to be looked at first.
     bulk_edit = BulkEditSpec(fields=("enabled", "auto_on_change"), tags=False)
 
     def get_queryset(self):
@@ -326,10 +327,14 @@ class DeployRunSerializer(serializers.ModelSerializer):
     )
 
     def get_can_retry(self, obj) -> bool:
+        from .dispatch import UPGRADE
+
         # A failed run can be re-fired only while its target still exists + is on.
+        # A device of an upgrade is retried in the upgrade.
         return bool(
             obj.status == "failed" and obj.target_id and obj.target
             and obj.target.enabled and obj.pipeline_run_id is None
+            and obj.event != UPGRADE
         )
 
     def get_duration_ms(self, obj):
@@ -394,6 +399,8 @@ class DeployRunViewSet(TenantScopedViewSet):
         # automation target's `change` permission instead.
         from auth_api import rbac
 
+        from .dispatch import UPGRADE
+
         if not (
             request.user.is_superuser
             or rbac.has_action(
@@ -407,6 +414,10 @@ class DeployRunViewSet(TenantScopedViewSet):
         if run.status != "failed":
             return Response(
                 {"detail": "Only failed runs can be retried."}, status=400
+            )
+        if run.event == UPGRADE:
+            return Response(
+                {"detail": "This is part of a software upgrade. Retry it there."}, status=400
             )
         if run.pipeline_run_id is not None:
             return Response(

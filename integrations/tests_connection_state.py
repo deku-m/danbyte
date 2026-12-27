@@ -13,7 +13,8 @@ from .toggles import KEYS
 
 URL = "/api/integrations/settings/connections/"
 #: Switches with nothing to connect to.
-NO_CONNECTION = {"ai_access_enabled", "ai_writes_enabled", "ai_chat_enabled", "discovery_enabled"}
+NO_CONNECTION = {"ai_access_enabled", "ai_writes_enabled", "ai_chat_enabled", "discovery_enabled",
+                 "upgrades_enabled", "upgrades_solo_enabled"}
 
 
 class ConnectionStateTests(APITestCase):

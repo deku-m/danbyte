@@ -18,6 +18,7 @@ import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { KvCard, dash, mono } from "@/components/kv-card"
 import type { KvRow } from "@/components/kv-card"
 import { Loading } from "@/components/loading"
+import { PlanUpgradeButton } from "@/components/plan-upgrade-button"
 import { QueryError } from "@/components/query-error"
 import { SoftwareImageDeleteDialog } from "@/components/software-image-delete-dialog"
 
@@ -154,6 +155,11 @@ function Body({ image: i }: { image: SoftwareImage }) {
       backLabel="Software images"
       title={i.version}
       presence={{ type: "softwareimage", id: i.id }}
+      actions={
+        i.status !== "blocked" && (
+          <PlanUpgradeButton platformId={i.platform.id} version={i.version} />
+        )
+      }
       edit={
         (i.permissions?.change ?? canDo("softwareimage", "change")) && (
           <EditButton to="/software-images/$id/edit" params={{ id: i.id }} />

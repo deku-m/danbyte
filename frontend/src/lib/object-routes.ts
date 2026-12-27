@@ -185,6 +185,7 @@ const EDIT_ROUTES: Record<string, string> = {
   "api.natrule": "/nat-rules/$id",
   "routing.policyrule": "/policy-rules/$id",
   "integrations.deploypipeline": "/pipelines/$id",
+  "integrations.upgradejob": "/upgrades/$id",
   "integrations.webhook": "/webhooks/$id",
   "auth.user": "/users/$id",
   "auth.group": "/groups/$id",
