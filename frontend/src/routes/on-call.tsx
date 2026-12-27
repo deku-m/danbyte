@@ -38,6 +38,7 @@ import { QueryError } from "@/components/query-error"
 import { RowActions } from "@/components/row-actions"
 import { SegmentedTabs } from "@/components/segmented-tabs"
 import { AwayDialog } from "@/components/oncall/away-dialog"
+import { CalendarLinkButton } from "@/components/oncall/calendar-link"
 import { ShiftDialog } from "@/components/oncall/shift-dialog"
 import type { ShiftDraft } from "@/components/oncall/shift-dialog"
 import { OnCallStrip } from "@/components/oncall/strip"
@@ -473,6 +474,7 @@ function Teams({
             align: "right",
             cell: (t) => (
               <RowActions
+                extra={<CalendarLinkButton team={t} />}
                 edits="PATCH /api/oncall/teams/{}/"
                 removes="DELETE /api/oncall/teams/{}/"
                 onEdit={

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import uuid
 
+from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator, RegexValidator
 from django.db import models
 
@@ -283,3 +284,24 @@ class OnCallShiftMail(models.Model):
 
     def __str__(self) -> str:
         return f"{self.kind} {self.shift_at} to {self.contact_id}"
+
+
+class OnCallFeed(models.Model):
+    """The calendar link of one user for one team. It opens that calendar and
+    nothing else, so it is safer in an address than an API token."""
+
+    team = models.ForeignKey(OnCallTeam, on_delete=models.CASCADE, related_name="feeds")
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="oncall_feeds"
+    )
+    key_hash = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "on-call calendar link"
+        constraints = [
+            models.UniqueConstraint(fields=["team", "user"], name="uniq_oncallfeed"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.team} for {self.user}"

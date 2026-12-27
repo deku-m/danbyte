@@ -20,10 +20,15 @@ import {
 } from "@/lib/api"
 import { daysBetween, useDateFormat } from "@/lib/datetime"
 import { isOtherZone, placeOf } from "@/lib/zones"
+import { dayStart } from "@/lib/date-input"
+import { useOnCallSchedule } from "@/lib/oncall"
 import { useMe } from "@/lib/use-me"
 import { apiErrorToast } from "@/lib/api-toast"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
+import { Label } from "@/components/ui/label"
+import { OnCallStrip } from "@/components/oncall/strip"
 import { SegmentedTabs } from "@/components/segmented-tabs"
 import { PlanningNav } from "@/components/planning/planning-nav"
 import {
@@ -64,7 +69,10 @@ export const Route = createFileRoute("/planning/calendar")({
     view?: CalView
     board?: string
     set?: string
+    oncall?: true
   } => ({
+    // Who is on call, as an extra layer.
+    ...(s.oncall === true ? { oncall: true as const } : {}),
     // The change set whose panel is open, linked from a mail.
     ...(typeof s.set === "string" ? { set: s.set } : {}),
     ...(typeof s.month === "string" ? { month: s.month } : {}),
@@ -112,6 +120,7 @@ function CalendarPage() {
     view = "month",
     board,
     set: opened,
+    oncall = false,
   } = Route.useSearch()
   const navigate = Route.useNavigate()
   const { today, settings, formatDate } = useDateFormat()
@@ -130,7 +139,7 @@ function CalendarPage() {
   }, [monthParam, y0, m0])
   const anchorDay = dayParam ?? today
 
-  const setSearch = (patch: Record<string, string | undefined>) =>
+  const setSearch = (patch: Record<string, string | true | undefined>) =>
     navigate({ search: (s) => ({ ...s, ...patch }) })
 
   const shift = (by: number) => {
@@ -178,6 +187,20 @@ function CalendarPage() {
           (board ? `&board=${board}` : "")
       ),
   })
+
+  const mayOnCall = canDo("oncallteam", "view")
+  const showOnCall = oncall && mayOnCall
+  const zone = settings.timezone
+  const onCallQ = useOnCallSchedule(
+    dayStart(start, zone),
+    dayStart(addDays(end, 1), zone),
+    showOnCall
+  )
+  const strip = showOnCall
+    ? (days: Date[]) => (
+        <OnCallStrip week={days} teams={onCallQ.data?.teams ?? []} />
+      )
+    : undefined
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["planning-calendar"] })
@@ -371,6 +394,20 @@ function CalendarPage() {
           Today
         </Button>
         <div className="ml-auto flex items-center gap-2">
+          {mayOnCall && (
+            <span className="flex items-center gap-1.5 max-sm:h-11">
+              <Checkbox
+                id="show-on-call"
+                checked={oncall}
+                onCheckedChange={(v) =>
+                  setSearch({ oncall: v === true ? true : undefined })
+                }
+              />
+              <Label htmlFor="show-on-call" className="text-xs">
+                On-call
+              </Label>
+            </span>
+          )}
           <SegmentedTabs
             className="max-sm:hidden"
             value={view}
@@ -402,11 +439,13 @@ function CalendarPage() {
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto p-4 lg:p-6">
+        {showOnCall && onCallQ.isError && <QueryError error={onCallQ.error} />}
         {dataQ.isError ? (
           <QueryError error={dataQ.error} />
         ) : view !== "month" ? (
           <CalendarTimeGrid
             days={view === "week" ? weekDays.map(iso) : [anchorDay]}
+            strip={strip}
             data={dataQ.data}
             today={today}
             onPickDay={
@@ -424,6 +463,7 @@ function CalendarPage() {
           <CalendarMonth
             year={anchor.year}
             month={anchor.month}
+            strip={strip}
             data={dataQ.data}
             today={today}
             onPickDay={(d) => setSearch({ view: "day", day: d })}

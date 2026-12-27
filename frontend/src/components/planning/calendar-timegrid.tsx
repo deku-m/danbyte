@@ -111,6 +111,7 @@ export function CalendarTimeGrid({
   today,
   onPickDay,
   onMoveTask,
+  strip,
 }: {
   /** ISO days, one column each - 7 for the week view, 1 for the day view. */
   days: string[]
@@ -118,6 +119,8 @@ export function CalendarTimeGrid({
   today: string
   onPickDay?: (day: string) => void
   onMoveTask?: (task: PlanningCalendarTask, day: string) => void
+  /** Drawn across the days, under their names. */
+  strip?: (days: Date[]) => React.ReactNode
 }) {
   const navigate = useNavigate()
   const { settings } = useDateFormat()
@@ -229,6 +232,15 @@ export function CalendarTimeGrid({
               )
             })}
           </div>
+
+          {strip && (
+            <div className="grid border-b border-border" style={gridCols}>
+              <span />
+              <div className="min-w-0 pt-1" style={{ gridColumn: "2 / -1" }}>
+                {strip(days.map((d) => new Date(`${d}T00:00:00`)))}
+              </div>
+            </div>
+          )}
 
           {/* ── All-day band: tasks as lane-packed bars, chips for the rest ── */}
           <div className="grid" style={gridCols}>

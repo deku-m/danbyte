@@ -102,6 +102,22 @@ alerts of the team, with a link to acknowledge them. Nights and weekends outside
 
 Choose which of them you get under **Preferences → Profile → On-call emails**. Contacts without an account don't get these emails, only alerts.
 
+## In your calendar {#calendar}
+
+**Organization → Calendar** shows who is on call too, when you turn on **On-call** there.
+
+To see shifts in Outlook, Google Calendar or on your phone:
+
+1. Open the **Teams** tab and press **Calendar link** beside the team.
+2. Press **Make a link**. Turn on **Only my shifts** to leave out those of others.
+3. Copy the link and subscribe to it in your calendar app.
+
+The calendar has the last 30 days and the next 180. How often it is refreshed is up to the app; Google can take a day.
+
+The link is yours and shows what you may see. Whoever has it can read that calendar, and nothing else. **Stop the link** ends it, and so does making a
+new one. It also ends when your account is deactivated or you may no longer view the team. Outlook and Google fetch it from the internet, so your
+Danbyte must be reachable from there. An app on your own computer or phone only has to reach it itself.
+
 ## The badge {#the-badge}
 
 **On-call** in the top bar is **Active** when at least one team has somebody on call. Select it for a short list with buttons to call and

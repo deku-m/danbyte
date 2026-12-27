@@ -25,8 +25,9 @@ from auth_api import rbac
 from auth_api.people_scope import current as people_now
 from monitoring.models import MonitoringSettings
 
+from . import feed
 from .engine import NOBODY, OFF, Away, Plan, Segment, current, schedule
-from .models import OnCallAbsence, OnCallShift, OnCallTeam
+from .models import OnCallAbsence, OnCallFeed, OnCallShift, OnCallTeam
 from .planning import ONE_CHANGE, gone, plans, segments, with_plan
 from .serializers import (
     OnCallAbsenceSerializer,
@@ -58,7 +59,7 @@ def _instant(value: str | None, name: str) -> datetime:
 class OnCallTeamViewSet(TenantScopedViewSet):
     queryset = OnCallTeam.objects.all().order_by("name")
     serializer_class = OnCallTeamSerializer
-    rbac_action_map = {"preview": "view"}
+    rbac_action_map = {"preview": "view", "calendar_link": "view"}
 
     def get_queryset(self):
         return with_plan(super().get_queryset())
@@ -114,6 +115,32 @@ class OnCallTeamViewSet(TenantScopedViewSet):
             "instead": place.get(s.instead), "reason": s.reason,
             "contact": None if s.contact in place else people.one(s.contact),
         } for s in rows]})
+
+
+    @extend_schema(
+        methods=["GET"], responses=inline_serializer("OnCallCalendarLink", {
+            "created_at": serializers.DateTimeField(allow_null=True)}))
+    @extend_schema(
+        methods=["POST"], request=None, responses=inline_serializer("OnCallNewCalendarLink", {
+            "path": serializers.CharField(), "mine": serializers.CharField(),
+            "created_at": serializers.DateTimeField()}))
+    @extend_schema(methods=["DELETE"], responses={204: None})
+    @action(detail=True, methods=["get", "post", "delete"], url_path="calendar-link")
+    def calendar_link(self, request, pk=None):
+        """Your own link to this team's calendar, for a calendar app.
+
+        POST makes one and shows it once; the last one stops working. DELETE
+        ends it."""
+        team = self.get_object()
+        mine = OnCallFeed.objects.filter(team=team, user=request.user)
+        if request.method == "DELETE":
+            mine.delete()
+            return Response(status=204)
+        made = {}
+        if request.method == "POST":
+            key = feed.make(team, request.user)
+            made = {"path": feed.path(key), "mine": feed.path(key, mine=True)}
+        return Response({**made, "created_at": mine.values_list("created_at", flat=True).first()})
 
 
 def _away(tenant, since):

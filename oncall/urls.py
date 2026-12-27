@@ -5,6 +5,7 @@ from django.urls import path
 from rest_framework.routers import DefaultRouter
 
 from .acknowledge import acknowledge_view
+from .feed import calendar_ics
 from .viewsets import (
     OnCallAbsenceViewSet,
     OnCallShiftViewSet,
@@ -22,6 +23,7 @@ router.register(r"time-away", OnCallAbsenceViewSet, basename="oncall-absence")
 urlpatterns = [
     path("current/", current_view, name="oncall-current"),
     path("schedule/", schedule_view, name="oncall-schedule"),
+    path("calendar.ics", calendar_ics, name="oncall-calendar-ics"),
     path("acknowledge/", acknowledge_view, name="oncall-acknowledge"),
     path("people/", person_view, name="oncall-person"),
     *router.urls,

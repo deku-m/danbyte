@@ -39,7 +39,7 @@ export function joined(all: OnCallSegment[]): OnCallSegment[] {
   return out
 }
 
-/** One week of on-call under a calendar's days: a line for each team, a shift
+/** One week, or one day, of on-call under a calendar's days: a line for each team, a shift
  * from the hour it starts to the hour it ends. */
 export function OnCallStrip({
   week,
@@ -51,24 +51,34 @@ export function OnCallStrip({
   week: Date[]
   teams: TeamSchedule[]
   tall?: boolean
-  canPick: (s: OnCallSegment) => boolean
-  onPick: (team: TeamSchedule, s: OnCallSegment) => void
+  /** Without it the shifts are only shown. */
+  canPick?: (s: OnCallSegment) => boolean
+  onPick?: (team: TeamSchedule, s: OnCallSegment) => void
 }) {
   const { settings } = useDateFormat()
   const at = useOnCallTime()
   const zone = settings.timezone
   const first = iso(week[0])
   const from = Date.parse(dayStart(first, zone))
-  const to = Date.parse(dayStart(addDays(first, 7), zone))
+  const days = week.length
+  const to = Date.parse(dayStart(addDays(first, days), zone))
   const span = (s: OnCallSegment) =>
     `${at(s.starts_at)} to ${s.ends_at ? at(s.ends_at) : "no end planned"}`
   const x = (ms: number) => {
     const w = wallOf(new Date(ms).toISOString(), zone)
     if (!w) return 0
     const [h, m] = w.time.split(":").map(Number)
-    const days = daysBetween(first, w.date) + (h + m / 60) / 24
-    return Math.max(0, Math.min(7, days)) / 7
+    const at_ = daysBetween(first, w.date) + (h + m / 60) / 24
+    return Math.max(0, Math.min(days, at_)) / days
   }
+  // As a layer over another calendar, days before the first shift take no room.
+  if (
+    !canPick &&
+    !teams.some((t) =>
+      t.segments.some((s) => endOf(s) > from && Date.parse(s.starts_at) < to)
+    )
+  )
+    return null
   return (
     <div className={cn("space-y-0.5 pb-1.5", tall && "space-y-1.5 pt-2 pb-3")}>
       {teams.map((t) => (
@@ -80,14 +90,14 @@ export function OnCallStrip({
             const [a, b] = [x(Math.max(start, from)), x(Math.min(end, to))]
             const wide = b - a > 0.2
             const cover = !!seg.contact && !!seg.instead
-            const pick = canPick(seg)
+            const pick = !!canPick?.(seg)
             return (
               <Tooltip key={seg.starts_at}>
                 <TooltipTrigger asChild>
                   <button
                     type="button"
                     aria-disabled={!pick}
-                    onClick={() => pick && onPick(t, seg)}
+                    onClick={() => pick && onPick?.(t, seg)}
                     aria-label={`${t.team.name}: ${who(seg)}, ${span(seg)}`}
                     className={cn(
                       "absolute inset-y-0 flex items-center gap-1 overflow-hidden rounded-[5px] border px-1.5 text-left text-[11px] whitespace-nowrap focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
