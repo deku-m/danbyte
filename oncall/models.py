@@ -52,6 +52,16 @@ class OnCallTeam(TimestampedModel):
         max_length=8, choices=OffHours.choices, default=OffHours.FALLBACK,
         help_text="What happens with an alert outside the on-call hours.",
     )
+    # When nobody acknowledges an alert, it goes to the next one every so many
+    # minutes: who is on call, then ``second``, then the fallback.
+    pass_on_minutes = models.PositiveSmallIntegerField(
+        default=15, validators=[MaxValueValidator(1440)],
+        help_text="Minutes until an alert nobody acknowledged goes to the next person. 0 is never.",
+    )
+    second = models.ForeignKey(
+        Contact, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
+        help_text="Who gets it then; empty is the next person of the rotation.",
+    )
     # Up to when the past is in ``turns``.
     recorded_until = models.DateTimeField(editable=False)
 
@@ -207,6 +217,8 @@ class OnCallNotice(models.Model):
         OFF = "off", "Outside the hours"
         NO_EMAIL = "no_email", "No email address"
         TOLD = "told", "Was told before"
+        SECOND = "second", "Nobody acknowledged it"
+        LAST = "last", "Nobody acknowledged it, fallback"
 
     alert = models.ForeignKey(
         "monitoring.Alert", on_delete=models.CASCADE, related_name="oncall_notices"
@@ -222,6 +234,8 @@ class OnCallNotice(models.Model):
     event = models.CharField(max_length=16, blank=True, default="")
     reason = models.CharField(max_length=8, choices=Reason.choices, blank=True, default="")
     waiting = models.BooleanField(default=False)
+    #: The same for all that went in one mail: its link to acknowledge.
+    mail = models.UUIDField(null=True, blank=True, db_index=True)
     at = models.DateTimeField()
 
     class Meta:

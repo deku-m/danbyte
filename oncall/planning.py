@@ -42,7 +42,8 @@ def shut_out(ids) -> frozenset:
 
 
 def with_plan(qs):
-    return qs.select_related("fallback__user__profile", "rotation").prefetch_related(
+    return qs.select_related(
+        "fallback__user__profile", "second__user__profile", "rotation").prefetch_related(
         "rotation__members__contact__user__profile"
     )
 

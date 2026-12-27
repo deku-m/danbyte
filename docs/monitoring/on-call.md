@@ -70,6 +70,23 @@ fires and nobody acknowledged it. Other messages of the channel, such as a faile
 A reminder goes to who is on call at that moment. When the alert is resolved, everybody who was mailed about it hears so, also after a
 handover. The addresses on the channel itself always get everything.
 
+### When nobody acknowledges {#pass-on}
+
+An alert that nobody acknowledged goes to the next person after 15 minutes: first the **Second person** of the team, and 15 minutes later the
+fallback contact. Without a second person it is the next one in the rotation. When somebody else came on call meanwhile, that person is
+mailed first. Change the time, or turn it off, under **If nobody acknowledges an alert** on the team.
+
+It stops when somebody acknowledges the alert, when it is resolved, and while it is silenced or flapping. Outside the on-call hours of a team
+that lets its alerts wait, nothing is passed on.
+
+### Acknowledge from the mail {#acknowledge}
+
+Each mail to somebody on call has an **Acknowledge** button. It opens a page with the alerts of that mail and works without signing in.
+Nothing is acknowledged until you press the button there. The link is personal: the alert says who acknowledged it. It works for 30 days,
+and stops working when the account of that person is deactivated or loses access to the tenant. It needs the [address of Danbyte](../features/email.md#address-of-danbyte).
+
+### Good to know
+
 A contact whose account was deactivated gets no mail. Pick another fallback contact when that happens to yours. A team that a channel mails
 can't be deleted: take it off the channel first.
 

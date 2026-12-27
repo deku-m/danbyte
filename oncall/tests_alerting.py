@@ -15,7 +15,7 @@ from core.models import DeploymentSettings
 from core.tenant_delete import force_delete_tenant
 from monitoring import notify
 from monitoring.escalation import run_alert_maintenance
-from monitoring.models import Alert, NotificationChannel
+from monitoring.models import Alert, NotificationChannel, Silence
 
 from .models import OnCallNotice, OnCallTeam
 from .tests import TEAMS, _Base
@@ -310,3 +310,167 @@ class ChannelTests(_Alerting):
         notify.notify_alert(self._alert(), "firing")
         force_delete_tenant(self.tenant)
         self.assertFalse(OnCallNotice.objects.exists())
+
+
+class PassOnTests(_Alerting):
+    """Nobody acknowledges: the next person, then the fallback."""
+
+    def _later(self, minutes=16):
+        """As if everything so far was that long ago."""
+        for n in OnCallNotice.objects.all():
+            n.at -= timedelta(minutes=minutes)
+            n.save()
+        run_alert_maintenance()
+        return self._got()
+
+    def _set(self, **kw):
+        r = self.client.patch(f"{TEAMS}{self.team['id']}/", kw, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def test_one_after_the_other(self):
+        alert = self._alert()
+        notify.notify_alert(alert, "firing")
+        self._got()
+        self.assertEqual(self._later(10), [])
+        self.assertEqual(self._later(6), ["bob@example.com"])
+        self.assertIn("nobody acknowledged this alert in time and you are next for Network",
+                      self.last[0].body)
+        self.assertIn("STILL FIRING", self.last[0].subject)
+        self.assertEqual(self._later(10), [])
+        self.assertEqual(self._later(6), ["noc@example.com"])
+        self.assertIn("you are the fallback of Network", self.last[0].body)
+        self.assertEqual(self._later(60), [])
+        self._resolve(alert)
+        self.assertEqual(self._got(), ["ann@example.com", "bob@example.com", "list@example.com",
+                                       "noc@example.com"])
+
+    def test_what_stops_it(self):
+        acked, silenced, never = self._alert(), self._alert(), self._alert()
+        for a in (acked, silenced):
+            notify.notify_alert(a, "firing")
+        acked.acknowledged_at = timezone.now()
+        acked.save()
+        Silence.objects.create(tenant=self.tenant, match_ip=silenced.target_ip,
+                               starts_at=self.now - timedelta(hours=1),
+                               ends_at=self.now + timedelta(hours=1))
+        self._got()
+        self.assertEqual(self._later(), [])
+        self._set(pass_on_minutes=0)
+        notify.notify_alert(never, "firing")
+        self._got()
+        self.assertEqual(self._later(), [])
+
+    def test_a_chosen_second_person(self):
+        cat = self.noc.__class__.objects.create(
+            tenant=self.tenant, name="Cat", email="cat@example.com")
+        self._set(second_id=str(cat.pk), pass_on_minutes=5)
+        notify.notify_alert(self._alert(), "firing")
+        self._got()
+        self.assertEqual(self._later(6), ["cat@example.com"])
+
+    def test_a_second_person_who_is_away(self):
+        self.client.post("/api/oncall/time-away/", {
+            "contact_id": str(self.bob.pk), "starts_at": self.now.isoformat(),
+            "ends_at": (self.now + timedelta(days=1)).isoformat()}, format="json")
+        self._set(second_id=str(self.bob.pk))
+        notify.notify_alert(self._alert(), "firing")
+        self._got()
+        self.assertEqual(self._later(), ["noc@example.com"])
+
+    def test_after_a_handover_the_new_person_first(self):
+        notify.notify_alert(self._alert(), "firing")
+        self._got()
+        cat = self.noc.__class__.objects.create(
+            tenant=self.tenant, name="Cat", email="cat@example.com")
+        self._shift(self.team, cat, self.now, self.now + timedelta(days=1), is_cover=True)
+        self.assertEqual(self._later(), ["cat@example.com"])
+        self.assertIn("you are on call for Network", self.last[0].body)
+
+    def test_a_burst_goes_on_in_one_mail(self):
+        notify.notify_alert_group(self.tenant.pk, [self._alert(), self._alert()], "firing")
+        self._got()
+        self.assertEqual(self._later(), ["bob@example.com"])
+
+    def test_outside_the_hours(self):
+        alert = self._alert()
+        notify.notify_alert(alert, "firing")
+        self._got()
+        self._off("wait")
+        self.assertEqual(self._later(), [])
+        self._off("fallback")
+        self.assertEqual(self._later(), ["noc@example.com"])
+
+
+class AcknowledgeTests(_Alerting):
+    URL = "/api/oncall/acknowledge/"
+
+    def setUp(self):
+        super().setUp()
+        dep = DeploymentSettings.load()
+        dep.public_base_url = "https://d.example"
+        dep.save()
+
+    def _link(self, address) -> str:
+        [m] = [m for m in mail.outbox if m.to == [address]]
+        mail.outbox.clear()
+        return m.body.split("Acknowledge: https://d.example/acknowledge#")[1].split()[0]
+
+    def _ask(self, token, **kw):
+        self.client.logout()
+        return self.client.post(self.URL, {"token": token, **kw}, format="json")
+
+    def test_looking_changes_nothing_and_the_button_does(self):
+        first, second = self._alert(), self._alert()
+        notify.notify_alert_group(self.tenant.pk, [first, second], "firing")
+        self.assertNotIn("/acknowledge#", [
+            m for m in mail.outbox if m.to == ["list@example.com"]][0].body)
+        token = self._link("ann@example.com")
+        self._resolve(second)
+        r = self._ask(token)
+        self.assertEqual((r.status_code, r.json()["count"], r.json()["open"]), (200, 2, 1))
+        first.refresh_from_db()
+        self.assertIsNone(first.acknowledged_at)
+        # Only a real true, not whatever is there.
+        self._ask(token, confirm="no")
+        first.refresh_from_db()
+        self.assertIsNone(first.acknowledged_at)
+        r = self._ask(token, confirm=True)
+        self.assertEqual([a["state"] for a in r.json()["alerts"]], ["acknowledged", "resolved"])
+        first.refresh_from_db()
+        self.assertIsNotNone(first.acknowledged_at)
+        self.assertEqual(first.ack_note, "By Ann, with the link in the mail")
+
+    def test_in_the_name_of_the_account(self):
+        user = self._user("eva")
+        contact, _ = contact_for_user(self.tenant, user)
+        self._shift(self.team, contact, self.now, self.now + timedelta(days=1), is_cover=True)
+        alert = self._alert()
+        notify.notify_alert(alert, "firing")
+        token = self._link("eva@example.com")
+        self._ask(token, confirm=True)
+        alert.refresh_from_db()
+        self.assertEqual(alert.acknowledged_by, user)
+        # Not any more once the account may not open the tenant, or is gone.
+        user.profile.tenants.clear()
+        self.assertEqual(self._ask(token, confirm=True).status_code, 404)
+        user.profile.tenants.add(self.tenant)
+        self.assertEqual(self._ask(token).status_code, 200)
+        user.is_active = False
+        user.save()
+        self.assertEqual(self._ask(token).status_code, 404)
+
+    def test_what_is_no_link(self):
+        notify.notify_alert(self._alert(), "firing")
+        token = self._link("ann@example.com")
+        for bad in ("", "x", token[:-1], token + "a", None, 5, ["a"]):
+            self.assertEqual(self._ask(bad, confirm=True).status_code, 404, bad)
+        self.assertEqual(self.client.get(self.URL).status_code, 405)
+        with mock.patch("oncall.acknowledge.MAX_AGE", timedelta(seconds=-1)):
+            self.assertEqual(self._ask(token).status_code, 404)
+
+    def test_no_link_when_it_is_over(self):
+        alert = self._alert()
+        notify.notify_alert(alert, "firing")
+        mail.outbox.clear()
+        self._resolve(alert)
+        self.assertNotIn("/acknowledge#", "".join(m.body for m in mail.outbox))

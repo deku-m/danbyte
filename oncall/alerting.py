@@ -7,11 +7,18 @@ alert also reaches somebody whose turn is over.
 A team that is on call at certain hours only can let its alerts wait
 (``OnCallTeam.off_hours_alerts``). :func:`send_waiting` sends those that still
 fire once the hours begin.
+
+When nobody acknowledges an alert, :func:`pass_on` mails the next one of the
+team: who is on call, the second person, the fallback. Each mail has a link to
+acknowledge without signing in (:mod:`oncall.acknowledge`).
 """
 from __future__ import annotations
 
 import logging
+import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import timedelta
 
 from django.db import transaction
 from django.db.models import Q
@@ -19,7 +26,7 @@ from django.utils import timezone
 
 from api.models import Contact
 
-from .engine import OFF, current
+from .engine import OFF, current, is_free, next_free
 from .models import OnCallNotice, OnCallTeam
 from .planning import plans, shut_out, with_plan
 
@@ -33,7 +40,9 @@ _WHY = {
     Reason.NOBODY: "nobody is on call for {} and you are its fallback",
     Reason.OFF: "it is outside the on-call hours of {} and you are its fallback",
     Reason.NO_EMAIL: "the person on call for {} can't be mailed and you are its fallback",
-    Reason.TOLD: "you got the alert when you were on call for {}",
+    Reason.TOLD: "you were mailed about this alert for {}",
+    Reason.SECOND: "nobody acknowledged this alert in time and you are next for {}",
+    Reason.LAST: "nobody acknowledged this alert in time and you are the fallback of {}",
 }
 
 
@@ -45,6 +54,8 @@ class Person:
     contact: object
     #: ``[(team, reason)]``
     teams: list = field(default_factory=list)
+    #: Of the mail that is made for them.
+    mail: uuid.UUID = field(default_factory=uuid.uuid4)
 
     @property
     def why(self) -> str:
@@ -134,7 +145,8 @@ def sent(channel, person: Person, alerts, event: str) -> None:
     now = timezone.now()
     OnCallNotice.objects.bulk_create([
         OnCallNotice(alert=a, channel=channel, team=team, contact=person.contact,
-                     address=person.address, event=event, reason=reason, at=now)
+                     address=person.address, event=event, reason=reason, mail=person.mail,
+                     at=now)
         for a in alerts for team, reason in person.teams
     ])
 
@@ -169,24 +181,42 @@ def send_waiting(now=None) -> int:
     return n
 
 
-def _send_waiting(channel, now) -> int:
+def _mail_alerts(channel, person: Person, alerts, event: str, note: str = "") -> bool:
+    """One mail about these alerts to one person, and keep that it went."""
     from core import email as ek
-    from core.effective_settings import effective_email
-    from monitoring.notify import (
-        active_silence,
-        alert_about,
-        alert_group_about,
-        channel_mail,
-    )
+    from monitoring.notify import alert_about, alert_group_about, channel_mail
 
-    if not effective_email(channel.tenant_id).email_enabled:
+    from .acknowledge import path
+
+    about = (alert_about(alerts[0], event, alerts[0].where) if len(alerts) == 1
+             else alert_group_about(alerts, event))
+    mail = channel_mail(channel, about, why=f"{person.why} {note}".strip(),
+                        acknowledge=path(person))
+    if not ek.send_mail(mail, [person.address], tenant=channel.tenant_id):
+        return False
+    sent(channel, person, alerts, event)
+    return True
+
+
+def _mails(channel) -> bool:
+    from core.effective_settings import effective_email
+
+    return effective_email(channel.tenant_id).email_enabled
+
+
+_ALERT = ("alert__target_ip", "alert__template", "alert__watched_endpoint")
+
+
+def _send_waiting(channel, now) -> int:
+    from monitoring.notify import active_silence
+
+    if not _mails(channel):
         return 0
     n = 0
     with transaction.atomic():
         # Another worker that is at it holds these rows.
         rows = list(OnCallNotice.objects.filter(channel=channel, waiting=True)
-                    .select_related("alert__target_ip", "alert__template",
-                                    "alert__watched_endpoint")
+                    .select_related(*_ALERT)
                     .select_for_update(of=("self",), skip_locked=True).order_by("alert__opened_at"))
         teams = set(channel.oncall_teams.values_list("pk", flat=True))
         by_team: dict = {}
@@ -203,16 +233,103 @@ def _send_waiting(channel, now) -> int:
         for person in reached:
             for team, reason in person.teams:
                 held = by_team.get(team.pk)
-                if not held:
-                    continue
-                alerts = [r.alert for r in held]
-                about = (alert_about(alerts[0], "firing", alerts[0].where) if len(alerts) == 1
-                         else alert_group_about(alerts, "firing"))
-                one = Person(person.address, person.contact, [(team, reason)])
-                mail = channel_mail(channel, about, why=(
-                    f"{one.why} It waited until the on-call hours began."))
-                if ek.send_mail(mail, [person.address], tenant=channel.tenant_id):
+                if held and _mail_alerts(
+                        channel, Person(person.address, person.contact, [(team, reason)]),
+                        [r.alert for r in held], "firing",
+                        "It waited until the on-call hours began."):
                     OnCallNotice.objects.filter(pk__in=[r.pk for r in held]).delete()
-                    sent(channel, one, alerts, "firing")
                     n += 1
     return n
+
+
+def pass_on(now=None) -> int:
+    """Mail the next person about the alerts that nobody acknowledged in the
+    minutes of the team. Who is on call by now comes first, when they don't
+    know of it yet. Returns how many mails went out."""
+    from core.tenant_lock import leave_out
+    from monitoring.models import NotificationChannel
+
+    now = now or timezone.now()
+    n = 0
+    for channel in leave_out(NotificationChannel.objects.filter(
+        enabled=True, kind="email", oncall_teams__pass_on_minutes__gt=0,
+        oncall_notices__alert__status="firing",
+        oncall_notices__alert__acknowledged_at__isnull=True,
+    )).select_related("tenant").distinct():
+        try:
+            n += _pass_on(channel, now)
+        except Exception:  # noqa: BLE001 - one channel must not break others
+            log.exception("passing on alerts of channel %s failed", channel.name)
+    return n
+
+
+def _pass_on(channel, now) -> int:
+    from monitoring.notify import active_silence
+
+    if not _mails(channel):
+        return 0
+    n = 0
+    with transaction.atomic():
+        teams = {t.pk: t for t in with_plan(channel.oncall_teams.filter(pass_on_minutes__gt=0))}
+        rows = (OnCallNotice.objects.filter(
+            channel=channel, team__in=teams, waiting=False, alert__status="firing",
+            alert__acknowledged_at__isnull=True, alert__notify_state="sent",
+            alert__flapping=False,
+        ).select_related(*_ALERT).select_for_update(of=("self",), skip_locked=True).order_by("at"))
+        # {team: {alert: {who: when they first heard of it}}}
+        heard: dict = defaultdict(lambda: defaultdict(dict))
+        alerts = {}
+        for row in rows:
+            alerts[row.alert_id] = row.alert
+            heard[row.team_id][row.alert_id].setdefault(row.contact_id or row.address, row.at)
+        due: dict = defaultdict(list)
+        for pk, of_team in heard.items():
+            wait_for = timedelta(minutes=teams[pk].pass_on_minutes)
+            for alert, who in of_team.items():
+                if max(who.values()) + wait_for <= now and (
+                        active_silence(alerts[alert], now) is None):
+                    due[pk].append(alert)
+        if not due:
+            return 0
+        order = _order([teams[pk] for pk in due], now)
+        for pk, ids in due.items():
+            # What goes to the same person goes in one mail.
+            by_person: dict = {}
+            for alert in ids:
+                who = heard[pk][alert]
+                addresses = {k for k in who if isinstance(k, str)}
+                step = next(((c, why) for c, why in order[pk]
+                             if c.pk not in who and c.email not in addresses), None)
+                if step:
+                    by_person.setdefault(step[0].pk, (*step, []))[2].append(alerts[alert])
+            for contact, reason, theirs in by_person.values():
+                person = Person(contact.email.strip(), contact, [(teams[pk], reason)])
+                n += _mail_alerts(channel, person, theirs, "reminder")
+    return n
+
+
+def _order(teams, now) -> dict:
+    """``{team id: [(contact, reason)]}``: whom an alert goes to, one after the
+    other. Only who can be mailed. Empty while a team's alerts wait."""
+    ready = plans(teams, now)
+    out = {}
+    for team in teams:
+        plan = ready[team.pk]
+        seg = current(plan, now)[0]
+        steps = []
+        if seg.source == OFF:
+            if team.off_hours_alerts == OnCallTeam.OffHours.WAIT:
+                out[team.pk] = []
+                continue
+        else:
+            second = team.second_id
+            if second is None or second in shut_out([second]) or not is_free(plan, second, now):
+                second = next_free(plan, seg.contact or seg.instead, now)
+            steps = [(seg.contact, Reason.ON), (second, Reason.SECOND)]
+        steps.append((team.fallback_id, Reason.LAST))
+        out[team.pk] = [s for s in steps if s[0] is not None]
+    ids = {pk for steps in out.values() for pk, _ in steps}
+    lost = shut_out(ids)
+    contacts = {c.pk: c for c in Contact.objects.filter(pk__in=ids - lost) if c.email.strip()}
+    return {team: [(contacts[pk], why) for pk, why in steps if pk in contacts]
+            for team, steps in out.items()}

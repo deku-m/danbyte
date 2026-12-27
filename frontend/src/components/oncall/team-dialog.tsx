@@ -41,6 +41,15 @@ const EVERY = [
   { value: "28", label: "4 weeks" },
 ]
 
+const PASS_ON = [5, 10, 15, 30, 60]
+const passOnOptions = (now: number) => [
+  { value: "0", label: "Don't pass it on" },
+  ...[...new Set([...PASS_ON, now])]
+    .filter(Boolean)
+    .sort((a, b) => a - b)
+    .map((n) => ({ value: String(n), label: `After ${n} minutes` })),
+]
+
 export const turnText = (days: number) =>
   EVERY.find((o) => o.value === String(days))?.label ?? `${days} days`
 
@@ -86,6 +95,8 @@ export function TeamDialog({
   const [fallback, setFallback] = useState<string | null>(
     team?.fallback.id ?? null
   )
+  const [passOn, setPassOn] = useState(team?.pass_on_minutes ?? 15)
+  const [second, setSecond] = useState<string | null>(team?.second?.id ?? null)
   const [members, setMembers] = useState<Member[]>(
     team?.rotation?.members.map((m) => ({
       value: m.id,
@@ -154,6 +165,8 @@ export function TeamDialog({
         color,
         time_zone: zone,
         fallback_id: await contactIdOf(fallback ?? ""),
+        pass_on_minutes: passOn,
+        second_id: second && (await contactIdOf(second)),
         rotation: rotation && { ...rotation, member_ids: ids },
         hours_days: weekdays,
         hours_from: weekdays.length ? hoursFrom : null,
@@ -412,6 +425,26 @@ export function TeamDialog({
                   error={fieldErrors.off_hours_alerts}
                 />
               </div>
+            )}
+          </div>
+          <div className="grid gap-4 border-t border-border pt-4 sm:grid-cols-2">
+            <FormSelect
+              label="If nobody acknowledges an alert"
+              value={String(passOn)}
+              onChange={(v) => v && setPassOn(Number(v))}
+              options={passOnOptions(passOn)}
+              info="For channels that mail this team. The alert goes to the second person, and after the same time to the fallback contact."
+              error={fieldErrors.pass_on_minutes}
+            />
+            {passOn > 0 && (
+              <WhoField
+                label="Second person"
+                held={team?.second}
+                value={second}
+                onChange={setSecond}
+                placeholder="Next in the rotation"
+                error={fieldErrors.second_id}
+              />
             )}
           </div>
           <FormFooter

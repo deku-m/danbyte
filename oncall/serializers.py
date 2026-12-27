@@ -111,6 +111,11 @@ class OnCallTeamSerializer(NumIdModelSerializer):
     fallback_id = TenantScopedPrimaryKeyRelatedField(
         source="fallback", queryset=Contact.objects.all(), write_only=True
     )
+    second = ContactMiniSerializer(read_only=True, allow_null=True)
+    second_id = TenantScopedPrimaryKeyRelatedField(
+        source="second", queryset=Contact.objects.all(), write_only=True, required=False,
+        allow_null=True,
+    )
     rotation = RotationSerializer(required=False, allow_null=True)
     hours_days = serializers.ListField(
         child=serializers.IntegerField(min_value=0, max_value=6), required=False,
@@ -122,6 +127,7 @@ class OnCallTeamSerializer(NumIdModelSerializer):
         fields = [
             "id", "name", "description", "color", "time_zone", "fallback", "fallback_id",
             "rotation", "hours_days", "hours_from", "hours_to", "off_hours_alerts",
+            "pass_on_minutes", "second", "second_id",
             "created_at", "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
@@ -131,6 +137,12 @@ class OnCallTeamSerializer(NumIdModelSerializer):
 
     def validate_fallback_id(self, value):
         if self.instance is not None and self.instance.fallback_id == value.pk:
+            return value
+        return _still_there(value)
+
+    def validate_second_id(self, value):
+        if value is not None and self.instance is not None and (
+                self.instance.second_id == value.pk):
             return value
         return _still_there(value)
 

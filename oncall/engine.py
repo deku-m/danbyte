@@ -149,6 +149,15 @@ def _stand_in(plan: Plan, contact: Id, absence: Away, at: datetime) -> Id | None
     return None
 
 
+def next_free(plan: Plan, after: Id | None, now: datetime) -> Id | None:
+    """The next person of the rotation who can be reached now."""
+    return _stand_in(plan, after, Away(after, now, now), now)
+
+
+def is_free(plan: Plan, contact: Id, now: datetime) -> bool:
+    return _free(plan, contact, now)
+
+
 def schedule(plan: Plan, start: datetime, end: datetime) -> list[Segment]:
     """The window cut into stretches with one answer each: in order, without
     gaps or overlaps."""

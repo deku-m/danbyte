@@ -15,6 +15,7 @@ The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/
 | `POST teams/preview/` | The coming turns of a rotation that isn't saved |
 | `shifts/` | Shifts planned by hand. Filters `team`, `ends_after=<time>` |
 | `time-away/` | Time away. Filter `ends_after=<time>` |
+| `POST acknowledge/` | Behind the link in a mail. Takes its `token` instead of a sign-in, and acknowledges with `confirm: true` |
 | `POST people/` | The contact of a user (`user_id`), made when they have none |
 
 ## Who is on call {#current}
@@ -67,7 +68,9 @@ Authorization: Token <token>
   "hours_days": [0, 1, 2, 3, 4],
   "hours_from": "08:00",
   "hours_to": "18:00",
-  "off_hours_alerts": "fallback"
+  "off_hours_alerts": "fallback",
+  "pass_on_minutes": 15,
+  "second_id": null
 }
 ```
 
@@ -76,6 +79,8 @@ Authorization: Token <token>
 - `hours_days` is empty for day and night. 0 is Monday.
 - `off_hours_alerts` is what happens with alerts outside the hours: `fallback` sends them to the fallback contact, `wait` keeps them until the
   hours begin.
+- `pass_on_minutes` is how long an alert waits for somebody to acknowledge it before the next person gets it. 0 is never. `second_id` is who
+  that is; `null` is the next person of the rotation.
 - A team that a channel mails can't be deleted. The answer is 400 with the names of the channels.
 - A contact in a rotation, or one that is a `fallback`, can't be deleted. The answer is 409.
 

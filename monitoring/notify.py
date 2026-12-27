@@ -301,9 +301,10 @@ def channel_foot(channel, why: str = "") -> dict:
                           "Notifications, Subscriptions")}
 
 
-def channel_mail(channel, about: About, why: str = ""):
+def channel_mail(channel, about: About, why: str = "", acknowledge: str = ""):
     """The mail for a channel's addresses, everybody the same but for the
-    person on call (``why``)."""
+    person on call: ``why`` they get it, and the path of their own link to
+    ``acknowledge``, which is the button then."""
     from auth_api.user_prefs import Clock
     from core import email as ek
 
@@ -312,10 +313,14 @@ def channel_mail(channel, about: About, why: str = ""):
     def said(value):
         return value(clock) if callable(value) else value
 
+    path, action, after = about.path, about.action, ()
+    if acknowledge:
+        path, action = acknowledge, "Acknowledge"
+        after = (ek.also(about.path, about.action),)
     return ek.compose(
         about.subject, said(about.lead),
         ek.facts([(r[0], said(r[1]), *r[2:]) for r in about.facts]),
-        *(said(p) for p in about.parts), path=about.path, action=about.action,
+        *(said(p) for p in about.parts), path=path, action=action, after=after,
         kicker=about.kicker, title=about.title, **channel_foot(channel, why))
 
 
@@ -328,7 +333,7 @@ def mail_channel(channel, about, *, alerts=(), event: str = "", fail_silently: b
     somebody to mail. With ``fail_silently=False`` everybody is tried before
     the first error is raised."""
     from core import email as ek
-    from oncall import alerting
+    from oncall import acknowledge, alerting
 
     on_call, waiting = alerting.people(channel, alerts, event)
     theirs = {p.address.lower() for p in on_call}
@@ -351,7 +356,8 @@ def mail_channel(channel, about, *, alerts=(), event: str = "", fail_silently: b
     if listed:
         send(channel_mail(channel, about), listed)
     for person in on_call:
-        if send(channel_mail(channel, about, person.why), [person.address]) and alerts:
+        link = acknowledge.path(person) if alerts and event != "resolved" else ""
+        if send(channel_mail(channel, about, person.why, link), [person.address]) and alerts:
             alerting.sent(channel, person, alerts, event)
     if errors:
         raise errors[0]
@@ -1172,12 +1178,16 @@ def _moment(value):
     return when if when is not None and when.tzinfo is not None else None
 
 
+def alert_words(alert) -> str:
+    """What is wrong: "Ping is down"."""
+    name = alert.template.name if getattr(alert, "template_id", None) else alert.kind
+    return _alert_specific(alert) or f"{name} is {alert.check_status}"
+
+
 def _alert_lead(alert, event: str) -> str:
     """One plain sentence describing the alert - no severity/verb prefix (the
     title and the Severity pill already carry those)."""
-    specific = _alert_specific(alert)
-    name = alert.template.name if getattr(alert, "template_id", None) else alert.kind
-    desc = specific or f"{name} is {alert.check_status}"
+    desc = alert_words(alert)
     closed = _closed_by(alert, event)
     if closed:
         return f"Closed - {closed}. It was: {desc}."

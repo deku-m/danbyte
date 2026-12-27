@@ -74,11 +74,12 @@ def run_alert_maintenance(now=None) -> dict:
     except Exception:  # noqa: BLE001 - never sinks the rest of the sweep
         log.exception("advancing recurring maintenance windows failed")
     try:
-        from oncall.alerting import send_waiting
+        from oncall.alerting import pass_on, send_waiting
 
         send_waiting(now)
+        pass_on(now)
     except Exception:  # noqa: BLE001 - never sinks the rest of the sweep
-        log.exception("sending alerts that waited for on-call hours failed")
+        log.exception("mailing the alerts of on-call teams failed")
     firing = list(
         leave_out(Alert.objects.filter(status=AlertStatus.FIRING)).select_related(
             "target_ip", "template", "watched_endpoint"

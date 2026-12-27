@@ -414,6 +414,18 @@ def listing(headers: list, rows: list, *, heading: str = "", more: int = 0) -> P
     return Part(html, "\n".join(text))
 
 
+def also(path: str, action: str) -> Part:
+    """A second place to go to, below the button."""
+    from core.public_url import public_url
+
+    base = public_url()
+    if not (base and path):
+        return Part("", "")
+    url = f"{base}{path}"
+    return Part(f'<p style="margin:0 0 14px;font-size:13px;"><a href="{escape(url)}" '
+                f'style="color:{PALETTE["muted"]};">{escape(action)}</a></p>', f"{action}: {url}")
+
+
 def _button(path: str, action: str, base: str) -> Part:
     if not (base and path):
         return Part("", "")

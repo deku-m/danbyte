@@ -38,6 +38,10 @@ export interface OnCallTeam extends OnCallTeamMini {
   hours_to: string | null
   /** What happens with an alert outside the hours. */
   off_hours_alerts: "fallback" | "wait"
+  /** Until an alert nobody acknowledged goes to the next person; 0 is never. */
+  pass_on_minutes: number
+  /** Who gets it then; null is the next person of the rotation. */
+  second: ContactMini | null
 }
 
 export interface OnCallShift {
