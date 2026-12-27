@@ -192,11 +192,26 @@ mail. Turn it off, or hide it while nobody is on call, under **Settings → Moni
 Danbyte keeps who was on call. A new rotation, a changed shift or a deleted account changes what comes, never what was. Deleting a team
 deletes its past too.
 
+## Report of hours {#report}
+
+The **Report** tab shows how many hours each person was on call, for a month, a quarter, a year or days that you choose. Use it to pay or to
+divide on-call work fairly.
+
+- **Hours** are all hours on call. The hours in a weekend and on a [public holiday](#holidays) are a part of them. A holiday in a weekend counts
+  as a holiday only.
+- **Still to come** is the part of the hours that is planned.
+- **Alerts** are those that Danbyte emailed to the person, also as the second person or the fallback contact.
+- *Nobody* are the hours of [empty shifts](#empty-shifts).
+- Days run from midnight to midnight in the time zone of the team. A shift that goes on at the edge of the period is cut there.
+
+**Download CSV** saves the table for a spreadsheet. The hours start on the day the team was made in Danbyte. Which days were a holiday is read from the
+calendar as it is now.
+
 ## Permissions {#permissions}
 
 | To | You need |
 |---|---|
-| See the page and the badge | *view* on on-call teams |
+| See the page, the report and the badge | *view* on on-call teams |
 | Change teams and rotations | *add*, *change* or *delete* on on-call teams |
 | Plan shifts | *add*, *change* or *delete* on on-call shifts |
 | Pick a schedule of PagerDuty | *change* on on-call teams and *view* on notification channels |

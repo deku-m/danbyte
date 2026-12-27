@@ -15,6 +15,7 @@ import type { ContactMini } from "@/lib/api"
 import { untilNextAsk, whyText } from "@/lib/oncall"
 import type { OnCallCurrent, OnCallNow, OnCallSegment } from "@/lib/oncall"
 import { OnCallBadge } from "./badge"
+import { months, reportCsv } from "./report"
 import { joined, lanes } from "./strip"
 import { TeamDialog } from "./team-dialog"
 
@@ -274,6 +275,31 @@ describe("the month's bars", () => {
         segments: rows.filter((s) => s.rotation !== "Night"),
       })
     ).toHaveLength(1)
+  })
+})
+
+describe("the report", () => {
+  it("knows its months, over the turn of the year", () => {
+    expect(months("2026-01-31", -1)).toEqual({
+      from: "2025-12-01",
+      to: "2025-12-31",
+    })
+    expect(months("2028-02-10", 0).to).toBe("2028-02-29")
+    expect(months("2026-05-01", -4, 12)).toEqual({
+      from: "2026-01-01",
+      to: "2026-12-31",
+    })
+  })
+  it("is a table for a spreadsheet", () => {
+    const some = { shifts: 1, hours: 12.5, weekend_hours: 0, holiday_hours: 0 }
+    const rest = { planned_hours: 0, alerts: 3, rotation: "Night" }
+    const { team } = row("Network")
+    const lines = reportCsv([
+      { team, contact: ANN, ...some, ...rest },
+      { team, contact: null, ...some, ...rest },
+    ]).split("\r\n")
+    expect(lines[1]).toBe('"Ann","Network","Night","1","12.5","0","0","0","3"')
+    expect(lines[2]).toContain('"Nobody"')
   })
 })
 

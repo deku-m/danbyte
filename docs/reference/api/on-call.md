@@ -11,6 +11,7 @@ The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/
 |---|---|
 | `GET current/` | Who is on call now, for each team |
 | `GET schedule/?start=<day>&end=<day>` | Who was, is and will be on call. At most 100 days. `end` is not included |
+| `GET report/?start=<day>&end=<day>` | Hours on call of each person. At most 400 days. `end` is not included. Filter `team` |
 | `teams/` | Teams with their `rotations` |
 | `POST teams/preview/` | The coming turns of a rotation that isn't saved |
 | `shifts/` | Shifts planned by hand. Filters `team`, `ends_after=<time>` |
@@ -55,6 +56,27 @@ The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/
 
 `schedule/` has the same fields for each stretch of time, in `teams[].segments`. The stretches follow each other without gaps. The first and
 the last can reach outside the days you asked for. A schedule kept in PagerDuty is known for 120 days ahead and stops there.
+
+## Hours on call {#report}
+
+`report/` answers with `rows`, one for each person in each rotation of a team:
+
+```json
+{
+  "team": {"id": "…", "name": "Network"},
+  "rotation": "Night",
+  "contact": {"id": "…", "name": "Sanne de Vries"},
+  "shifts": 2,
+  "hours": 168.0,
+  "weekend_hours": 48.0,
+  "holiday_hours": 12.0,
+  "planned_hours": 0.0,
+  "alerts": 5
+}
+```
+
+`weekend_hours`, `holiday_hours` and `planned_hours`, what is still to come, are parts of `hours`. `contact` is null for the hours when nobody was on
+call though somebody should have been. Its `id` is null for somebody whose contact is deleted.
 
 ## A team {#teams}
 

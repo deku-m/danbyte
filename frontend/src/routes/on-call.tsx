@@ -14,7 +14,7 @@ import { api } from "@/lib/api"
 import { apiAll } from "@/lib/api-all"
 import { apiErrorToast } from "@/lib/api-toast"
 import { dayStart } from "@/lib/date-input"
-import { addDays, useDateFormat } from "@/lib/datetime"
+import { addDays, isIsoDate, useDateFormat } from "@/lib/datetime"
 import {
   endOf,
   hhmm,
@@ -41,6 +41,7 @@ import { AwayDialog } from "@/components/oncall/away-dialog"
 import { CalendarLinkButton } from "@/components/oncall/calendar-link"
 import { ShiftDialog } from "@/components/oncall/shift-dialog"
 import type { ShiftDraft } from "@/components/oncall/shift-dialog"
+import { OnCallReport, usual } from "@/components/oncall/report"
 import { OnCallStrip } from "@/components/oncall/strip"
 import { WEEKDAYS } from "@/components/oncall/hours-fields"
 import { turnText } from "@/components/oncall/rotation-fields"
@@ -53,18 +54,25 @@ import {
   monthCells,
 } from "@/components/planning/calendar-month"
 
-type Tab = "schedule" | "teams"
+type Tab = "schedule" | "teams" | "report"
 type View = "month" | "week"
+
+const isDay = (v: unknown): v is string => typeof v === "string" && isIsoDate(v)
 
 export const Route = createFileRoute("/on-call")({
   validateSearch: (
     s: Record<string, unknown>
-  ): { tab?: "teams"; view?: "week"; day?: string } => ({
-    ...(s.tab === "teams" ? { tab: "teams" as const } : {}),
+  ): {
+    tab?: "teams" | "report"
+    view?: "week"
+    day?: string
+    from?: string
+    to?: string
+  } => ({
+    ...(s.tab === "teams" || s.tab === "report" ? { tab: s.tab } : {}),
     ...(s.view === "week" ? { view: "week" as const } : {}),
-    ...(typeof s.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s.day)
-      ? { day: s.day }
-      : {}),
+    ...(isDay(s.day) ? { day: s.day } : {}),
+    ...(isDay(s.from) && isDay(s.to) ? { from: s.from, to: s.to } : {}),
   }),
   component: OnCallPage,
 })
@@ -72,6 +80,7 @@ export const Route = createFileRoute("/on-call")({
 const TABS: { value: Tab; label: string }[] = [
   { value: "schedule", label: "Schedule" },
   { value: "teams", label: "Teams" },
+  { value: "report", label: "Report" },
 ]
 const VIEWS: { value: View; label: string }[] = [
   { value: "month", label: "Month" },
@@ -80,7 +89,8 @@ const VIEWS: { value: View; label: string }[] = [
 
 function OnCallPage() {
   usePageTitle("On-call")
-  const { tab = "schedule" } = Route.useSearch()
+  const { tab = "schedule", from, to } = Route.useSearch()
+  const { today } = useDateFormat()
   const navigate = Route.useNavigate()
   const { canDo } = useMe()
   const now = useOnCallNow()
@@ -107,7 +117,7 @@ function OnCallPage() {
           label="On-call views"
           value={tab}
           onValueChange={(v) =>
-            void navigate({ search: v === "teams" ? { tab: v } : {} })
+            void navigate({ search: v === "schedule" ? {} : { tab: v } })
           }
           items={TABS}
         />
@@ -149,6 +159,13 @@ function OnCallPage() {
             </p>
             <div className="mt-3">{tab === "schedule" && newTeam}</div>
           </EmptyState>
+        ) : tab === "report" ? (
+          <OnCallReport
+            period={from && to ? { from, to } : usual(today)}
+            onPeriod={(p) =>
+              void navigate({ search: { tab: "report", ...p }, replace: true })
+            }
+          />
         ) : tab === "teams" ? (
           <Teams now={now.data.teams} onEdit={setTeam} />
         ) : (

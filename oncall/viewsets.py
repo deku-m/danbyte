@@ -31,6 +31,7 @@ from . import feed, pagerduty
 from .engine import NOBODY, OFF, Away, Plan, Rotation, Segment, current, schedule
 from .models import OnCallAbsence, OnCallFeed, OnCallShift, OnCallTeam
 from .planning import ONE_CHANGE, gone, plans, segments, with_plan
+from .report import hours, report
 from .serializers import (
     OnCallAbsenceSerializer,
     OnCallShiftSerializer,
@@ -43,6 +44,8 @@ log = logging.getLogger("oncall.viewsets")
 
 #: The longest window ``schedule/`` works out at once.
 MAX_DAYS = 100
+#: The same for ``report/``: a year and a month.
+REPORT_DAYS = 400
 TYPES = ("oncallteam", "oncallshift", "oncallabsence")
 
 
@@ -400,6 +403,75 @@ def schedule_view(request):
         }
         for t in teams
     ]})
+
+
+def _day(value: str | None, name: str):
+    try:
+        day = parse_date(value or "")
+    except ValueError:
+        day = None
+    if day is None or not 1900 <= day.year <= 9000:
+        raise ValidationError({name: "Expected a date (YYYY-MM-DD)."})
+    return day
+
+
+@extend_schema(
+    parameters=[
+        OpenApiParameter("start", OpenApiTypes.DATE, required=True),
+        OpenApiParameter("end", OpenApiTypes.DATE, required=True,
+                         description=f"Not included. At most {REPORT_DAYS} days after start."),
+        OpenApiParameter("team", OpenApiTypes.UUID, description="Only this team."),
+    ],
+    responses=inline_serializer("OnCallReport", {
+        "rows": inline_serializer("OnCallReportRow", {
+            "team": OnCallTeamMiniSerializer(),
+            "rotation": serializers.CharField(),
+            "contact": ContactMiniSerializer(allow_null=True),
+            "shifts": serializers.IntegerField(),
+            "hours": serializers.FloatField(),
+            "weekend_hours": serializers.FloatField(),
+            "holiday_hours": serializers.FloatField(),
+            "planned_hours": serializers.FloatField(),
+            "alerts": serializers.IntegerField(),
+        }, many=True),
+    }),
+)
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated])
+def report_view(request):
+    """How many hours each person is on call from the day ``start`` until the
+    day ``end``, in the time zone of each team.
+
+    ``contact`` is null for the hours when nobody was, though somebody should
+    have been. ``weekend_hours`` and ``holiday_hours`` are parts of ``hours``; a
+    holiday in a weekend is only a holiday. ``planned_hours`` is the part that
+    is still to come."""
+    _tenant, teams = _teams(request)
+    start = _day(request.query_params.get("start"), "start")
+    end = _day(request.query_params.get("end"), "end")
+    if end <= start:
+        raise ValidationError({"end": "Must be after the start."})
+    if (end - start).days > REPORT_DAYS:
+        raise ValidationError({"end": f"At most {REPORT_DAYS} days after the start."})
+    if only := uuid_param(request, "team"):
+        teams = [t for t in teams if str(t.pk) == str(only)]
+    found = report(teams, start, end, timezone.now())
+    people = _People([Segment(None, None, r.contact, "") for rows in found.values() for r in rows])
+    out = []
+    for team in teams:
+        mini = OnCallTeamMiniSerializer(team).data
+        rows = [(people.one(r.contact, r.name), r) for r in found[team.pk]]
+        order = {r.name: n for n, r in enumerate(team.rotations.all())}
+        # Nobody last; then as the team has its rotations, and by name.
+        rows.sort(key=lambda x: (x[0] is None, order.get(x[1].rotation, len(order)),
+                                 (x[0] or {}).get("name", "").lower()))
+        out += [{
+            "team": mini, "rotation": r.rotation, "contact": who, "shifts": r.shifts,
+            "hours": hours(r.total), "weekend_hours": hours(r.weekend),
+            "holiday_hours": hours(r.holiday), "planned_hours": hours(r.planned),
+            "alerts": len(r.alerts),
+        } for who, r in rows]
+    return Response({"rows": out})
 
 
 @extend_schema(

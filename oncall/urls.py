@@ -13,6 +13,7 @@ from .viewsets import (
     current_view,
     pagerduty_schedules_view,
     person_view,
+    report_view,
     schedule_view,
 )
 
@@ -24,6 +25,7 @@ router.register(r"time-away", OnCallAbsenceViewSet, basename="oncall-absence")
 urlpatterns = [
     path("current/", current_view, name="oncall-current"),
     path("schedule/", schedule_view, name="oncall-schedule"),
+    path("report/", report_view, name="oncall-report"),
     path("calendar.ics", calendar_ics, name="oncall-calendar-ics"),
     path("acknowledge/", acknowledge_view, name="oncall-acknowledge"),
     path("people/", person_view, name="oncall-person"),
