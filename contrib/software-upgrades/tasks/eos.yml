@@ -18,6 +18,10 @@
 - name: Fetch the image
   when: image.checksum | lower not in there.stdout | default([''], true) | first | string
   block:
+    - name: Tell Danbyte that it copies
+      ansible.builtin.debug:
+        msg: "danbyte-step: copy"
+
     - name: Read the free space
       arista.eos.eos_command:
         commands: "dir flash:"
@@ -38,7 +42,21 @@
       arista.eos.eos_command:
         commands: "verify /{{ image.checksum_type }} flash:{{ image.file_name }}"
       register: copied
-      failed_when: image.checksum | lower not in copied.stdout | default([''], true) | first | string
+      failed_when: false
+
+# Danbyte compares it with the software image too.
+- name: Tell Danbyte which checksum the file has
+  ansible.builtin.debug:
+    msg: "danbyte-step: checksum {{ measured }}"
+
+- name: Stop here when it is wrong
+  ansible.builtin.assert:
+    that: measured | lower == image.checksum | lower
+    fail_msg: "The checksum of {{ image.file_name }} is wrong. The device said: {{ said }}"
+
+- name: Tell Danbyte that it installs
+  ansible.builtin.debug:
+    msg: "danbyte-step: install"
 
 - name: Start from it next time, and save the config
   arista.eos.eos_config:

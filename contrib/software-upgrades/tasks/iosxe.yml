@@ -8,15 +8,20 @@
   ansible.builtin.meta: end_host
   when: runs == wanted
 
+# Without the right checksum in the command: a device repeats the command in its error.
 - name: Look for the image, and check it
   cisco.ios.ios_command:
-    commands: "verify /{{ image.checksum_type }} {{ disk }}{{ image.file_name }} {{ image.checksum }}"
+    commands: "verify /{{ image.checksum_type }} {{ disk }}{{ image.file_name }}"
   register: there
   failed_when: false
 
 - name: Fetch the image
-  when: "'Verified' not in there.stdout | default([''], true) | first"
+  when: image.checksum | lower not in there.stdout | default([''], true) | first | string | lower
   block:
+    - name: Tell Danbyte that it copies
+      ansible.builtin.debug:
+        msg: "danbyte-step: copy"
+
     - name: Check the space, the image is needed twice
       ansible.builtin.assert:
         that: ansible_net_filesystems_info[disk].spacefree_kb * 1024 > 2 * (image.size_bytes | default(0, true))
@@ -37,13 +42,27 @@
 
     - name: Check it
       cisco.ios.ios_command:
-        commands: "verify /{{ image.checksum_type }} {{ disk }}{{ image.file_name }} {{ image.checksum }}"
+        commands: "verify /{{ image.checksum_type }} {{ disk }}{{ image.file_name }}"
       register: copied
-      failed_when: "'Verified' not in copied.stdout | default([''], true) | first"
+      failed_when: false
+
+# Danbyte compares it with the software image too.
+- name: Tell Danbyte which checksum the file has
+  ansible.builtin.debug:
+    msg: "danbyte-step: checksum {{ measured }}"
+
+- name: Stop here when it is wrong
+  ansible.builtin.assert:
+    that: measured | lower == image.checksum | lower
+    fail_msg: "The checksum of {{ image.file_name }} is wrong. The device said: {{ said }}"
 
 - name: Save the config, or the install refuses
   cisco.ios.ios_config:
     save_when: always
+
+- name: Tell Danbyte that it installs
+  ansible.builtin.debug:
+    msg: "danbyte-step: install"
 
 # It restarts by itself, so losing the connection is what should happen here.
 - name: Install

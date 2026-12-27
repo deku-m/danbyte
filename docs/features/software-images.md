@@ -26,7 +26,7 @@ Danbyte only writes this down. It doesn't download a file, and it changes nothin
 | Field | |
 |---|---|
 | **Device types** | Only for these. Empty means every device type of the platform |
-| **Checksum** | MD5, SHA-1, SHA-256, SHA-384 or SHA-512. Danbyte sees which one it is |
+| **Checksum** | MD5, SHA-1, SHA-256, SHA-384 or SHA-512. Danbyte sees which one it is. Needed for a [software upgrade](software-upgrades.md) |
 | **Where it is kept** | The address in your own file store: `http`, `https`, `scp`, `sftp`, `ftp` or `tftp`. Without a password, because everybody who may see the image can read it |
 
 If a version comes as several files, add an image for each. The list shows how many devices and VMs run the version. Click

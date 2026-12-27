@@ -29,6 +29,7 @@ import { Loading } from "@/components/loading"
 import { QueryError } from "@/components/query-error"
 import { Button } from "@/components/ui/button"
 import { Section } from "@/components/ui/section"
+import { UpgradeBar } from "@/components/upgrade-progress"
 import { UpgradeDeleteDialog } from "@/components/upgrade-delete-dialog"
 
 export const Route = createFileRoute("/upgrades/$id")({
@@ -136,8 +137,8 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
   const active = j.status === "running" || j.status === "scheduled"
   const message = note(j)
   const columns = useMemo(
-    () => buildUpgradeDeviceColumns(j.version),
-    [j.version]
+    () => buildUpgradeDeviceColumns(j.version, j.id),
+    [j.version, j.id]
   )
   const text = confirmText(asking ?? "start", j)
 
@@ -357,6 +358,7 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
     >
       <DetailTab value="overview">
         <div className="grid grid-cols-1 gap-6">
+          {j.started_at && <UpgradeBar counts={j.counts} />}
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
             <KvCard title="Upgrade" rows={what} />
             <KvCard title="Progress" rows={who} />

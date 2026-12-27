@@ -8,6 +8,8 @@ outcome:
 * a script ends with its script run, and a webhook reports back with a signed
   callback (``script_targets``);
 * AWX doesn't report, so :func:`poll_awx` asks it every minute;
+* what it prints says how far it is, and which checksum the file has
+  (:mod:`integrations.upgrade_progress`);
 * past the job's timeout the device counts as failed (``pipelines.sweep_timeouts``).
 
 Unless the job says no, Danbyte looks at each device before and after: a running
@@ -35,6 +37,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from . import upgrade_checks as checks
+from . import upgrade_progress as progress
 from .dispatch import UPGRADE
 
 logger = logging.getLogger("danbyte.deploy")
@@ -137,8 +140,13 @@ def why_not_device(device, platform_id, version, images, busy, stack) -> str:
     if device.pk in stack:
         return (f"It is a member of the stack {stack[device.pk]}. Choose the master, that "
                 "upgrades the whole stack.")
-    return image_for(images, device.device_type)[1] or ("" if images else (
-        "There is no software image of this version."))
+    if not images:
+        return "There is no software image of this version."
+    image, why = image_for(images, device.device_type)
+    if image is not None and not image.checksum:
+        return (f"The software image {image} has no checksum. Without it, nobody can tell "
+                "whether the file is the right one.")
+    return why
 
 
 # ── making and changing a job ────────────────────────────────────────────────
@@ -285,12 +293,21 @@ def _collect(job) -> None:
     """Take over the outcome of the devices whose dispatch is final, and look at
     the ones that are checked after it."""
     for row in job.devices.filter(status="running").exclude(phase="before").select_related(
-            "deploy_run", "device__tenant", "device__device_type__platform", "device__platform"):
+            "deploy_run__script_run", "device__tenant", "device__device_type__platform", "device__platform"):
         if row.phase == "after":
             _look(job, row)
             continue
         run = row.deploy_run
+        news = progress.read(row, progress.text_of(run))
+        if wrong := progress.wrong_file(row):
+            _wrong_file(run, wrong)
+            row.status, row.detail, row.finished_at = "failed", wrong, timezone.now()
+            row.save()
+            continue
         if run is not None and run.status not in run.FINAL_STATUSES:
+            if news:
+                row.detail = ""
+                row.save()
             continue
         row.status = "succeeded" if run is not None and run.status == "succeeded" else "failed"
         row.detail = run.detail if run is not None else "Its deploy run was deleted."
@@ -302,7 +319,31 @@ def _collect(job) -> None:
             row.save()
             continue
         row.finished_at = ended
-        row.save(update_fields=["status", "detail", "finished_at", "updated_at"])
+        row.save()
+
+
+def _wrong_file(run, why) -> None:
+    from .script_targets import finalise
+
+    if run is not None:
+        finalise(run.pk, "failed", why)
+
+
+def on_progress(run_id) -> str:
+    """A webhook runner reported lines. Returns the status of its run, which is
+    ``failed`` when it has the wrong file: a runner that listens stops there."""
+    from .models import UpgradeDevice
+
+    row = (UpgradeDevice.objects.select_related("job", "deploy_run__script_run")
+           .filter(deploy_run_id=run_id).first())
+    if row is None:
+        return "launched"
+    progress.read(row, progress.text_of(row.deploy_run))
+    wrong = progress.wrong_file(row)
+    if wrong:
+        _wrong_file(row.deploy_run, wrong)
+    enqueue_advance(row.job_id, row.job.tenant_id)
+    return "failed" if wrong else "launched"
 
 
 def _look(job, row) -> None:
@@ -510,6 +551,7 @@ def _start_batch(job, rows) -> list[tuple]:
         if job.check_devices and not looked:
             row.status, row.phase, row.detail, row.snmp = "running", "before", "", None
             row.before, row.findings = {}, []
+            row.steps, row.checksum_found = {}, ""
             _ask(job, row)
             row.save()
             continue
@@ -531,7 +573,8 @@ def _start_batch(job, rows) -> list[tuple]:
         )
         row.status, row.phase, row.detail, row.snmp = "running", "install", "", None
         row.from_version = device.software_version
-        row.image_file = image.file_name
+        row.image_file, row.image_checksum = image.file_name, image.checksum
+        row.steps, row.checksum_found = {}, ""
         row.deploy_run = run
         row.save()
         starts.append((str(run.pk), str(job.target_id), str(device.pk),
@@ -765,6 +808,29 @@ def _awx_job(target, number) -> tuple[int, dict | None]:
     return resp.status_code, job if isinstance(job, dict) else None
 
 
+def _awx_output(run) -> None:
+    """Keep what the AWX job printed so far. Best-effort: without it there is
+    only less to see."""
+    from core.ssrf import safe_get
+
+    from .models import DeployRun
+    from .script_targets import LOG_LIMIT
+
+    t = run.target
+    try:
+        resp = safe_get(
+            f"{t.base_url.rstrip('/')}/api/v2/jobs/{run.external_id}/stdout/?format=txt",
+            headers={"Authorization": f"Bearer {t.token or ''}"}, timeout=10, verify=t.ssl_verify)
+        if resp.status_code != 200:
+            return
+        text = resp.text.replace("\x00", "")[-LOG_LIMIT:]
+    except Exception as exc:  # noqa: BLE001
+        logger.info("AWX %s gave no output of job %s: %s", t.name, run.external_id, exc)
+        return
+    if text != run.log:
+        DeployRun.objects.filter(pk=run.pk).update(log=text)
+
+
 def _say(target_id, text) -> None:
     """Tell at the devices that wait for this AWX that it doesn't answer; "" when
     it does again."""
@@ -796,6 +862,9 @@ def poll_awx() -> int:
             down.add(t.pk)
             _say(t.pk, "AWX doesn't answer. Danbyte asks again every minute.")
             continue
+        if job and run.event == EVENT and job.get("status") in (
+                "running", AWX_OK, *AWX_BAD):
+            _awx_output(run)
         if code == 404:
             outcome, detail = "failed", f"AWX no longer has job {run.external_id}."
         elif job is None:

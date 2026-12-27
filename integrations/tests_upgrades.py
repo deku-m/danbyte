@@ -83,6 +83,7 @@ class _Base(APITestCase):
             extra_vars={"upgrade": "mine", "site": "x"})
         self.launch = []
         self.awx = {}
+        self.printed = {}
         self.asks = True
         for p in (
             mock.patch("django_rq.get_queue", side_effect=RuntimeError("no redis")),
@@ -106,6 +107,11 @@ class _Base(APITestCase):
         return _Resp(201, {"id": n})
 
     def _get(self, url, **kw):
+        if "/stdout/" in url:
+            number = url.split("/stdout/")[0].rsplit("/", 1)[1]
+            out = _Resp(200 if number in self.printed else 404)
+            out.text = self.printed.get(number, "")
+            return out
         state = self.awx.get(url.rstrip("/").rsplit("/", 1)[1])
         if isinstance(state, Exception):
             raise state
@@ -586,7 +592,7 @@ class Checks(_Base):
 
     def test_image_for_the_type_first(self):
         SoftwareImage.objects.create(tenant=self.tenant, platform=self.platform, version="2",
-                                     file_name="any.bin", status="recommended")
+                                     file_name="any.bin", checksum="c" * 64, status="recommended")
         Device.objects.filter(pk=self.devs[1].pk).update(device_type=self.dt2)
         self.go(self.devs[:2], first_devices=0)
         self.assertEqual([x["extra_vars"]["upgrade"]["image"]["file_name"]

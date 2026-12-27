@@ -17,6 +17,10 @@
 - name: Fetch the image
   when: image.checksum | lower not in there.stdout | default([''], true) | first | string
   block:
+    - name: Tell Danbyte that it copies
+      ansible.builtin.debug:
+        msg: "danbyte-step: copy"
+
     # Another VRF: set upgrade_vrf in the extra variables of the target.
     - name: Copy it to the device
       cisco.nxos.nxos_command:
@@ -28,11 +32,25 @@
       cisco.nxos.nxos_command:
         commands: "show file bootflash:{{ image.file_name }} {{ image.checksum_type }}sum"
       register: copied
-      failed_when: image.checksum | lower not in copied.stdout | default([''], true) | first | string
+      failed_when: false
+
+# Danbyte compares it with the software image too.
+- name: Tell Danbyte which checksum the file has
+  ansible.builtin.debug:
+    msg: "danbyte-step: checksum {{ measured }}"
+
+- name: Stop here when it is wrong
+  ansible.builtin.assert:
+    that: measured | lower == image.checksum | lower
+    fail_msg: "The checksum of {{ image.file_name }} is wrong. The device said: {{ said }}"
 
 - name: Save the config
   cisco.nxos.nxos_config:
     save_when: always
+
+- name: Tell Danbyte that it installs
+  ansible.builtin.debug:
+    msg: "danbyte-step: install"
 
 # It looks at the impact first, and refuses an image that doesn't fit.
 - name: Install

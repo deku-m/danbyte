@@ -517,6 +517,13 @@ class UpgradeDevice(TimestampedModel):
     detail = models.TextField(blank=True, default="")
     #: The file that was sent, as it was called then.
     image_file = models.CharField(max_length=255, blank=True, default="")
+    #: Its checksum then, and the one the runner measured on the file it has.
+    image_checksum = models.CharField(max_length=128, blank=True, default="", db_default="")
+    checksum_found = models.CharField(max_length=128, blank=True, default="", db_default="")
+    #: What the runner said it is doing: step → when Danbyte heard of it
+    #: (``upgrade_progress``).
+    steps = models.JSONField(default=dict, blank=True, db_default=models.Value(
+        {}, models.JSONField()))
     deploy_run = models.OneToOneField(
         DeployRun, on_delete=models.SET_NULL, null=True, related_name="upgrade_device"
     )

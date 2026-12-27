@@ -1,5 +1,9 @@
 ---
 # Wait until the device restarted and answers again.
+- name: Tell Danbyte that it restarts
+  ansible.builtin.debug:
+    msg: "danbyte-step: restart"
+
 - name: Wait for the restart to begin
   ansible.builtin.wait_for:
     host: "{{ ansible_host }}"

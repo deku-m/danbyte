@@ -106,6 +106,7 @@ These answer 404 until **Software upgrades** is on under Settings → Integratio
 | `POST /api/upgrades/<id>/approve/` | Not by who made it or changed it last. Send the `revision` of the upgrade you looked at: a later change of it or its image is refused |
 | `POST /api/upgrades/<id>/start/` | Also goes on with a paused one |
 | `POST /api/upgrades/<id>/pause/`, `…/cancel/` | Busy devices finish |
+| `GET /api/upgrades/<id>/log/?row=<id>` | What your job printed for one device. `row` is the `id` in `devices` |
 | `POST /api/upgrades/<id>/retry/` | The failed devices again |
 
 To make one, send `name`, `platform_id`, `version`, `target_id` and `device_ids`. `maintenance_id`, `first_devices`, `pause_after_first`, `batch_size`, `max_failures`, `timeout_minutes`, `check_devices`, `settle_minutes` and `description` can be left out. A change is refused once it was started. What the runner gets is on [Software upgrades](../../features/software-upgrades.md#payload).

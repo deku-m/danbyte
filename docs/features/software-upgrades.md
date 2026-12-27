@@ -12,7 +12,8 @@ This is off until an administrator turns on **Software upgrades** under **Settin
 
 ## Before the first one {#prepare}
 
-1. Add the version as a [software image](software-images.md#images), with its file name, checksum and where it is kept.
+1. Add the version as a [software image](software-images.md#images), with its file name, checksum and where it is kept. An
+   image without a checksum can't be installed.
 2. Make a job in AWX, a webhook or a script that upgrades **one** device. It gets the device and the image, see
    [What your job gets](#payload).
 3. Add it as an [automation target](automation-targets.md), and tick **Use for software upgrades**. Only a job that installs
@@ -96,6 +97,33 @@ After a failed check, **Retry failed** checks again without installing again, un
 !!! tip
     Let your job end when the device is back, not when it restarts. Danbyte can only see that it has a new start by its version.
 
+## Progress {#progress}
+
+The bar at the top says how many devices are done. For each device, **Progress** shows the step it is at:
+
+1. *Check before*, by Danbyte
+2. *Copy the image*. *Not needed* when the file was there already
+3. *Compare the checksum*
+4. *Install*
+5. *Restart*
+6. *Check after*, by Danbyte
+
+Press it for the steps with their times, the checksum, and the log of your job. The page looks again every five seconds. AWX is
+asked every minute, so its steps can be that much behind.
+
+Your job tells steps 2 to 5 itself, by [printing a line for each](#steps). The example playbooks do. Without those lines the
+upgrade works the same, and the steps say *Not reported*.
+
+### The checksum {#checksum}
+
+Danbyte never has the file. Your job measures the checksum of the file it is going to install, and Danbyte compares that with the
+software image. With another checksum the device is *Failed*, also when the job says it went well. *Not reported* means that your
+job didn't say it, or measured another kind, such as MD5 where the image has SHA-512.
+
+!!! warning
+    Let your job stop by itself on a wrong checksum, as the example playbooks do. Danbyte hears of it afterwards and can't stop a
+    job in AWX. A webhook runner is told: the answer to its report has `"status": "failed"`.
+
 ## While it runs {#run}
 
 | Status | |
@@ -140,6 +168,21 @@ with the better status. In a playbook these are variables, such as `upgrade.imag
 Danbyte sends nothing when a name or address in `upgrade` has `{{`, `{%` or `{#` in it: Ansible would run that as code. The other
 fields can have it, such as the description of a device, so don't use those with `ansible-playbook -e`. AWX doesn't run them.
 
+## Say how far it is {#steps}
+
+Print one line when a step begins. Whatever is around it doesn't matter, so `ansible.builtin.debug` will do:
+
+```text
+danbyte-step: copy
+danbyte-step: checksum 0123456789abcdef0123456789abcdef
+danbyte-step: install
+danbyte-step: restart
+```
+
+Danbyte reads the output of the AWX job or the script. A webhook runner sends these lines in `log`, with
+[`"status": "running"`](automation-targets.md#reporting-the-outcome-from-a-webhook-runner). Report the checksum once, after
+copying, and measure it on the file itself: don't repeat the one Danbyte sent.
+
 ## Example playbooks {#playbooks}
 
 The folder [`contrib/software-upgrades`](https://github.com/danbyte-net/danbyte/tree/main/contrib/software-upgrades) of
@@ -157,6 +200,7 @@ They are a start, not a product. Read the one for your devices and change it to 
 | Plan one | *add* or *change* on software upgrades, and *change* on every device in it |
 | Approve | *approve* on software upgrades, and *view* on every device in it |
 | Start, continue, retry | *run* on software upgrades, *change* on every device still to do, and for a script the right to run it |
+| Read the log of a device | *run* or *approve* on software upgrades, and for a script the right to see it |
 | See the names of ports and checks in a result | *view* on every interface, or IP address, of that device |
 | Pause, cancel | *run* on software upgrades |
 

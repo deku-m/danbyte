@@ -36,6 +36,10 @@
     version: "{{ hostvars['localhost'].upgrade.version }}"
     wanted: "{{ version | regex_replace(zeros, '') }}"
     runs: "{{ ansible_net_version | default('') | regex_replace(zeros, '') }}"
+    # What the device said about the file, after the copy if there was one, and the checksum in it.
+    seen: "{{ there if copied is skipped else copied }}"
+    said: "{{ seen.stdout | default([seen.msg | default('')], true) | first | string }}"
+    measured: "{{ said | regex_findall('(?:^|[= ])([0-9a-fA-F]{32,128})(?![0-9a-fA-F])') | first | default('') }}"
     system: "{{ hostvars['localhost'].upgrade_with }}"
     # Where the image goes on IOS XE: bootflash: on most routers.
     disk: "{{ hostvars['localhost'].upgrade_disk | default('flash:') }}"

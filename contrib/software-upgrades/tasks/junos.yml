@@ -15,12 +15,35 @@
 
 - name: Install the image
   block:
-    - name: Fetch it, and check it
+    - name: Tell Danbyte that it copies
+      ansible.builtin.debug:
+        msg: "danbyte-step: copy"
+
+    - name: Fetch it
       ansible.builtin.get_url:
         url: "{{ image.source_url }}"
         dest: "{{ place.path }}/{{ image.file_name }}"
-        checksum: "{{ image.checksum_type }}:{{ image.checksum }}"
         mode: "0600"
+
+    - name: Read its checksum
+      ansible.builtin.stat:
+        path: "{{ place.path }}/{{ image.file_name }}"
+        checksum_algorithm: "{{ image.checksum_type }}"
+      register: fetched
+
+    # Danbyte compares it with the software image too.
+    - name: Tell Danbyte which checksum the file has
+      ansible.builtin.debug:
+        msg: "danbyte-step: checksum {{ fetched.stat.checksum }}"
+
+    - name: Stop here when it is wrong
+      ansible.builtin.assert:
+        that: fetched.stat.checksum == image.checksum | lower
+        fail_msg: "The checksum of {{ image.file_name }} is wrong: {{ fetched.stat.checksum }}."
+
+    - name: Tell Danbyte that it installs
+      ansible.builtin.debug:
+        msg: "danbyte-step: install"
 
     # It checks the config against the new version first.
     - name: Install and restart

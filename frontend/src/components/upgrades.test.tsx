@@ -8,8 +8,9 @@ import {
   buildUpgradeColumns,
   buildUpgradeDeviceColumns,
 } from "@/components/columns/upgrade-columns"
-import type { UpgradeFinding } from "@/lib/api"
+import type { UpgradeFinding, UpgradeDeviceStep } from "@/lib/api"
 import { upgradeCheckLabel } from "@/components/upgrade-check"
+import { upgradeStepLabel } from "@/components/upgrade-progress"
 import { INTEGRATION_CARDS } from "@/components/settings/integration-catalog"
 import { integrationKeysFor } from "@/components/integration-gate"
 
@@ -44,6 +45,20 @@ describe("software upgrades", () => {
     expect(label("failed", true, false)).toBe("Not as before")
     expect(label("succeeded", true, null)).toBe("As before")
     expect(label("succeeded", null, null)).toBe("Not checked")
+  })
+
+  it("says at which step a device is", () => {
+    const steps = (...states: UpgradeDeviceStep["state"][]) =>
+      states.map((state): UpgradeDeviceStep => ({
+        key: "copy",
+        label: "",
+        state,
+        at: null,
+      }))
+    expect(upgradeStepLabel([])).toBe("")
+    expect(upgradeStepLabel(steps("done", "busy", "waiting"))).toBe("2 of 3")
+    expect(upgradeStepLabel(steps("done", "skipped", "failed"))).toBe("3 of 3")
+    expect(upgradeStepLabel(steps("done", "unknown", "done"))).toBe("3 of 3")
   })
 
   it("has every column once", () => {

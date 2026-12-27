@@ -15,7 +15,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
 from rest_framework import serializers
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from api.models import Device, Interface, IPAddress, Platform, SoftwareImage
@@ -29,7 +29,7 @@ from auth_api import rbac
 from auth_api.people_scope import PersonName
 from monitoring.models import MaintenanceEvent, MaintenanceEventKind
 
-from . import upgrades
+from . import upgrade_progress, upgrades
 from .models import AutomationTarget, UpgradeDevice, UpgradeJob
 from .toggles import IntegrationToggleMixin
 
@@ -80,16 +80,31 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
     #: What the device reports now: the proof, next to what the runner said.
     current_version = serializers.CharField(
         source="device.software_version", read_only=True, default="")
-    phase_display = serializers.CharField(source="get_phase_display", read_only=True)
+    phase_display = serializers.SerializerMethodField()
     findings = serializers.SerializerMethodField()
+    steps = serializers.SerializerMethodField()
+    #: Whether the runner has the right file; null when it didn't say.
+    checksum_ok = serializers.SerializerMethodField()
 
     class Meta:
         model = UpgradeDevice
         fields = ["id", "device", "device_name", "batch", "from_version", "current_version",
                   "status", "status_display", "phase", "phase_display", "detail", "findings",
-                  "image_file", "attempt",
+                  "image_file", "image_checksum", "checksum_found", "checksum_ok", "steps",
+                  "attempt",
                   "started_at", "finished_at"]
         read_only_fields = fields
+
+    def get_phase_display(self, obj) -> str:
+        """What a running device is busy with, as far as the runner says."""
+        return upgrade_progress.doing(obj) if obj.status == "running" else ""
+
+    def get_steps(self, obj) -> list[dict]:
+        """``{key, label, state, at}`` of each step."""
+        return upgrade_progress.steps(obj, self.context.get("checked", True))
+
+    def get_checksum_ok(self, obj) -> bool | None:
+        return upgrade_progress.checksum_ok(obj)
 
     def get_findings(self, obj) -> list[dict]:
         """``{key, ok, text, names, more}`` each. The names of ports and checks
@@ -306,7 +321,8 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
         rows = self._rows(obj)[0]
         may = _nameable(user, obj.tenant, rows)
         return UpgradeDeviceSerializer(
-            rows, many=True, context={**self.context, "may_name": may}).data
+            rows, many=True, context={
+                **self.context, "may_name": may, "checked": obj.check_devices}).data
 
     def get_images(self, obj) -> list[dict]:
         """``{id, file_name, checksum, source_url}`` of the images of this
@@ -361,7 +377,7 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         .order_by("-created_at")
     )
     serializer_class = UpgradeJobSerializer
-    rbac_action_map = {"candidates": "view", "approve": "approve", "start": "run",
+    rbac_action_map = {"candidates": "view", "log": "view", "approve": "approve", "start": "run",
                        "pause": "run", "cancel": "run", "retry": "run"}
 
     def get_serializer_class(self):
@@ -469,6 +485,35 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
 
         return self._act(request, (UpgradeJob.Status.PAUSED, UpgradeJob.Status.FAILED),
                          upgrades.why_not_run, do)
+
+    @extend_schema(
+        parameters=[OpenApiParameter("row", OpenApiTypes.UUID, OpenApiParameter.QUERY,
+                                     required=True, description="The ``id`` in ``devices``.")],
+        responses=inline_serializer("UpgradeLog", {
+            "log": serializers.CharField(allow_blank=True),
+            "why_not": serializers.CharField(allow_blank=True)}))
+    @action(detail=True, methods=["get"])
+    def log(self, request, pk=None):
+        """What the runner printed for one device. For who may run or approve
+        upgrades, and with a script for who may see that script."""
+        job = self.get_object()
+        row = (job.devices.select_related("device", "deploy_run__script_run__script__tenant")
+               .filter(pk=_uuid(request.query_params, "row")).first())
+        if row is None or not _devices(request.user, job.tenant, "view").filter(
+                pk=row.device_id).exists():
+            raise NotFound()
+        why, run = "", row.deploy_run
+        if not any(rbac.has_action(request.user, job.tenant, upgrades.SLUG, a)
+                   for a in ("run", "approve")):
+            why = "Only who may run or approve software upgrades can see the log."
+        elif run is not None and run.script_run is not None:
+            from scripting.visibility import can_see
+
+            script = run.script_run.script
+            if not (rbac.has_action(request.user, job.tenant, "script", "view")
+                    and can_see(script, request.user)):
+                why = "You can't see this script, so not its log either."
+        return Response({"log": "" if why else upgrade_progress.text_of(run), "why_not": why})
 
     @extend_schema(
         parameters=[

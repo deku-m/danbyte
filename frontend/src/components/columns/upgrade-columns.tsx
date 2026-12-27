@@ -18,6 +18,7 @@ import {
   upgradeStatusLabel,
 } from "@/components/cells/upgrade-status"
 import { UpgradeCheck, upgradeCheckLabel } from "@/components/upgrade-check"
+import { UpgradeSteps, upgradeStepLabel } from "@/components/upgrade-progress"
 import { actionsColumn } from "@/components/columns/actions-column"
 import type { ActionsColumnOpts } from "@/components/columns/actions-column"
 import { Badge } from "@/components/ui/badge"
@@ -134,7 +135,8 @@ export function buildUpgradeColumns(
 
 /** The devices of one upgrade and how each went. */
 export function buildUpgradeDeviceColumns(
-  version: string
+  version: string,
+  jobId = ""
 ): ColumnDef<UpgradeDevice, unknown>[] {
   return [
     {
@@ -180,6 +182,13 @@ export function buildUpgradeDeviceColumns(
           }),
         },
       },
+    },
+    {
+      id: "progress",
+      accessorFn: (r) => upgradeStepLabel(r.steps),
+      header: "Progress",
+      enableSorting: false,
+      cell: ({ row }) => <UpgradeSteps device={row.original} jobId={jobId} />,
     },
     {
       id: "check",

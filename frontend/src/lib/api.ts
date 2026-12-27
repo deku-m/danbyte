@@ -14759,6 +14759,15 @@ export interface UpgradeFinding {
   more: number
 }
 
+/** One step of a device in an upgrade, as far as its runner tells. */
+export interface UpgradeDeviceStep {
+  key: "before" | "copy" | "checksum" | "install" | "restart" | "after"
+  label: string
+  /** `skipped`: the file was there already. `unknown`: the runner didn't say. */
+  state: "done" | "busy" | "failed" | "waiting" | "skipped" | "unknown"
+  at: string | null
+}
+
 export interface UpgradeDevice {
   id: string
   device: string | null
@@ -14776,6 +14785,13 @@ export interface UpgradeDevice {
   detail: string
   findings: UpgradeFinding[]
   image_file: string
+  /** What the checksum of the file should be, and what the runner measured. */
+  image_checksum: string
+  checksum_found: string
+  /** Null: the runner didn't say. */
+  checksum_ok: boolean | null
+  /** Empty before it starts. */
+  steps: UpgradeDeviceStep[]
   attempt: number
   started_at: string | null
   finished_at: string | null
