@@ -35,6 +35,7 @@ it("makes a link only when asked, and shows it once", async () => {
     color: "#2563eb",
     time_zone: "UTC",
     schedule_from: "danbyte" as const,
+    rotations: [],
   }
   render(
     <QueryClientProvider client={new QueryClient()}>

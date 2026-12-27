@@ -90,6 +90,15 @@ function ShiftForm({
   const [team, setTeam] = useState(
     held?.team.id ?? draft.team?.id ?? teams.at(0)?.id ?? ""
   )
+  const rotations = teams.find((t) => t.id === team)?.rotations ?? []
+  const [only, setOnly] = useState(
+    held
+      ? held.rotation_id
+      : (draft.team?.rotations.find(
+          (r) => r.name && r.name === segment?.rotation
+        )?.id ?? null)
+  )
+  const part = rotations.find((r) => r.id === only)
   const [who, setWho] = useState<string | null>(held?.contact.id ?? null)
   const [from, setFrom] = useState(
     held?.starts_at ?? (segment ? fromNowOn(segment.starts_at) : "")
@@ -103,7 +112,12 @@ function ShiftForm({
   const segments =
     now.data?.teams.find((t) => t.team.id === team)?.segments ?? []
   const taken = [
-    ...new Set(segments.map((s) => s.contact?.name ?? "").filter(Boolean)),
+    ...new Set(
+      segments
+        .filter((s) => !part || s.rotation === part.name)
+        .map((s) => s.contact?.name ?? "")
+        .filter(Boolean)
+    ),
   ]
 
   const save = useMutation({
@@ -111,6 +125,7 @@ function ShiftForm({
       const body = {
         team_id: team,
         contact_id: await contactIdOf(who ?? ""),
+        rotation_id: part?.id ?? null,
         starts_at: from,
         ends_at: to,
         note,
@@ -176,11 +191,31 @@ function ShiftForm({
         <FormCombobox
           label="Team"
           value={team}
-          onChange={(v) => v && setTeam(v)}
+          onChange={(v) => {
+            if (!v) return
+            setTeam(v)
+            setOnly(null)
+          }}
           disabled={!!held}
           error={fieldErrors.team_id}
           options={teams.map((t) => ({ value: t.id, label: t.name }))}
         />
+        {(rotations.length > 1 || part) && (
+          <FormCombobox
+            label="Rotation"
+            value={part?.id ?? null}
+            onChange={setOnly}
+            noneLabel="All of them"
+            placeholder="All of them"
+            options={rotations.map((r) => ({ value: r.id, label: r.name }))}
+            hint={
+              part
+                ? `Only at the times when ${part.name} is on.`
+                : "All the time between the start and the end."
+            }
+            error={fieldErrors.rotation_id}
+          />
+        )}
         <WhoField
           label="Who"
           required

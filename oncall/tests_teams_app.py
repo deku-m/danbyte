@@ -105,8 +105,8 @@ class MentionTests(_Teams):
         self.assertEqual(self._card()[1], [])
 
     def test_two_teams(self):
-        two = self._team(name="Servers", rotation={
-            **self._body()["rotation"], "member_ids": [str(self.bob.pk)]})
+        two = self._team(name="Servers", rotations=[{
+            **self._body()["rotations"][0], "member_ids": [str(self.bob.pk)]}])
         self.teams.oncall_teams.add(two["id"])
         notify.notify_alert(self._alert(), "firing")
         said, who, _ = self._card()
@@ -144,7 +144,7 @@ class ShiftChangeTests(_Teams):
 
     def test_when_nobody_takes_over(self):
         self._shift(self.team, self.bob, self.now, self.now + 2 * HOUR)
-        self.client.patch(f"{TEAMS}{self.team['id']}/", {"rotation": None}, format="json")
+        self.client.patch(f"{TEAMS}{self.team['id']}/", {"rotations": []}, format="json")
         self.assertEqual(self._at(2 * HOUR + timedelta(minutes=1)), 1)
         said, who, _ = self._card()
         self.assertIn("Nobody is on call for Network now. Contact NOC.", said)

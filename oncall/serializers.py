@@ -8,6 +8,7 @@ from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema_field, inline_serializer
 from rest_framework import serializers
+from rest_framework.fields import empty
 
 from api.models import Contact
 from api.serializers import (
@@ -39,8 +40,28 @@ def _still_there(contact):
     return contact
 
 
+def _days(value):
+    return sorted(set(value))
+
+
+def _check_hours(attrs, now) -> None:
+    """Days need a time from and to; without days there are none."""
+    if not now("hours_days"):
+        attrs.update(hours_from=None, hours_to=None)
+        return
+    for name in ("hours_from", "hours_to"):
+        if now(name) is None:
+            raise serializers.ValidationError({name: "Needed with on-call days."})
+
+
 class RotationSerializer(serializers.Serializer):
-    """The people who take turns, in order. Without people there is none."""
+    """People who take turns, in order. The first rotation in the list that is on
+    at a time counts."""
+
+    id = serializers.UUIDField(
+        required=False, help_text="Of one that the team has; without it a new one is made.")
+    name = serializers.CharField(max_length=32, required=False, allow_blank=True, default="",
+                                 help_text="Needed when there is more than one.")
 
     members = serializers.SerializerMethodField()
     member_ids = TenantScopedPrimaryKeyRelatedField(
@@ -50,6 +71,11 @@ class RotationSerializer(serializers.Serializer):
     turn_days = serializers.IntegerField(min_value=1, max_value=365, default=7)
     starts_on = serializers.DateField(help_text="The day the first turn starts.")
     handover_at = serializers.TimeField(help_text="In the team's time zone.")
+    hours_days = serializers.ListField(
+        child=serializers.IntegerField(min_value=0, max_value=6), required=False, default=list,
+        help_text="Weekdays it is on, 0 (Mon) to 6 (Sun). Empty is always.")
+    hours_from = serializers.TimeField(required=False, allow_null=True, default=None)
+    hours_to = serializers.TimeField(required=False, allow_null=True, default=None)
 
     @extend_schema_field(ContactMiniSerializer(many=True))
     def get_members(self, obj):
@@ -66,15 +92,33 @@ class RotationSerializer(serializers.Serializer):
             raise serializers.ValidationError("Somebody is in the rotation twice.")
         # Who was in it already may stay: saving the name of a team must not
         # fail on an account that was deactivated since.
-        team = getattr(self.parent, "instance", None)
+        team = getattr(self.root, "instance", None)
         kept = set()
-        if isinstance(team, OnCallTeam) and getattr(team, "rotation", None):
-            kept = {m.contact_id for m in team.rotation.members.all()}
+        if isinstance(team, OnCallTeam):
+            kept = set(OnCallMember.objects.filter(rotation__team=team).values_list(
+                "contact_id", flat=True))
         lost = gone(set(ids) - kept)
         if lost:
             names = ", ".join(sorted(c.name for c in value if c.pk in lost))
             raise serializers.ValidationError(f"No longer an active account: {names}.")
         return value
+
+    def validate_hours_days(self, value):
+        return _days(value)
+
+    def validate(self, attrs):
+        # A rotation is always given as a whole, also when the team is not.
+        for name, f in self.fields.items():
+            if f.read_only or name in attrs:
+                continue
+            if f.required:
+                raise serializers.ValidationError({name: "This field is required."})
+            if f.default is not empty:
+                # Not get_default(): that skips the field when the team is partial.
+                attrs[name] = f.default() if callable(f.default) else f.default
+        attrs["name"] = attrs["name"].strip()
+        _check_hours(attrs, attrs.get)
+        return attrs
 
 
 def _zone(value):
@@ -99,13 +143,21 @@ class PreviewSerializer(serializers.Serializer):
         return _zone(value)
 
 
-def _summary(rotation) -> str:
-    """The rotation as one line of the change log."""
-    if rotation is None:
-        return ""
-    names = ", ".join(rotation.members.order_by("position").values_list("contact__name", flat=True))
-    days = "1 day" if rotation.turn_days == 1 else f"{rotation.turn_days} days"
-    return f"{names}; {days} each from {rotation.starts_on} at {rotation.handover_at:%H:%M}"
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _summary(team) -> str:
+    """The rotations as one text of the change log."""
+    out = []
+    for r in OnCallRotation.objects.filter(team=team):
+        names = ", ".join(r.members.order_by("position").values_list("contact__name", flat=True))
+        days = "1 day" if r.turn_days == 1 else f"{r.turn_days} days"
+        text = f"{names}; {days} each from {r.starts_on} at {r.handover_at:%H:%M}"
+        if r.hours_days:
+            text += (f"; {', '.join(_WEEKDAYS[d] for d in r.hours_days)}"
+                     f" {r.hours_from:%H:%M} to {r.hours_to:%H:%M}")
+        out.append(f"{r.name}: {text}" if r.name else text)
+    return " | ".join(out)
 
 
 class OnCallTeamSerializer(NumIdModelSerializer):
@@ -118,7 +170,7 @@ class OnCallTeamSerializer(NumIdModelSerializer):
         source="second", queryset=Contact.objects.all(), write_only=True, required=False,
         allow_null=True,
     )
-    rotation = RotationSerializer(required=False, allow_null=True)
+    rotations = RotationSerializer(many=True, required=False, max_length=10)
     hours_days = serializers.ListField(
         child=serializers.IntegerField(min_value=0, max_value=6), required=False,
         help_text="Weekdays with on-call hours, 0 (Mon) to 6 (Sun). Empty is day and night.",
@@ -137,7 +189,7 @@ class OnCallTeamSerializer(NumIdModelSerializer):
         model = OnCallTeam
         fields = [
             "id", "name", "description", "color", "time_zone", "fallback", "fallback_id",
-            "rotation", "hours_days", "hours_from", "hours_to", "off_hours_alerts",
+            "rotations", "hours_days", "hours_from", "hours_to", "off_hours_alerts",
             "pass_on_minutes", "second", "second_id",
             "schedule_from", "pagerduty_channel", "pagerduty_channel_id", "pagerduty_schedule",
             "pagerduty_schedule_name", "pagerduty_synced_at", "pagerduty_error",
@@ -175,8 +227,21 @@ class OnCallTeamSerializer(NumIdModelSerializer):
             raise serializers.ValidationError("Not the ID of a schedule in PagerDuty.")
         return value
 
+    def validate_rotations(self, value):
+        names = [r["name"].strip().lower() for r in value]
+        if len(value) > 1 and not all(names):
+            raise serializers.ValidationError("Give each rotation a name.")
+        if len(set(names)) != len(names):
+            raise serializers.ValidationError("Two rotations have the same name.")
+        ids = [r["id"] for r in value if r.get("id")]
+        held = set() if self.instance is None else set(
+            self.instance.rotations.values_list("pk", flat=True))
+        if len(set(ids)) != len(ids) or set(ids) - held:
+            raise serializers.ValidationError("Not a rotation of this team.")
+        return value
+
     def validate_hours_days(self, value):
-        return sorted(set(value))
+        return _days(value)
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
@@ -190,15 +255,7 @@ class OnCallTeamSerializer(NumIdModelSerializer):
                 self.instance.notification_channels.exists()):
             raise serializers.ValidationError({"fallback_id": (
                 "Needs an email address: a channel mails its alerts to this team.")})
-        if not now("hours_days"):
-            attrs.update(hours_from=None, hours_to=None)
-            return attrs
-        for name in ("hours_from", "hours_to"):
-            if now(name) is None:
-                raise serializers.ValidationError({name: "Needed with on-call days."})
-        if now("hours_from") == now("hours_to"):
-            raise serializers.ValidationError(
-                {"hours_to": "Must differ from the start. For whole days, use 00:00 to 23:59."})
+        _check_hours(attrs, now)
         return attrs
 
     def _check_pagerduty(self, attrs, now) -> None:
@@ -230,56 +287,65 @@ class OnCallTeamSerializer(NumIdModelSerializer):
 
     @transaction.atomic
     def create(self, validated_data):
-        rotation = validated_data.pop("rotation", None)
+        rotations = validated_data.pop("rotations", None)
         team = super().create(validated_data)
-        if rotation:
-            self._set_rotation(team, rotation)
+        if rotations:
+            self._set_rotations(team, rotations)
         return team
 
     @transaction.atomic
     def update(self, instance, validated_data):
-        given = "rotation" in validated_data
-        rotation = validated_data.pop("rotation", None)
+        rotations = validated_data.pop("rotations", None)
         was = instance.pagerduty_channel_id, instance.pagerduty_schedule
         team = super().update(instance, validated_data)
         if was != (team.pagerduty_channel_id, team.pagerduty_schedule):
             team.pagerduty_shifts.all().delete()
-        if given:
-            self._set_rotation(team, rotation)
+        if rotations is not None:
+            self._set_rotations(team, rotations)
         return team
 
-    def _set_rotation(self, team, data):
-        row = OnCallRotation.objects.filter(team=team).first()
-        before = _summary(row)
-        if data is None:
-            if row is not None:
+    def _set_rotations(self, team, data):
+        """The rotations as they are given. One without an ``id`` is new."""
+        before = _summary(team)
+        held = {r.pk: r for r in OnCallRotation.objects.filter(team=team)}
+        kept = {d["id"] for d in data if d.get("id")}
+        for pk, row in held.items():
+            if pk not in kept:
                 row.delete()
-            row = None
-        else:
-            row = row or OnCallRotation(team=team)
-            people = data["member_ids"]
-            row.turn_days = data["turn_days"]
-            row.starts_on = data["starts_on"]
-            row.handover_at = data["handover_at"]
+        # Two that swap their names pass through one that nobody has.
+        for pk in kept:
+            OnCallRotation.objects.filter(pk=pk).update(name=f"~{pk.hex[:30]}")
+        for n, d in enumerate(data):
+            row = held.get(d.get("id")) or OnCallRotation(team=team)
+            row.position = n
+            for name in ("name", "turn_days", "starts_on", "handover_at", "hours_days",
+                         "hours_from", "hours_to"):
+                setattr(row, name, d[name])
             row.save()
+            people = d["member_ids"]
             if list(row.members.values_list("contact_id", flat=True)) != [c.pk for c in people]:
                 row.members.all().delete()
                 OnCallMember.objects.bulk_create(
                     OnCallMember(rotation=row, contact=c, position=i)
                     for i, c in enumerate(people)
                 )
-        log_field_change(team, "rotation", before, _summary(row))
-        # Read again by the answer: the cached one is what it was.
-        team._state.fields_cache.pop("rotation", None)
+        log_field_change(team, "rotations", before, _summary(team))
+        # Read again by the answer: the cached ones are what they were.
         getattr(team, "_prefetched_objects_cache", {}).clear()
 
 
 class OnCallTeamMiniSerializer(serializers.ModelSerializer):
     schedule_from = serializers.SerializerMethodField()
+    rotations = serializers.SerializerMethodField()
 
     class Meta:
         model = OnCallTeam
-        fields = ["id", "name", "color", "time_zone", "schedule_from"]
+        fields = ["id", "name", "color", "time_zone", "schedule_from", "rotations"]
+
+    @extend_schema_field(inline_serializer("OnCallRotationMini", {
+        "id": serializers.UUIDField(), "name": serializers.CharField()}, many=True))
+    def get_rotations(self, obj):
+        return [{"id": str(r.pk), "name": r.name} for r in obj.rotations.all()]
 
     def get_schedule_from(self, obj) -> str:
         return "pagerduty" if obj.pagerduty_schedule else "danbyte"
@@ -318,11 +384,16 @@ class OnCallShiftSerializer(NumIdModelSerializer):
         source="contact", queryset=Contact.objects.all(), write_only=True
     )
 
+    rotation_id = serializers.PrimaryKeyRelatedField(
+        source="rotation", queryset=OnCallRotation.objects.all(), required=False, allow_null=True,
+        help_text="Only at the times of this rotation of the team; null is all the time.",
+    )
+
     class Meta:
         model = OnCallShift
         fields = [
             "id", "team", "team_id", "contact", "contact_id", "starts_at", "ends_at",
-            "is_cover", "note", "created_at", "updated_at",
+            "rotation_id", "is_cover", "note", "created_at", "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
         extra_kwargs = {"is_cover": {
@@ -346,6 +417,10 @@ class OnCallShiftSerializer(NumIdModelSerializer):
     def validate(self, attrs):
         attrs = super().validate(attrs)
         _check_times(self, attrs)
+        team = attrs.get("team") or self.instance.team
+        rotation = attrs.get("rotation")
+        if rotation is not None and rotation.team_id != team.pk:
+            raise serializers.ValidationError({"rotation_id": "Not a rotation of this team."})
         if self.instance is None and "is_cover" not in attrs:
             attrs["is_cover"] = _takes_over(attrs)
         return attrs
@@ -354,7 +429,9 @@ class OnCallShiftSerializer(NumIdModelSerializer):
 def _takes_over(attrs) -> bool:
     team = with_plan(OnCallTeam.objects.filter(pk=attrs["team"].pk)).get()
     plan = plans([team], attrs["starts_at"])[team.pk]
-    return any(s.contact is not None or s.instead is not None
+    only = attrs.get("rotation")
+    return any((s.contact is not None or s.instead is not None)
+               and (only is None or s.rotation == only.name)
                for s in schedule(plan, attrs["starts_at"], attrs["ends_at"]))
 
 

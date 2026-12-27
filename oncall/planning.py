@@ -14,7 +14,7 @@ from django.utils import timezone
 from api.models import Contact
 from core.timezones import resolve_timezone
 
-from .engine import OFF, Away, Plan, Planned, Segment, schedule
+from .engine import OFF, Away, Plan, Planned, Rotation, Segment, schedule
 from .models import OnCallAbsence, OnCallPagerDutyShift, OnCallShift, OnCallTeam, OnCallTurn
 
 #: Changes this close together are one change: a team is saved in several
@@ -46,13 +46,9 @@ def shut_out(ids) -> frozenset:
 
 def with_plan(qs):
     return qs.select_related(
-        "fallback__user__profile", "second__user__profile", "rotation").prefetch_related(
-        "rotation__members__contact__user__profile"
+        "fallback__user__profile", "second__user__profile").prefetch_related(
+        "rotations__members__contact__user__profile"
     )
-
-
-def rotation_of(team: OnCallTeam):
-    return getattr(team, "rotation", None)
 
 
 def plans(teams, since: datetime) -> dict:
@@ -68,20 +64,17 @@ def plans(teams, since: datetime) -> dict:
     for s in OnCallShift.objects.filter(
         team__in=teams, ends_at__gt=since
     ).order_by("created_at", "pk"):
-        shifts[s.team_id].append(Planned(s.pk, s.contact_id, s.starts_at, s.ends_at, s.is_cover))
+        shifts[s.team_id].append(Planned(s.pk, s.contact_id, s.starts_at, s.ends_at, s.is_cover,
+                                         s.rotation_id))
     for a in OnCallAbsence.objects.filter(
         tenant__in={t.tenant_id for t in teams}, ends_at__gt=since
     ).order_by("created_at", "pk"):
         away[a.tenant_id].append(Away(a.contact_id, a.starts_at, a.ends_at, a.cover_id))
-    members = {
-        t.pk: tuple(m.contact_id for m in rotation_of(t).members.all()) if rotation_of(t) else ()
-        for t in teams
-    }
-    lost = gone({c for ids in members.values() for c in ids}
+    lost = gone({m.contact_id for t in teams for r in t.rotations.all() for m in r.members.all()}
                 | {s.contact for rows in shifts.values() for s in rows}
                 | {a.cover for rows in away.values() for a in rows if a.cover})
     return {
-        t.pk: build(t, members[t.pk], rotation_of(t), shifts[t.pk], away[t.tenant_id], lost)
+        t.pk: build(t, shifts[t.pk], away[t.tenant_id], lost)
         for t in teams
     } | {
         # PagerDuty decides, also about time away and accounts.
@@ -101,13 +94,15 @@ def _zone(team) -> ZoneInfo:
     return ZoneInfo(resolve_timezone(team.time_zone) or "UTC")
 
 
-def build(team, members, rotation, shifts=(), away=(), lost=frozenset()) -> Plan:
+def build(team, shifts=(), away=(), lost=frozenset()) -> Plan:
     return Plan(
         zone=_zone(team),
-        members=tuple(members),
-        turn_days=rotation.turn_days if rotation else 7,
-        starts_on=rotation.starts_on if rotation else None,
-        **({"handover_at": rotation.handover_at} if rotation else {}),
+        rotations=tuple(
+            Rotation(
+                tuple(m.contact_id for m in r.members.all()), r.starts_on, r.turn_days,
+                r.handover_at, r.pk, r.name, frozenset(r.hours_days or ()), r.hours_from,
+                r.hours_to,
+            ) for r in team.rotations.all()),
         hours_days=frozenset(team.hours_days or ()),
         hours_from=team.hours_from,
         hours_to=team.hours_to,
@@ -131,17 +126,17 @@ def segments(teams, start: datetime, end: datetime) -> dict:
     for team in teams:
         rows = [
             (Segment(max(t.starts_at, start), min(t.ends_at, end), t.contact_id, t.source,
-                     t.instead_id, t.reason), t)
+                     t.instead_id, t.reason, None, t.rotation), t)
             for t in past[team.pk]
         ]
         for seg in schedule(ready[team.pk], max(start, team.recorded_until), end):
             last = rows[-1] if rows else None
             if last and last[1] is not None and last[0].end == seg.start and (
-                last[0].contact, last[0].source, last[0].instead, last[0].reason,
-            ) == (seg.contact, seg.source, seg.instead, seg.reason):
+                last[0].contact, last[0].source, last[0].instead, last[0].reason, last[0].rotation,
+            ) == (seg.contact, seg.source, seg.instead, seg.reason, seg.rotation):
                 # One turn, cut only by when it was written down.
                 rows[-1] = (Segment(last[0].start, seg.end, seg.contact, seg.source,
-                                    seg.instead, seg.reason, seg.shift), None)
+                                    seg.instead, seg.reason, seg.shift, seg.rotation), None)
             else:
                 rows.append((seg, None))
         out[team.pk] = rows
@@ -170,6 +165,7 @@ def record(teams, now: datetime | None = None) -> None:
     OnCallTurn.objects.bulk_create([
         OnCallTurn(
             team=team, starts_at=seg.start, ends_at=seg.end, source=seg.source, reason=seg.reason,
+            rotation=seg.rotation,
             contact_id=seg.contact, contact_name=names.get(seg.contact, ""),
             instead_id=seg.instead, instead_name=names.get(seg.instead, ""),
         )

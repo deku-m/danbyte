@@ -22,6 +22,7 @@ from .planning import segments, with_plan
 
 TEAMS, SHIFTS, AWAY = "/api/oncall/teams/", "/api/oncall/shifts/", "/api/oncall/time-away/"
 CURRENT = "/api/oncall/current/"
+SCHEDULE = "/api/oncall/schedule/"
 
 
 class _Base(APITestCase):
@@ -57,11 +58,11 @@ class _Base(APITestCase):
     def _body(self, **kw):
         return {
             "name": "Network", "time_zone": "Europe/Amsterdam", "fallback_id": str(self.noc.pk),
-            "rotation": {
+            "rotations": [{
                 "member_ids": [str(self.ann.pk), str(self.bob.pk)], "turn_days": 7,
                 "starts_on": (self.now - timedelta(days=2)).date().isoformat(),
                 "handover_at": "00:00",
-            }, **kw,
+            }], **kw,
         }
 
     def _team(self, **kw):
@@ -84,20 +85,60 @@ class _Base(APITestCase):
 class PlanningTests(_Base):
     def test_a_team_with_its_rotation(self):
         team = self._team()
-        self.assertEqual([m["name"] for m in team["rotation"]["members"]], ["Ann", "Bob"])
-        r = self.client.patch(f"{TEAMS}{team['id']}/", {"rotation": {
-            **self._body()["rotation"], "member_ids": [str(self.bob.pk), str(self.ann.pk)],
-        }}, format="json")
+        self.assertEqual([m["name"] for m in team["rotations"][0]["members"]], ["Ann", "Bob"])
+        r = self.client.patch(f"{TEAMS}{team['id']}/", {"rotations": [{
+            **self._body()["rotations"][0], "member_ids": [str(self.bob.pk), str(self.ann.pk)],
+        }]}, format="json")
         self.assertEqual(r.status_code, 200, r.content)
-        self.assertEqual([m["name"] for m in r.json()["rotation"]["members"]], ["Bob", "Ann"])
+        self.assertEqual([m["name"] for m in r.json()["rotations"][0]["members"]], ["Bob", "Ann"])
         log = ChangeLogEntry.objects.filter(
-            object_type="oncall.oncallteam", changes__has_key="rotation").latest("timestamp")
-        self.assertTrue(log.changes["rotation"]["new"].startswith("Bob, Ann; 7 days each"))
-        # A save without a rotation leaves it; null takes it away.
+            object_type="oncall.oncallteam", changes__has_key="rotations").latest("timestamp")
+        self.assertTrue(log.changes["rotations"]["new"].startswith("Bob, Ann; 7 days each"))
+        r2 = self.client.patch(f"{TEAMS}{team['id']}/", {"rotations": [{"name": "Night"}]},
+                               format="json")
+        self.assertEqual(r2.status_code, 400)
+        # A save without rotations leaves them; an empty list takes them away.
         r = self.client.patch(f"{TEAMS}{team['id']}/", {"name": "Net"}, format="json")
-        self.assertEqual(len(r.json()["rotation"]["members"]), 2)
-        r = self.client.patch(f"{TEAMS}{team['id']}/", {"rotation": None}, format="json")
-        self.assertIsNone(r.json()["rotation"])
+        self.assertEqual(len(r.json()["rotations"][0]["members"]), 2)
+        r = self.client.patch(f"{TEAMS}{team['id']}/", {"rotations": []}, format="json")
+        self.assertEqual(r.json()["rotations"], [])
+
+    def _day_and_night(self):
+        one = {**self._body()["rotations"][0], "hours_days": [0, 1, 2, 3, 4, 5, 6]}
+        return self._team(rotations=[
+            {**one, "name": "Day", "hours_from": "08:00", "hours_to": "20:00",
+             "member_ids": [str(self.ann.pk)]},
+            {**one, "name": "Night", "hours_from": "20:00", "hours_to": "08:00",
+             "member_ids": [str(self.bob.pk)]}])
+
+    def test_day_and_night(self):
+        team = self._day_and_night()
+        day, night = team["rotations"]
+        now = self._current()["teams"][0]
+        self.assertIn((now["contact"]["name"], now["rotation"]), [("Ann", "Day"), ("Bob", "Night")])
+        self.assertEqual([r["name"] for r in now["team"]["rotations"]], ["Day", "Night"])
+        # They can swap names and places, and stay who they are.
+        r = self.client.patch(f"{TEAMS}{team['id']}/", {"rotations": [
+            {**night, "name": "Day", "member_ids": [str(self.bob.pk)]},
+            {**day, "name": "Night", "member_ids": [str(self.ann.pk)]}]}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual([(x["id"], x["name"]) for x in r.json()["rotations"]],
+                         [(night["id"], "Day"), (day["id"], "Night")])
+
+    def test_a_cover_of_only_the_nights(self):
+        team = self._day_and_night()
+        start = self.now + timedelta(days=1)
+        end = start + timedelta(days=2)
+        r = self._shift(team, self.noc, start, end, rotation_id=team["rotations"][1]["id"])
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertTrue(r.json()["is_cover"])
+        r = self.client.get(SCHEDULE, {"start": start.isoformat(), "end": end.isoformat()})
+        got = {(s["rotation"], s["contact"]["name"]) for s in r.json()["teams"][0]["segments"]
+               if s["starts_at"] >= start.isoformat()[:19] and s["ends_at"] <= end.isoformat()[:19]}
+        self.assertEqual(got, {("Day", "Ann"), ("Night", "NOC")})
+        other = self._team(name="Other")
+        r = self._shift(other, self.noc, start, end, rotation_id=team["rotations"][1]["id"])
+        self.assertEqual(r.status_code, 400)
 
     def test_what_a_team_refuses(self):
         for body, field in (
@@ -105,9 +146,13 @@ class PlanningTests(_Base):
             ({"fallback_id": None}, "fallback_id"),
             ({"color": "red"}, "color"),
             ({"hours_days": [1]}, "hours_from"),
-            ({"hours_days": [1], "hours_from": "08:00", "hours_to": "08:00"}, "hours_to"),
-            ({"rotation": {**self._body()["rotation"],
-                           "member_ids": [str(self.ann.pk)] * 2}}, "rotation"),
+            ({"rotations": [{**self._body()["rotations"][0],
+                             "member_ids": [str(self.ann.pk)] * 2}]}, "rotations"),
+            ({"rotations": self._body()["rotations"] * 2}, "rotations"),
+            ({"rotations": [{"name": "Night"}]}, "rotations"),
+            ({"rotations": [{**self._body()["rotations"][0], "hours_days": [1]}]}, "rotations"),
+            ({"rotations": [{**self._body()["rotations"][0], "id": str(self.ann.pk)}]},
+             "rotations"),
         ):
             with self.subTest(body=body):
                 r = self.client.post(TEAMS, self._body(**body), format="json")
@@ -120,8 +165,8 @@ class PlanningTests(_Base):
         team = self._team()
         r = self.client.post(TEAMS, self._body(name="X", fallback_id=str(theirs.pk)), format="json")
         self.assertEqual(r.status_code, 400)
-        rotation = {**self._body()["rotation"], "member_ids": [str(theirs.pk)]}
-        r = self.client.post(TEAMS, self._body(name="X", rotation=rotation), format="json")
+        rotation = {**self._body()["rotations"][0], "member_ids": [str(theirs.pk)]}
+        r = self.client.post(TEAMS, self._body(name="X", rotations=[rotation]), format="json")
         self.assertEqual(r.status_code, 400)
         r = self._shift(team, theirs, self.now, self.now + timedelta(days=1))
         self.assertEqual(r.status_code, 400)
@@ -136,7 +181,7 @@ class PlanningTests(_Base):
         team = self._team()
         r = self._shift(team, self.bob, self.now, self.now + timedelta(hours=4))
         self.assertEqual((r.status_code, r.json()["is_cover"]), (201, True))
-        empty = self._team(name="OT", rotation=None)
+        empty = self._team(name="OT", rotations=[])
         r = self._shift(empty, self.bob, self.now, self.now + timedelta(hours=4))
         self.assertEqual((r.status_code, r.json()["is_cover"]), (201, False))
 
@@ -151,7 +196,7 @@ class PlanningTests(_Base):
             self.assertEqual(self.client.get(SHIFTS + query).status_code, 400, query)
 
     def test_a_shift_right_after_another_is_no_cover(self):
-        team = self._team(rotation=None)
+        team = self._team(rotations=[])
         until = self.now + timedelta(days=1)
         self._shift(team, self.ann, self.now, until)
         r = self._shift(team, self.bob, until.replace(microsecond=0), until + timedelta(days=1))
@@ -190,7 +235,7 @@ class PlanningTests(_Base):
             "ends_at": (self.now + timedelta(days=30)).isoformat(),
         }, format="json")
         r = self.client.post(f"{TEAMS}preview/", {
-            "time_zone": "Europe/Amsterdam", **self._body()["rotation"],
+            "time_zone": "Europe/Amsterdam", **self._body()["rotations"][0],
             "member_ids": [None, str(self.ann.pk), str(self.bob.pk)],
         }, format="json")
         self.assertEqual(r.status_code, 200, r.content)
@@ -199,7 +244,7 @@ class PlanningTests(_Base):
         self.assertEqual((turns[1]["instead"], turns[1]["contact"]["name"], turns[1]["reason"]),
                          (1, "NOC", "away"))
         r = self.client.post(f"{TEAMS}preview/", {
-            "time_zone": "UTC", **self._body()["rotation"], "member_ids": [str(self.bob.pk)],
+            "time_zone": "UTC", **self._body()["rotations"][0], "member_ids": [str(self.bob.pk)],
         }, format="json")
         self.assertEqual([t["ends_at"] for t in r.json()["turns"]], [None])  # nobody to hand over to
         self.assertFalse(OnCallTeam.objects.exists())
@@ -227,7 +272,7 @@ class CurrentTests(_Base):
         self.assertFalse(row["use_fallback"])
 
     def test_nobody_names_the_fallback(self):
-        self._team(rotation=None)
+        self._team(rotations=[])
         body = self._current()
         row = body["teams"][0]
         self.assertFalse(body["active"])
@@ -271,7 +316,7 @@ class CurrentTests(_Base):
                             f"&end={start + timedelta(days=9)}")
         self.assertEqual(r.json()["teams"][0]["segments"], [
             next(t for t in turns if t["contact"] and t["contact"]["name"] == "Bob")])
-        self._team(name="Empty", rotation=None)
+        self._team(name="Empty", rotations=[])
         r = self.client.get(f"/api/oncall/schedule/?start={start}&end={start + timedelta(days=2)}")
         self.assertEqual([t["ends_at"] for t in r.json()["teams"][0]["segments"]], [None])
         for query in ("", "?start=x&end=y", f"?start={start}&end={start}",
@@ -316,15 +361,16 @@ class PastTests(_Base):
         self.assertEqual(self._names(team, 9), ["Ann", "Bob"])
         with self._later(9):
             self._as(self.admin)  # the first session has ended by then
-            r = self.client.patch(f"{TEAMS}{team['id']}/", {"rotation": {
-                **self._body()["rotation"], "member_ids": [str(self.noc.pk)]}}, format="json")
+            r = self.client.patch(f"{TEAMS}{team['id']}/", {"rotations": [{
+                **self._body()["rotations"][0], "member_ids": [str(self.noc.pk)]}]}, format="json")
             self.assertEqual(r.status_code, 200, r.content)
         self.assertEqual(self._names(team, 12), ["Ann", "Bob", "NOC"])
 
     def test_a_deactivated_account_keeps_its_past_and_leaves_a_gap(self):
         user = self._user("zoe")
         zoe, _ = contact_for_user(self.tenant, user)
-        team = self._team(rotation={**self._body()["rotation"], "member_ids": [str(zoe.pk)]})
+        team = self._team(rotations=[
+            {**self._body()["rotations"][0], "member_ids": [str(zoe.pk)]}])
         with self._later(3):
             user.is_active = False
             user.save()
@@ -333,15 +379,15 @@ class PastTests(_Base):
         self.assertEqual((row["state"], row["instead"]["name"], row["reason"]),
                          ("nobody", "Zoe", "account"))
         # The team can still be saved, but nobody new without an account.
-        r = self.client.patch(f"{TEAMS}{team['id']}/", {"rotation": {
-            **self._body()["rotation"], "member_ids": [str(zoe.pk), str(self.ann.pk)]}},
+        r = self.client.patch(f"{TEAMS}{team['id']}/", {"rotations": [{
+            **self._body()["rotations"][0], "member_ids": [str(zoe.pk), str(self.ann.pk)]}]},
             format="json")
         self.assertEqual(r.status_code, 200, r.content)
         r = self._shift(team, zoe, self.now, self.now + timedelta(days=1))
         self.assertIn("contact_id", r.json())
 
     def test_a_deleted_contact_keeps_its_name_in_the_past(self):
-        team = self._team(rotation=None)
+        team = self._team(rotations=[])
         self._shift(team, self.bob, self.now, self.now + timedelta(days=2))
         with self._later(1):
             self._as(self.admin)

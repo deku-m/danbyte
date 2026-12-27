@@ -282,12 +282,12 @@ class AnswerTests(Base):
 
     def test_the_rotation_of_an_on_call_team_in_the_change_log(self):
         e = self.entry(self.head)
-        ChangeLogEntry.objects.filter(pk=e.pk).update(changes={"rotation": {
+        ChangeLogEntry.objects.filter(pk=e.pk).update(changes={"rotations": {
             "old": None, "new": "Zubo Hiddenson, Abel Group; 7 days each"}})
         self.as_(self.ada)
         [row] = [r for r in self.client.get("/api/changelog/").json()["results"]
                  if r["id"] == e.pk or r["id"] == str(e.pk)]
-        self.assertEqual(row["changes"]["rotation"],
+        self.assertEqual(row["changes"]["rotations"],
                          {"old": None, "new": "Another user, Abel Group; 7 days each"})
 
     def test_a_search_does_not_find_a_hidden_name(self):

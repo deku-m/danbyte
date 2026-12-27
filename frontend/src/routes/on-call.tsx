@@ -42,7 +42,9 @@ import { CalendarLinkButton } from "@/components/oncall/calendar-link"
 import { ShiftDialog } from "@/components/oncall/shift-dialog"
 import type { ShiftDraft } from "@/components/oncall/shift-dialog"
 import { OnCallStrip } from "@/components/oncall/strip"
-import { TeamDialog, turnText } from "@/components/oncall/team-dialog"
+import { WEEKDAYS } from "@/components/oncall/hours-fields"
+import { turnText } from "@/components/oncall/rotation-fields"
+import { TeamDialog } from "@/components/oncall/team-dialog"
 import { Reach, WhoAvatar } from "@/components/oncall/who"
 import {
   CalendarMonth,
@@ -173,6 +175,8 @@ const mondayOf = (d: string) => addDays(d, -((day(d).getDay() + 6) % 7))
 
 /** Days ahead in which empty shifts are listed. */
 const GAPS_WITHIN = 28
+/** How many of them. */
+const GAPS_SHOWN = 5
 
 function Schedule({
   now,
@@ -245,13 +249,16 @@ function Schedule({
           aria-label="Empty shifts"
           className="divide-y divide-border rounded-lg border border-destructive/40"
         >
-          {gaps.map(({ team, fallback, segment }) => (
+          {gaps.slice(0, GAPS_SHOWN).map(({ team, fallback, segment }) => (
             <div
               key={team.id + segment.starts_at}
               className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2 text-[13px]"
             >
               <TriangleAlert className="h-4 w-4 shrink-0 text-destructive" />
-              <ColorBadge name={team.name} color={team.color} />
+              <ColorBadge
+                name={`${team.name} ${segment.rotation}`.trim()}
+                color={team.color}
+              />
               <span className="min-w-0 flex-1 basis-64">
                 {Date.parse(segment.starts_at) <= Date.now()
                   ? "Nobody is on call now"
@@ -273,6 +280,11 @@ function Schedule({
               )}
             </div>
           ))}
+          {gaps.length > GAPS_SHOWN && (
+            <p className="px-3 py-2 text-[13px] text-muted-foreground">
+              And {gaps.length - GAPS_SHOWN} more.
+            </p>
+          )}
         </section>
       )}
 
@@ -363,7 +375,7 @@ function NowCard({ now: t }: { now: OnCallNow }) {
     <div className="grid content-start gap-2 rounded-lg border border-border bg-card p-3">
       <ColorBadge
         className="justify-self-start"
-        name={t.team.name}
+        name={`${t.team.name} ${t.rotation}`.trim()}
         color={t.team.color}
       />
       <div className="flex items-center gap-2">
@@ -470,6 +482,7 @@ function Teams({
             id: "rotation",
             header: "Rotation",
             flex: true,
+            className: "min-w-72",
             cell: (t) => <Rotation team={t} />,
           },
           {
@@ -512,13 +525,26 @@ function Teams({
   )
 }
 
+/** "Mon to Fri 08:00 to 18:00". */
+function hoursText(
+  h: Pick<OnCallTeam, "hours_days" | "hours_from" | "hours_to">
+) {
+  const d = h.hours_days
+  const row = d.length > 2 && d[d.length - 1] - d[0] === d.length - 1
+  const days =
+    d.length === 7
+      ? "every day"
+      : row
+        ? `${WEEKDAYS[d[0]]} to ${WEEKDAYS[d[d.length - 1]]}`
+        : d.map((i) => WEEKDAYS[i]).join(", ")
+  return `${days} ${hhmm(h.hours_from)} to ${hhmm(h.hours_to)}`
+}
+
 function Rotation({ team: t }: { team: OnCallTeam }) {
   const at = useOnCallTime()
-  const hours =
-    t.hours_days.length > 0 && `${hhmm(t.hours_from)} to ${hhmm(t.hours_to)}`
   if (t.schedule_from === "pagerduty")
     return (
-      <span>
+      <span className="whitespace-normal">
         {t.pagerduty_schedule_name || t.pagerduty_schedule}
         <span className="text-muted-foreground"> · kept in PagerDuty</span>
         {t.pagerduty_error && (
@@ -532,10 +558,11 @@ function Rotation({ team: t }: { team: OnCallTeam }) {
       </span>
     )
   return (
-    <span>
-      {t.rotation ? (
-        <>
-          {t.rotation.members.map((m, i) => (
+    <span className="whitespace-normal">
+      {t.rotations.map((r) => (
+        <span key={r.id} className="block">
+          {r.name && <span className="font-medium">{r.name}: </span>}
+          {r.members.map((m, i) => (
             <span key={m.id}>
               {i > 0 && ", "}
               <span
@@ -550,15 +577,18 @@ function Rotation({ team: t }: { team: OnCallTeam }) {
           ))}
           <span className="text-muted-foreground">
             {" "}
-            · {turnText(t.rotation.turn_days)} each, handover at{" "}
-            {hhmm(t.rotation.handover_at)}
+            · {turnText(r.turn_days)} each, handover at {hhmm(r.handover_at)}
+            {r.hours_days.length > 0 && `, ${hoursText(r)}`}
           </span>
-        </>
-      ) : (
+        </span>
+      ))}
+      {!t.rotations.length && (
         <span className="text-muted-foreground">Single shifts only</span>
       )}
-      {hours && (
-        <span className="text-muted-foreground"> · on call {hours}</span>
+      {t.hours_days.length > 0 && (
+        <span className="block text-muted-foreground">
+          On call {hoursText(t)}
+        </span>
       )}
     </span>
   )

@@ -28,7 +28,7 @@ from monitoring.models import MonitoringSettings, NotificationChannel
 from monitoring.pagerduty import PagerDutyError
 
 from . import feed, pagerduty
-from .engine import NOBODY, OFF, Away, Plan, Segment, current, schedule
+from .engine import NOBODY, OFF, Away, Plan, Rotation, Segment, current, schedule
 from .models import OnCallAbsence, OnCallFeed, OnCallShift, OnCallTeam
 from .planning import ONE_CHANGE, gone, plans, segments, with_plan
 from .serializers import (
@@ -122,11 +122,12 @@ class OnCallTeamViewSet(TenantScopedViewSet):
         now = timezone.now()
         away = tuple(_away(tenant, now))
         plan = Plan(
-            zone=ZoneInfo(given["time_zone"]), members=tuple(ids), turn_days=given["turn_days"],
-            starts_on=given["starts_on"], handover_at=given["handover_at"], away=away,
+            zone=ZoneInfo(given["time_zone"]), away=away,
+            rotations=(Rotation(tuple(ids), given["starts_on"], given["turn_days"],
+                                given["handover_at"]),),
             gone=gone(known | {a.cover for a in away if a.cover}, tenant),
         )
-        end = now + timedelta(days=min(5 * plan.turn_days, 400))
+        end = now + timedelta(days=min(5 * given["turn_days"], 400))
         rows = schedule(plan, now, end)
         # Before the first turn there is nothing to show.
         rows = [s for s in rows if s.contact is not None or s.instead is not None][:4]
@@ -181,8 +182,8 @@ class _EndsAfter:
 
 
 class OnCallShiftViewSet(_EndsAfter, TenantScopedViewSet):
-    queryset = OnCallShift.objects.select_related("team", "contact__user__profile").order_by(
-        "starts_at")
+    queryset = OnCallShift.objects.select_related("team", "contact__user__profile").prefetch_related(
+        "team__rotations").order_by("starts_at")
     serializer_class = OnCallShiftSerializer
 
     def get_queryset(self):
@@ -225,6 +226,7 @@ class _People:
             "contact": self.one(seg.contact, turn.contact_name if turn else ""),
             "instead": self.one(seg.instead, turn.instead_name if turn else ""),
             "shift_id": seg.shift,
+            "rotation": seg.rotation,
         }
 
 
@@ -248,6 +250,7 @@ _SEGMENT = {
     "contact": ContactMiniSerializer(allow_null=True),
     "instead": ContactMiniSerializer(allow_null=True),
     "shift_id": serializers.UUIDField(allow_null=True),
+    "rotation": serializers.CharField(help_text="Its name; empty when the team has only one."),
 }
 
 
@@ -262,6 +265,7 @@ _SEGMENT = {
         "instead": ContactMiniSerializer(allow_null=True),
         "source": serializers.CharField(),
         "reason": serializers.CharField(),
+        "rotation": serializers.CharField(),
         "starts_at": serializers.DateTimeField(),
         "ends_at": serializers.DateTimeField(allow_null=True),
         "fallback": ContactMiniSerializer(),
@@ -297,6 +301,7 @@ def current_view(request):
             "instead": people.one(seg.instead),
             "source": seg.source,
             "reason": seg.reason,
+            "rotation": seg.rotation,
             "starts_at": since.get(team.pk, now),
             "ends_at": seg.end if ends else None,
             "fallback": ContactMiniSerializer(team.fallback).data,

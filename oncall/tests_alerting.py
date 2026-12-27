@@ -97,7 +97,7 @@ class WhoTests(_Alerting):
         self.assertEqual(OnCallNotice.objects.count(), 2)
 
     def test_the_fallback(self):
-        r = self.client.patch(f"{TEAMS}{self.team['id']}/", {"rotation": None}, format="json")
+        r = self.client.patch(f"{TEAMS}{self.team['id']}/", {"rotations": []}, format="json")
         self.assertEqual(r.status_code, 200)
         notify.notify_alert(self._alert(), "firing")
         self.assertEqual(self._got(), ["list@example.com", "noc@example.com"])
@@ -125,7 +125,7 @@ class WhoTests(_Alerting):
         user = self._user("cas")
         contact, _ = contact_for_user(self.tenant, user)
         self.client.patch(f"{TEAMS}{self.team['id']}/",
-                          {"rotation": None, "fallback_id": str(contact.pk)}, format="json")
+                          {"rotations": [], "fallback_id": str(contact.pk)}, format="json")
         user.is_active = False
         user.save()
         with self.assertLogs("oncall.alerting", "WARNING"):

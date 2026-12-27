@@ -3,6 +3,7 @@ is over.
 
 A shift here is what a person sees as one: from when they are on call for a team
 until somebody else is, over any nights and weekends outside the team's hours.
+With a rotation for the day and one for the night, a week of nights is one shift.
 Only for accounts, who each choose which of the three they get
 (``notify_oncall_*`` in :mod:`auth_api.user_prefs`).
 
@@ -53,18 +54,27 @@ class Turn:
     instead: object = None
     #: How many alerts its person was mailed about.
     alerts: int = 0
+    #: The name of the rotation it is a part of.
+    rotation: str = ""
 
 
-def turns(rows) -> list[Turn]:
-    """The segments of a team as shifts of one person, or of nobody."""
+def turns(rows, whole: bool = False) -> list[Turn]:
+    """The segments of a team as shifts of one person, or of nobody. ``whole``:
+    a shift goes on over the hours of the team's other rotations."""
     out: list[Turn] = []
+    last: dict[str, Turn] = {}
     for seg, _ in rows:
         if seg.source == OFF:
             continue
-        if out and out[-1].contact == seg.contact:
-            out[-1].end = seg.end
-        else:
-            out.append(Turn(seg.start, seg.end, seg.contact, seg.instead))
+        held = out[-1] if out and out[-1].contact == seg.contact else None
+        if held is None and whole and seg.contact is not None and seg.rotation:
+            mine = last.get(seg.rotation)
+            held = mine if mine and mine.contact == seg.contact else None
+        if held is None:
+            held = Turn(seg.start, seg.end, seg.contact, seg.instead, rotation=seg.rotation)
+            out.append(held)
+        held.end = seg.end
+        last[seg.rotation] = held
     return out
 
 
@@ -82,7 +92,7 @@ def send_shift_mails(now=None) -> int:
     n = 0
     for team in teams:
         try:
-            for kind, turn, following in due(turns(ready[team.pk]), now):
+            for kind, turn, following in due(turns(ready[team.pk], whole=True), now):
                 n += _send(team, kind, turn, following, now)
         except Exception:  # noqa: BLE001 - one team must not break others
             log.exception("shift mails of on-call team %s failed", team.name)
@@ -93,7 +103,9 @@ def due(rows: list[Turn], now) -> list[tuple]:
     """``[(kind, turn, the turn after it)]``."""
     out = []
     for n, turn in enumerate(rows):
-        after = rows[n + 1] if n + 1 < len(rows) else None
+        # Who follows in the same rotation, not who has the next night.
+        after = next((r for r in rows[n + 1:] if r.rotation == turn.rotation),
+                     rows[n + 1] if n + 1 < len(rows) else None)
         if turn.contact is None:
             continue
         # What was already on at the edge of the window began before it.
@@ -145,7 +157,7 @@ def _send(team, kind, turn: Turn, following, now) -> bool:
 def _end(team, turn: Turn, now) -> datetime | None:
     """The end of a shift that is longer than the window."""
     limit = now + AHEAD
-    long = next((t for t in turns(segments([team], now, limit)[team.pk])
+    long = next((t for t in turns(segments([team], now, limit)[team.pk], whole=True)
                  if t.contact == turn.contact and t.end > turn.start), None)
     return long.end if long and long.end < limit else None
 
@@ -199,11 +211,20 @@ def _clock(team, person):
     return Clock(person.contact.user, team.tenant)
 
 
+def _hours_of(team, name: str) -> str:
+    """"Night, 20:00 to 08:00"."""
+    row = next((r for r in team.rotations.all() if r.name == name), None) if name else None
+    if row is None or not row.hours_days:
+        return name
+    return f"{name}, {row.hours_from:%H:%M} to {row.hours_to:%H:%M}"
+
+
 def _facts(team, turn, clock, names, *more):
     from core import email as ek
 
     return ek.facts([
-        ("Team", team.name), ("From", clock.at(turn.start)),
+        ("Team", team.name), ("Rotation", _hours_of(team, turn.rotation)),
+        ("From", clock.at(turn.start)),
         ("Until", clock.at(turn.end) if turn.end else "No end planned"),
         ("Instead of", names.get(turn.instead, "")), *more])
 

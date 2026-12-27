@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -14,7 +15,7 @@ import type { ContactMini } from "@/lib/api"
 import { untilNextAsk, whyText } from "@/lib/oncall"
 import type { OnCallCurrent, OnCallNow, OnCallSegment } from "@/lib/oncall"
 import { OnCallBadge } from "./badge"
-import { joined } from "./strip"
+import { joined, lanes } from "./strip"
 import { TeamDialog } from "./team-dialog"
 
 const { apiMock } = vi.hoisted(() => ({
@@ -45,7 +46,7 @@ class ResizeObserverStub {
 if (!("ResizeObserver" in globalThis))
   (globalThis as unknown as Record<string, unknown>).ResizeObserver =
     ResizeObserverStub
-Element.prototype.scrollIntoView ??= () => {}
+Element.prototype.scrollIntoView = () => {}
 
 const person = (id: string, name: string): ContactMini => ({
   id,
@@ -66,12 +67,14 @@ const row = (name: string, patch: Partial<OnCallNow> = {}): OnCallNow => ({
     color: "#2563eb",
     time_zone: "UTC",
     schedule_from: "danbyte",
+    rotations: [],
   },
   state: "on",
   contact: ANN,
   instead: null,
   source: "rotation",
   reason: "",
+  rotation: "",
   starts_at: "2026-01-05T08:00:00Z",
   ends_at: "2026-01-12T08:00:00Z",
   fallback: NOC,
@@ -227,6 +230,7 @@ describe("the month's bars", () => {
     contact: ANN,
     instead: null,
     shift_id: null,
+    rotation: "",
     ...patch,
   })
   const off = { source: "off", contact: null } as const
@@ -242,6 +246,34 @@ describe("the month's bars", () => {
       ["2026-01-08T08:00:00Z", "2026-01-09T18:00:00Z"],
       ["2026-01-12T08:00:00Z", "2026-01-12T18:00:00Z"],
     ])
+  })
+  it("have a line for each of several rotations", () => {
+    const { team, fallback } = row("Network")
+    const day = [{ id: "d", name: "Day" }]
+    const rows = [
+      seg("08T08:00", "08T20:00", { rotation: "Day" }),
+      seg("08T20:00", "09T08:00", { rotation: "Night", contact: BOB }),
+      seg("09T08:00", "09T20:00", { rotation: "Day" }),
+      seg("09T20:00", "10T08:00", off),
+    ]
+    const both = {
+      team: { ...team, rotations: [...day, { id: "n", name: "Night" }] },
+      fallback,
+      segments: rows,
+    }
+    expect(lanes(both).map((l) => [l.name, l.segments.length])).toEqual([
+      ["Day", 2],
+      ["Night", 1],
+    ])
+    expect(joined(lanes(both)[0].segments)).toHaveLength(1)
+    // One rotation is one line, off hours included.
+    expect(
+      lanes({
+        ...both,
+        team: { ...team, rotations: day },
+        segments: rows.filter((s) => s.rotation !== "Night"),
+      })
+    ).toHaveLength(1)
   })
 })
 
@@ -286,9 +318,37 @@ describe("a new team", () => {
     expect(JSON.parse(String(init?.body))).toMatchObject({
       name: "Network",
       fallback_id: "noc",
-      rotation: { member_ids: ["bob", "made"], turn_days: 7 },
+      rotations: [
+        { name: "", member_ids: ["bob", "made"], turn_days: 7, hours_days: [] },
+      ],
       hours_days: [],
     })
+  })
+
+  it("can have a rotation for the day and one for the night", async () => {
+    const onClose = vi.fn()
+    show(<TeamDialog team={null} onClose={onClose} />)
+    fireEvent.change(await screen.findByLabelText(/^Name/), {
+      target: { value: "Network" },
+    })
+    await pick(/If nobody is on call/, "NOC desk")
+    expect(screen.queryByText("Add another rotation")).toBeNull()
+    await pick(/Add a person/, "Ann")
+    fireEvent.click(screen.getByText("Add another rotation"))
+    const night = screen.getByRole("group", { name: "Rotation Night" })
+    fireEvent.click(screen.getByRole("button", { name: "Save team" }))
+    await within(night).findByText("Add at least one person.")
+    fireEvent.click(within(night).getByRole("combobox", { name: /Add a p/ }))
+    fireEvent.click(await screen.findByRole("option", { name: "Bob" }))
+    fireEvent.click(screen.getByRole("button", { name: "Save team" }))
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+    const [, init] = apiMock.mock.calls.find(
+      ([p]) => p === "/api/oncall/teams/"
+    )!
+    expect(JSON.parse(String(init?.body)).rotations).toMatchObject([
+      { name: "Day", member_ids: ["ann"], hours_from: "08:00" },
+      { name: "Night", member_ids: ["bob"], hours_to: "08:00" },
+    ])
   })
 
   it("can have its schedule in PagerDuty", async () => {
@@ -334,6 +394,6 @@ describe("a new team", () => {
       pagerduty_schedule: "S3",
     })
     // What Danbyte plans itself is left as it is.
-    expect(body).not.toHaveProperty("rotation")
+    expect(body).not.toHaveProperty("rotations")
   })
 })

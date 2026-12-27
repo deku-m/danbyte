@@ -30,10 +30,28 @@ With **Only on call at certain hours** nobody is on call at other times, and tha
 the start is on the next day, so *18:00 to 08:00* is a night. A night belongs to the day it begins. A shift you plan by hand
 counts outside the hours too.
 
+### Several rotations {#rotations}
+
+A team can have more than one rotation, such as one for the day and one for the night, or one for the weekend.
+
+1. Fill in the first rotation and press **Add another rotation**. The two are then *Day* (08:00 to 20:00) and *Night* (20:00 to 08:00).
+2. Change the names, the days and the hours to what you need, and add the people of the second one.
+
+- Each rotation has its own people, length of a turn and handover.
+- When two are on at the same time, the upper one counts. So put a *Weekend* rotation above one that is always on.
+- When none is on, the shift is [empty](#empty-shifts), except outside the on-call hours of the team.
+- The turn of somebody away goes to the next person of the same rotation.
+- For a whole day, let the hours start and end at the same time, such as 00:00 to 00:00.
+
+The calendar shows a line for each rotation.
+
 ## Plan a shift {#shifts}
 
 Press **Add shift**, or select a bar in the calendar to cover for that person. A shift goes before the rotation. When somebody else
 is on call at that time, it is a *cover* and goes before other shifts too. Of two covers, the one you planned last counts.
+
+When the team has several rotations, choose under **Rotation** whether the shift is for one of them, such as only the nights of that week,
+or for all of them. Removing a rotation removes the shifts that were planned for it.
 
 A shift that is over can't be changed.
 
@@ -131,7 +149,8 @@ For a team with its schedule in PagerDuty:
 ## Emails about your shifts {#shift-emails}
 
 A user of Danbyte gets an email the day before their shift, when it begins and when it is over. The email at the beginning lists the open
-alerts of the team, with a link to acknowledge them. Nights and weekends outside the on-call hours of a team don't cut a shift in parts.
+alerts of the team, with a link to acknowledge them. Nights and weekends outside the on-call hours of a team don't cut a shift in parts,
+and a week of nights is one shift too.
 
 Choose which of them you get under **Preferences → Profile → On-call emails**. Contacts without an account don't get these emails, only alerts.
 

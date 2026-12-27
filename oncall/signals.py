@@ -57,7 +57,7 @@ def _of_team(sender, instance, **kwargs):
 @receiver([pre_save, pre_delete], sender=OnCallMember, dispatch_uid="oncall:member")
 def _member(sender, instance, **kwargs):
     if not _skip(**kwargs):
-        _record(OnCallTeam.objects.filter(rotation=instance.rotation_id))
+        _record(OnCallTeam.objects.filter(rotations=instance.rotation_id))
 
 
 @receiver([pre_save, pre_delete], sender=OnCallAbsence, dispatch_uid="oncall:absence")
@@ -79,7 +79,7 @@ def _contact(sender, instance, update_fields=None, **kwargs):
         if was == (instance.user_id, instance.account_was):
             return
     _record(OnCallTeam.objects.filter(tenant=instance.tenant_id).filter(
-        Q(rotation__members__contact=instance.pk) | Q(shifts__contact=instance.pk)
+        Q(rotations__members__contact=instance.pk) | Q(shifts__contact=instance.pk)
         | Q(pagerduty_shifts__contact=instance.pk)
         | Q(tenant__oncall_absences__contact=instance.pk)
         | Q(tenant__oncall_absences__cover=instance.pk)

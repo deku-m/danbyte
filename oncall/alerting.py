@@ -138,7 +138,7 @@ def channels_of(user, tenant):
         return
     teams = {t.pk: t for t in OnCallTeam.objects.filter(
         tenant=tenant, pagerduty_schedule="").filter(
-        Q(fallback=contact) | Q(rotation__members__contact=contact)
+        Q(fallback=contact) | Q(rotations__members__contact=contact)
         | Q(shifts__contact=contact, shifts__ends_at__gt=timezone.now())
     ).distinct()}
     for channel in NotificationChannel.objects.filter(

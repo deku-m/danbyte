@@ -19,21 +19,30 @@ export interface OnCallTeamMini {
   time_zone: string
   /** Danbyte only reads a schedule that is kept in PagerDuty. */
   schedule_from: "danbyte" | "pagerduty"
+  rotations: { id: string; name: string }[]
 }
 
 export interface OnCallRotation {
+  id: string
+  /** Empty when the team has only one. */
+  name: string
   members: (ContactMini & { account_gone: boolean })[]
   turn_days: number
   /** The first person's first day, `YYYY-MM-DD`. */
   starts_on: string
   /** In the team's zone. */
   handover_at: string
+  /** When it is on, as `hours_days` of the team. */
+  hours_days: number[]
+  hours_from: string | null
+  hours_to: string | null
 }
 
-export interface OnCallTeam extends OnCallTeamMini {
+export interface OnCallTeam extends Omit<OnCallTeamMini, "rotations"> {
   description: string
   fallback: ContactMini
-  rotation: OnCallRotation | null
+  /** The first one that is on at a time counts. */
+  rotations: OnCallRotation[]
   /** 0 is Monday; empty is day and night. */
   hours_days: number[]
   hours_from: string | null
@@ -60,6 +69,8 @@ export interface OnCallShift {
   starts_at: string
   ends_at: string
   is_cover: boolean
+  /** Only while this rotation is on; null is all the time. */
+  rotation_id: string | null
   note: string
 }
 
@@ -84,6 +95,8 @@ export interface OnCallSegment {
   /** Whose turn it was. */
   instead: OnCallPerson | null
   shift_id: string | null
+  /** The name of the rotation it is a part of, or empty. */
+  rotation: string
 }
 
 export interface OnCallSchedule {
@@ -101,6 +114,7 @@ export interface OnCallNow {
   instead: ContactMini | null
   source: OnCallSegment["source"]
   reason: OnCallReason
+  rotation: string
   starts_at: string
   /** Null when nothing is planned to change. */
   ends_at: string | null

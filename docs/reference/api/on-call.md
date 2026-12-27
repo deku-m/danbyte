@@ -11,7 +11,7 @@ The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/
 |---|---|
 | `GET current/` | Who is on call now, for each team |
 | `GET schedule/?start=<day>&end=<day>` | Who was, is and will be on call. At most 100 days. `end` is not included |
-| `teams/` | Teams with their `rotation` |
+| `teams/` | Teams with their `rotations` |
 | `POST teams/preview/` | The coming turns of a rotation that isn't saved |
 | `shifts/` | Shifts planned by hand. Filters `team`, `ends_after=<time>` |
 | `time-away/` | Time away. Filter `ends_after=<time>` |
@@ -29,12 +29,13 @@ The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/
   "badge": {"show": true, "hide_inactive": false},
   "teams": [{
     "team": {"id": "…", "name": "Network", "color": "#2563eb", "time_zone": "Europe/Amsterdam",
-             "schedule_from": "danbyte"},
+             "schedule_from": "danbyte", "rotations": [{"id": "…", "name": ""}]},
     "state": "on",
     "contact": {"id": "…", "name": "Sanne de Vries", "email": "…", "phone": "…"},
     "instead": null,
     "source": "rotation",
     "reason": "",
+    "rotation": "",
     "starts_at": "2026-01-05T07:00:00Z",
     "ends_at": "2026-01-12T07:00:00Z",
     "fallback": {"id": "…", "name": "NOC desk", "email": "…", "phone": "…"},
@@ -48,6 +49,7 @@ The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/
 - When `use_fallback` is true nobody is on call. Contact `fallback`.
 - `source` is `rotation`, `shift`, `cover`, `none` or `off`.
 - `instead` is whose turn it was. `reason` says why: `away`, or `account` when that account is no longer active.
+- `rotation` is the name of the rotation it is a part of. It is empty when the team has only one, and for a shift that is in none.
 - `ends_at` is null when nothing is planned to change.
 - `outdated` is empty, or says why a schedule kept in PagerDuty could not be read since `outdated_since`.
 
@@ -64,12 +66,16 @@ Authorization: Token <token>
   "name": "Network",
   "time_zone": "Europe/Amsterdam",
   "fallback_id": "…",
-  "rotation": {
+  "rotations": [{
+    "name": "",
     "member_ids": ["…", "…"],
     "turn_days": 7,
     "starts_on": "2026-01-05",
-    "handover_at": "08:00"
-  },
+    "handover_at": "08:00",
+    "hours_days": [],
+    "hours_from": null,
+    "hours_to": null
+  }],
   "hours_days": [0, 1, 2, 3, 4],
   "hours_from": "08:00",
   "hours_to": "18:00",
@@ -80,7 +86,10 @@ Authorization: Token <token>
 ```
 
 - `member_ids` are contacts, in the order of their turns.
-- A change without `rotation` leaves it as it is. `null` takes it away.
+- With more than one rotation, each needs a `name`. The first one that is on at a time counts. Their `hours_*` work as those of the team, and
+  an empty `hours_days` is always.
+- A change without `rotations` leaves them as they are. With it, the list replaces the old one: give the `id` of a rotation to keep it, and
+  leave out what should go. `[]` takes all away.
 - `hours_days` is empty for day and night. 0 is Monday.
 - `off_hours_alerts` is what happens with alerts outside the hours: `fallback` sends them to the fallback contact, `wait` keeps them until the
   hours begin.
@@ -92,7 +101,7 @@ Authorization: Token <token>
 - A team that a channel mails can't be deleted. The answer is 400 with the names of the channels.
 - A contact in a rotation, or one that is a `fallback`, can't be deleted. The answer is 409.
 
-A shift takes `team_id`, `contact_id`, `starts_at`, `ends_at` and `note`. Without `is_cover`, Danbyte sets it when somebody else would be on
+A shift takes `team_id`, `contact_id`, `starts_at`, `ends_at` and `note`. With `rotation_id` it only counts while that rotation is on. Without `is_cover`, Danbyte sets it when somebody else would be on
 call. Time away takes `contact_id`, `cover_id`, `starts_at` and `ends_at`. Neither can start in the past or end more than 5 years ahead.
 
 ## Mail alerts to a team {#alerts}

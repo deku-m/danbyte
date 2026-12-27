@@ -46,7 +46,7 @@ class FeedTests(_Base):
         self.assertIn("SUMMARY:NOC is on call: Network", body)
         self.assertIn("DESCRIPTION:Instead of Ann", body)
         self._as(self.admin)
-        self.client.patch(f"{TEAMS}{self.team['id']}/", {"rotation": None}, format="json")
+        self.client.patch(f"{TEAMS}{self.team['id']}/", {"rotations": []}, format="json")
         _, body = self._read(self._link()["path"])
         self.assertIn("SUMMARY:Nobody is on call: Network", body)
 

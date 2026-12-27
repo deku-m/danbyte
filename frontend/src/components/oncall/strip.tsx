@@ -39,6 +39,19 @@ export function joined(all: OnCallSegment[]): OnCallSegment[] {
   return out
 }
 
+/** A line for each rotation when a team has several, with one more for what is
+ * in none of them. */
+export function lanes({ team, segments }: TeamSchedule) {
+  const held = team.rotations.map((r) => r.name)
+  const names = new Set(held)
+  for (const s of segments) if (s.source !== "off") names.add(s.rotation)
+  if (names.size < 2) return [{ name: "", segments }]
+  return [...names].map((name) => ({
+    name,
+    segments: segments.filter((s) => s.source !== "off" && s.rotation === name),
+  }))
+}
+
 /** One week, or one day, of on-call under a calendar's days: a line for each team, a shift
  * from the hour it starts to the hour it ends. */
 export function OnCallStrip({
@@ -79,11 +92,19 @@ export function OnCallStrip({
     )
   )
     return null
+  const lines = teams.flatMap((t) =>
+    lanes(t).map((lane) => ({
+      t,
+      key: `${t.team.id} ${lane.name}`,
+      label: `${t.team.name} ${lane.name}`.trim(),
+      segments: tall ? lane.segments : joined(lane.segments),
+    }))
+  )
   return (
     <div className={cn("space-y-0.5 pb-1.5", tall && "space-y-1.5 pt-2 pb-3")}>
-      {teams.map((t) => (
-        <div key={t.team.id} className={cn("relative h-5", tall && "h-11")}>
-          {(tall ? t.segments : joined(t.segments)).map((seg) => {
+      {lines.map(({ t, key, label, segments }) => (
+        <div key={key} className={cn("relative h-5", tall && "h-11")}>
+          {segments.map((seg) => {
             const start = Date.parse(seg.starts_at)
             const end = endOf(seg)
             if (end <= from || start >= to) return null
@@ -98,7 +119,7 @@ export function OnCallStrip({
                     type="button"
                     aria-disabled={!pick}
                     onClick={() => pick && onPick?.(t, seg)}
-                    aria-label={`${t.team.name}: ${who(seg)}, ${span(seg)}`}
+                    aria-label={`${label}: ${who(seg)}, ${span(seg)}`}
                     className={cn(
                       "absolute inset-y-0 flex items-center gap-1 overflow-hidden rounded-[5px] border px-1.5 text-left text-[11px] whitespace-nowrap focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                       !pick && "cursor-default",
@@ -120,7 +141,7 @@ export function OnCallStrip({
                   >
                     {wide && (
                       <span className="shrink-0 font-semibold max-sm:hidden">
-                        {t.team.name}
+                        {label}
                       </span>
                     )}
                     {(wide || seg.source !== "off") && (
@@ -134,7 +155,7 @@ export function OnCallStrip({
                   variant="panel"
                   className="max-w-xs flex-col items-start gap-1 text-[11px]"
                 >
-                  <ColorBadge name={t.team.name} color={t.team.color} />
+                  <ColorBadge name={label} color={t.team.color} />
                   <p className="font-medium">{who(seg)}</p>
                   <p>{span(seg)}</p>
                   {seg.instead && <p>{whyText(seg)}</p>}

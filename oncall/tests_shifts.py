@@ -39,6 +39,10 @@ class _Shifts(_Alerting):
         send_shift_mails(self.now + after)
         return self._got()
 
+    def _mails(self, after):
+        self._at(after)
+        return [m for m in self.last if m.to == ["cas@example.com"]]
+
 
 class ShiftMailTests(_Shifts):
     def test_the_day_before_at_the_start_and_at_the_end_once_each(self):
@@ -88,9 +92,9 @@ class ShiftMailTests(_Shifts):
         """One shift for a week of working days, not five."""
         r = self.client.patch(f"{TEAMS}{self.team['id']}/", {
             "hours_days": [0, 1, 2, 3, 4, 5, 6], "hours_from": "08:00", "hours_to": "18:00",
-            "rotation": {**self._body()["rotation"],
-                         "member_ids": [str(self.cas.pk), str(self.bob.pk)],
-                         "starts_on": self.now.date().isoformat()}}, format="json")
+            "rotations": [{**self._body()["rotations"][0],
+                           "member_ids": [str(self.cas.pk), str(self.bob.pk)],
+                           "starts_on": self.now.date().isoformat()}]}, format="json")
         self.assertEqual(r.status_code, 200, r.content)
         OnCallTeam.objects.update(recorded_until=self.now)
         got = []
@@ -100,6 +104,22 @@ class ShiftMailTests(_Shifts):
         self.assertEqual(kinds.count("end"), 1)
         self.assertEqual(kinds.count("before") + kinds.count("start"), len(got) - 1)
         self.assertLessEqual(len(got), 4)
+
+    def test_a_week_of_nights_is_one_shift(self):
+        always = {"hours_days": [0, 1, 2, 3, 4, 5, 6]}
+        base = {**self._body()["rotations"][0], "starts_on": self.now.date().isoformat(),
+                "turn_days": 3}
+        r = self.client.patch(f"{TEAMS}{self.team['id']}/", {"rotations": [
+            {**base, **always, "name": "Day", "hours_from": "08:00", "hours_to": "20:00",
+             "member_ids": [str(self.ann.pk)]},
+            {**base, **always, "name": "Night", "hours_from": "20:00", "hours_to": "08:00",
+             "member_ids": [str(self.cas.pk), str(self.bob.pk)]}]}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        OnCallTeam.objects.update(recorded_until=self.now)
+        got = []
+        for hour in range(1, 24 * 4):
+            got += [m.subject.split(" from")[0].split(":")[0] for m in self._mails(hour * HOUR)]
+        self.assertEqual(got, ["On call", "You are on call now", "Your on-call shift is over"])
 
     def test_without_mail_nothing_is_marked_as_sent(self):
         self._plan(20 * HOUR, 30 * HOUR)

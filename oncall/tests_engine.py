@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from django.test import SimpleTestCase
 
-from .engine import NOBODY, OFF, Away, Plan, Planned, current, schedule
+from .engine import NOBODY, OFF, Away, Plan, Planned, Rotation, current, schedule
 
 AMS = ZoneInfo("Europe/Amsterdam")
 MONDAY = date(2026, 6, 1)
@@ -18,8 +18,18 @@ def at(day: int, hour: int = 0, minute: int = 0) -> datetime:
 
 
 def plan(**kw) -> Plan:
-    base = {"zone": AMS, "members": ("a", "b", "c"), "starts_on": MONDAY, "handover_at": time(8)}
-    return Plan(**{**base, **kw})
+    """One rotation of a, b and c, unless ``rotations`` are given."""
+    own = {k: kw.pop(k) for k in ("members", "starts_on", "turn_days") if k in kw}
+    return Plan(**{"zone": AMS, "rotations": (rota(**own),), **kw})
+
+
+def rota(members=("a", "b", "c"), **kw) -> Rotation:
+    return Rotation(members, **{"starts_on": MONDAY, "handover_at": time(8), **kw})
+
+
+DAY = {"name": "Day", "id": 1, "hours_days": frozenset(range(7)),
+       "hours_from": time(8), "hours_to": time(20)}
+NIGHT = {**DAY, "name": "Night", "id": 2, "hours_from": time(20), "hours_to": time(8)}
 
 
 def who(p: Plan, start, end):
@@ -84,6 +94,41 @@ class EngineTests(SimpleTestCase):
         p = plan(hours_days=frozenset({4}), hours_from=time(18), hours_to=time(8))
         segs = [s for s in schedule(p, at(3), at(7)) if s.contact]
         self.assertEqual([(s.start, s.end) for s in segs], [(at(4, 18), at(5, 8))])
+
+    def test_day_and_night(self):
+        """The night of Sunday is of the old week until the handover."""
+        p = plan(rotations=(rota(("a", "b"), **DAY), rota(("x", "y"), **NIGHT)))
+        segs = schedule(p, at(6, 8), at(7, 21))
+        self.assertEqual([(s.contact, s.rotation) for s in segs],
+                         [("a", "Day"), ("x", "Night"), ("b", "Day"), ("y", "Night")])
+        self.assertEqual([s.start for s in segs[1:]], [at(6, 20), at(7, 8), at(7, 20)])
+
+    def test_the_first_rotation_that_is_on_counts(self):
+        weekend = {**DAY, "name": "Weekend", "hours_days": frozenset({5, 6}),
+                   "hours_from": time(0), "hours_to": time(0)}
+        p = plan(rotations=(rota(("w",), **weekend), rota(("a",), name="Week")))
+        self.assertEqual([c for c, _ in who(p, at(4), at(6))], ["a", "w"])
+        # One that has not begun leaves its hours to the next.
+        later = plan(rotations=(rota(("w",), **{**weekend, "starts_on": MONDAY + timedelta(30)}),
+                                rota(("a",), name="Week")))
+        self.assertEqual([c for c, _ in who(later, at(4), at(7))], ["a"])
+
+    def test_hours_without_a_rotation_are_a_gap(self):
+        p = plan(rotations=(rota(("a",), **DAY),))
+        self.assertEqual(who(p, at(1, 9), at(2, 9)),
+                         [("a", "rotation"), (None, NOBODY), ("a", "rotation")])
+
+    def test_away_goes_to_the_next_of_the_same_rotation(self):
+        p = plan(rotations=(rota(("a", "b"), **DAY), rota(("x", "y"), **NIGHT)),
+                 away=(Away("x", at(0), at(7)),))
+        self.assertEqual([c for c, _ in who(p, at(1, 8), at(2, 8))], ["a", "y"])
+
+    def test_a_cover_of_only_the_nights(self):
+        p = plan(rotations=(rota(("a",), **DAY), rota(("x",), **NIGHT)),
+                 shifts=(Planned(9, "z", at(1), at(3), True, 2),))
+        segs = schedule(p, at(1, 8), at(3, 8))
+        self.assertEqual([(s.contact, s.instead) for s in segs],
+                         [("a", None), ("z", "x"), ("a", None), ("z", "x"), ("x", None)])
 
     def test_a_planned_shift_counts_outside_the_hours(self):
         p = plan(hours_days=frozenset({0}), hours_from=time(8), hours_to=time(18),

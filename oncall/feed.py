@@ -87,8 +87,9 @@ def calendar_ics(request):
     for seg, turn in rows:
         who = name(seg.contact, turn.contact_name if turn else "")
         instead = name(seg.instead, turn.instead_name if turn else "")
-        said = f"On call: {team.name}" if mine else (
-            f"{who} is on call: {team.name}" if who else f"Nobody is on call: {team.name}")
+        called = f"{team.name} ({seg.rotation})" if seg.rotation else team.name
+        said = f"On call: {called}" if mine else (
+            f"{who} is on call: {called}" if who else f"Nobody is on call: {called}")
         lines += [
             "BEGIN:VEVENT",
             f"UID:oncall-{team.pk}-{int(seg.start.timestamp())}@danbyte",

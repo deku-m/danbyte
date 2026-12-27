@@ -381,7 +381,7 @@ class ScheduleTests(_PagerDuty):
         self.assertEqual((r.status_code, list(r.json())), (400, ["team_id"]))
 
     def test_back_to_danbyte(self):
-        team = self._elsewhere(rotation=self._body()["rotation"])
+        team = self._elsewhere(rotations=self._body()["rotations"])
         r = self.client.patch(f"{TEAMS}{team['id']}/", {
             "pagerduty_schedule": "", "pagerduty_channel_id": None}, format="json")
         self.assertEqual((r.status_code, r.json()["schedule_from"]), (200, "danbyte"))

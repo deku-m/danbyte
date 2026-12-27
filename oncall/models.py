@@ -93,18 +93,32 @@ class OnCallTeam(TimestampedModel):
 
 
 class OnCallRotation(TimestampedModel):
-    """The people of a team who take turns, in order."""
+    """People of a team who take turns, in order. A team can have several, each
+    at its own hours: the first by ``position`` that is on at a time counts."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    team = models.OneToOneField(OnCallTeam, on_delete=models.CASCADE, related_name="rotation")
+    team = models.ForeignKey(OnCallTeam, on_delete=models.CASCADE, related_name="rotations")
+    position = models.PositiveSmallIntegerField(default=0)
+    name = models.CharField(
+        max_length=32, blank=True, default="", help_text="Such as Day. Empty when it is the only one.")
     turn_days = models.PositiveSmallIntegerField(
         default=7, validators=[MinValueValidator(1), MaxValueValidator(365)]
     )
     starts_on = models.DateField(help_text="The day the first person's first turn starts.")
     handover_at = models.TimeField(help_text="Local time in the team's time zone.")
+    # As those of the team, and within them; no days is always.
+    hours_days = models.JSONField(
+        default=list, blank=True, help_text="Weekdays it is on, 0 (Mon) to 6 (Sun).")
+    hours_from = models.TimeField(null=True, blank=True)
+    hours_to = models.TimeField(null=True, blank=True)
 
     class Meta:
+        ordering = ["position"]
         verbose_name = "on-call rotation"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["team", "name"], name="uniq_oncallrotation_team_name"),
+        ]
 
     def __str__(self) -> str:
         return f"Rotation of {self.team}"
@@ -147,6 +161,10 @@ class OnCallShift(TimestampedModel):
     ends_at = models.DateTimeField()
     is_cover = models.BooleanField(
         default=False, help_text="Goes before other shifts and the rotation."
+    )
+    rotation = models.ForeignKey(
+        OnCallRotation, on_delete=models.CASCADE, null=True, blank=True, related_name="shifts",
+        help_text="Only at the times of this rotation; empty is all the time.",
     )
     note = models.CharField(max_length=255, blank=True, default="")
 
@@ -204,6 +222,7 @@ class OnCallTurn(models.Model):
     ends_at = models.DateTimeField()
     source = models.CharField(max_length=8)
     reason = models.CharField(max_length=8, blank=True, default="")
+    rotation = models.CharField(max_length=32, blank=True, default="")
     contact = models.ForeignKey(
         Contact, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
     )
