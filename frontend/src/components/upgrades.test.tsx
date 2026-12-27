@@ -8,6 +8,7 @@ import {
   buildUpgradeColumns,
   buildUpgradeDeviceColumns,
 } from "@/components/columns/upgrade-columns"
+import type { UpgradeFinding } from "@/lib/api"
 import { upgradeCheckLabel } from "@/components/upgrade-check"
 import { INTEGRATION_CARDS } from "@/components/settings/integration-catalog"
 import { integrationKeysFor } from "@/components/integration-gate"
@@ -27,8 +28,13 @@ describe("software upgrades", () => {
   })
 
   it("says what the check after came to", () => {
-    const f = (ok: boolean | null) =>
-      ({ key: "checks", ok, text: "", names: [], more: 0 }) as const
+    const f = (ok: boolean | null): UpgradeFinding => ({
+      key: "checks",
+      ok,
+      text: "",
+      names: [],
+      more: 0,
+    })
     const label = (
       status: "running" | "failed" | "succeeded",
       ...oks: (boolean | null)[]

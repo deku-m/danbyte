@@ -58,12 +58,14 @@ There are [example playbooks](#playbooks) to start from.
 | **Check each device before and after** | See [below](#checks) |
 | **Minutes to be as it was** | How long a device may take for that, once your job is done |
 
-A device can be in one unfinished upgrade at a time. An upgrade has at most 500 devices.
+A device can be in one unfinished upgrade at a time. A stack is upgraded through its master, so its other members can't be
+ticked. An upgrade has at most 500 devices.
 
 ## Approve and start {#approve}
 
 Somebody else than who made it, or changed it last, presses **Approve**. They must be allowed to see all its devices. A change
-after that needs a new approval. To do without, turn on **Upgrades without approval** under **Settings → Integrations**.
+after that needs a new approval, and so does another file, checksum, address or device type on its software image. An upgrade
+that already started pauses then. To do without, turn on **Upgrades without approval** under **Settings → Integrations**.
 
 Then press **Start**. Before each batch, Danbyte checks again that the integration, the target and the person who pressed
 Start are still allowed to do this, that the image isn't blocked, and that the device doesn't run the version already.
@@ -113,7 +115,8 @@ After a failed check, **Retry failed** checks again without installing again, un
 - While a device is *Checking before*, nothing is installed yet. **Pause** and **Cancel upgrade** stop it there.
 
 !!! note
-    A device that took too long is *Failed* here, but its job may still be going. Look in AWX before you retry it.
+    A device that took too long is *Failed* here, but its job may still be going. **Retry failed** doesn't start a second one
+    while AWX or the script is still busy with the last. After a webhook Danbyte can't know that, so look before you retry.
 
 ## What your job gets {#payload}
 
@@ -134,6 +137,9 @@ When a version has several images, the device gets one for its own device type b
 with the better status. In a playbook these are variables, such as `upgrade.image.file_name`. The host to work on is
 `upgrade.device`.
 
+Danbyte sends nothing when a name or address in `upgrade` has `{{`, `{%` or `{#` in it: Ansible would run that as code. The other
+fields can have it, such as the description of a device, so don't use those with `ansible-playbook -e`. AWX doesn't run them.
+
 ## Example playbooks {#playbooks}
 
 The folder [`contrib/software-upgrades`](https://github.com/danbyte-net/danbyte/tree/main/contrib/software-upgrades) of
@@ -151,6 +157,7 @@ They are a start, not a product. Read the one for your devices and change it to 
 | Plan one | *add* or *change* on software upgrades, and *change* on every device in it |
 | Approve | *approve* on software upgrades, and *view* on every device in it |
 | Start, continue, retry | *run* on software upgrades, *change* on every device still to do, and for a script the right to run it |
+| See the names of ports and checks in a result | *view* on every interface, or IP address, of that device |
 | Pause, cancel | *run* on software upgrades |
 
 The calls are on [Automation API](../reference/api/automation.md#upgrades).

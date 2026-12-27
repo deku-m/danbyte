@@ -46,3 +46,7 @@ ansible-playbook upgrade.yml -u admin -k -e upgrade_with=iosxe -e @example.json
 ```
 
 `example.json` has what Danbyte sends.
+
+Ansible runs what is between `{{` and `}}` in variables from `-e`. Danbyte sends no upgrade with that in the name of a
+device or an image. The other fields of the message, such as `devices`, are not checked: give your playbook only
+`upgrade` and your own variables.

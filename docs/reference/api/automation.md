@@ -103,7 +103,7 @@ These answer 404 until **Software upgrades** is on under Settings → Integratio
 |---|---|
 | `/api/upgrades/` | Filters: `status`, `platform`, `search`. One of them has `devices`, and `why_not_approve` and `why_not_run` for you |
 | `GET /api/upgrades/candidates/?platform=<id>&version=<version>` | The devices you may change, with `why_not` and `suggested` |
-| `POST /api/upgrades/<id>/approve/` | Not by who made it or changed it last |
+| `POST /api/upgrades/<id>/approve/` | Not by who made it or changed it last. Send the `revision` of the upgrade you looked at: a later change of it or its image is refused |
 | `POST /api/upgrades/<id>/start/` | Also goes on with a paused one |
 | `POST /api/upgrades/<id>/pause/`, `…/cancel/` | Busy devices finish |
 | `POST /api/upgrades/<id>/retry/` | The failed devices again |

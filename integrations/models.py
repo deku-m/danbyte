@@ -468,6 +468,9 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
     )
     approved_at = models.DateTimeField(null=True, blank=True)
+    #: What the images were then (``upgrades.images_key``): one changed later
+    #: needs a new approval.
+    approved_images = models.CharField(max_length=64, blank=True, default="", db_default="")
     #: Who pressed Start (or went on with it) last. It runs with their rights.
     started_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"

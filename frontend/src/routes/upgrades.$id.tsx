@@ -112,6 +112,10 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
     mutationFn: (what: Act) =>
       api<UpgradeJobDetail>(`/api/upgrades/${j.id}/${what}/`, {
         method: "POST",
+        // That this is what was looked at: a later change needs a new look.
+        ...(what === "approve"
+          ? { body: JSON.stringify({ revision: j.revision }) }
+          : {}),
       }),
     onSuccess: (r) => {
       qc.setQueryData(["upgrade", j.id], r)
@@ -153,6 +157,31 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
       ),
     },
     { label: "Version", value: mono(j.version), copy: j.version },
+    {
+      label: j.images.length > 1 ? "Images" : "Image",
+      value: j.images.length ? (
+        <span className="grid min-w-0 gap-1.5 whitespace-normal">
+          {j.images.map((i) => (
+            <span key={i.id} className="grid min-w-0">
+              <Link
+                to="/software-images/$id"
+                params={{ id: i.id }}
+                className="link font-mono text-[13px] break-all"
+              >
+                {i.file_name || j.version}
+              </Link>
+              {i.source_url && (
+                <span className="text-xs break-all text-muted-foreground">
+                  {i.source_url}
+                </span>
+              )}
+            </span>
+          ))}
+        </span>
+      ) : (
+        dash
+      ),
+    },
     {
       label: "Automation target",
       value: j.target.id ? (
@@ -201,9 +230,13 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
     { label: "Time per device", value: `${j.timeout_minutes} minutes` },
     {
       label: "Checks",
-      value: j.check_devices
-        ? `Before and after, ${j.settle_minutes === 1 ? "1 minute" : `${j.settle_minutes} minutes`} to be as it was`
-        : "None",
+      value: j.check_devices ? (
+        <span className="whitespace-normal">
+          {`Before and after, ${j.settle_minutes === 1 ? "1 minute" : `${j.settle_minutes} minutes`} to be as it was`}
+        </span>
+      ) : (
+        "None"
+      ),
     },
     {
       label: "Description",

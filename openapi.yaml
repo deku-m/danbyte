@@ -101465,7 +101465,9 @@ paths:
   /api/upgrades/{id}/approve/:
     post:
       operationId: upgrades_approve_create
-      description: Be the second person. Not for who made it or changed it last.
+      description: |-
+        Be the second person. Not for who made it or changed it last.
+        ``revision`` is the one of the upgrade that was looked at.
       parameters:
       - in: path
         name: id
@@ -101476,6 +101478,18 @@ paths:
         required: true
       tags:
       - upgrades
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpgradeApprovalRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/UpgradeApprovalRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UpgradeApprovalRequest'
+        required: true
       security:
       - apiToken: []
       - cookieAuth: []
@@ -181638,6 +181652,14 @@ components:
       description: |-
         * `stable` - Stable only
         * `any` - Any (incl. prerelease)
+    UpgradeApprovalRequest:
+      type: object
+      properties:
+        revision:
+          type: string
+          minLength: 1
+      required:
+      - revision
     UpgradeCandidate:
       type: object
       properties:
@@ -181968,6 +181990,18 @@ components:
         hidden_devices:
           type: integer
           readOnly: true
+        images:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+          description: |-
+            ``{id, file_name, checksum, source_url}`` of the images of this
+            version that the caller may view.
+          readOnly: true
+        revision:
+          type: string
+          readOnly: true
         needs_approval:
           type: boolean
           readOnly: true
@@ -181988,6 +182022,7 @@ components:
       - finished_at
       - hidden_devices
       - id
+      - images
       - in_window
       - maintenance
       - name
@@ -181995,6 +182030,7 @@ components:
       - numid
       - permissions
       - platform
+      - revision
       - started_at
       - started_by_name
       - status

@@ -7,7 +7,7 @@ from unittest import mock
 
 from django.utils import timezone
 
-from api.models import Device, Interface, IPAddress, Prefix
+from api.models import Device, Interface, IPAddress, Prefix, Site
 from integrations import upgrade_checks as C
 from integrations.models import UpgradeDevice
 from integrations.tests_pipelines import grant
@@ -232,6 +232,10 @@ class After(_Seen):
         self.late(job)
         names = lambda: [n for f in self.client.get(  # noqa: E731
             f"{URL}{job.pk}/").json()["devices"][0]["findings"] for n in f["names"]]
+        self.assertEqual(names(), [])
+        # The right for another site is not the right for this device.
+        far = Site.objects.create(tenant=self.tenant, name="NYC")
+        grant(self.maker, self.tenant, "interface", ["view"]).sites.add(far)
         self.assertEqual(names(), [])
         grant(self.maker, self.tenant, "interface", ["view"])
         self.assertEqual(sorted(names()), ["Gi1/0/1", "On Gi1/0/1"])

@@ -348,6 +348,7 @@ def cancel(run) -> bool:
 
 def sweep_timeouts(now=None) -> int:
     """Fail every waiting step past its deadline and move its run on."""
+    from .dispatch import UPGRADE
     from .models import DeployRun
     from .script_targets import finalise
 
@@ -355,12 +356,15 @@ def sweep_timeouts(now=None) -> int:
     late = list(
         DeployRun.objects.filter(
             status="launched", wait_for_result=True, result_deadline__lt=now
-        ).values_list("pk", "result_deadline", "created_at")
+        ).values_list("pk", "result_deadline", "created_at", "event")
     )
     failed = []
-    for pk, deadline, created in late:
+    for pk, deadline, created, event in late:
         minutes = int(round((deadline - created).total_seconds() / 60))
-        if finalise(pk, "failed", f"No result was reported within {minutes} minutes."):
+        detail = f"No result was reported within {minutes} minutes."
+        if event == UPGRADE:
+            detail += " It may still be busy, so look at the device before you retry it."
+        if finalise(pk, "failed", detail):
             failed.append(pk)
     if failed:
         on_step_final(failed)

@@ -18,7 +18,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
-from api.models import Device, Platform
+from api.models import Device, Interface, IPAddress, Platform, SoftwareImage
 from api.serializers import (
     NumIdModelSerializer,
     ObjectPermsSerializerMixin,
@@ -43,6 +43,29 @@ NAMED = {"checks": "ipaddress", "ports": "interface", "loose": "interface",
 def _devices(user, tenant, verb):
     return rbac.restrict_queryset(
         Device.objects.filter(tenant=tenant), user, tenant, "device", verb)
+
+
+def _nameable(user, tenant, rows) -> dict:
+    """``{slug: device ids}``: of which devices the caller may view every port
+    or address, so also the ones that a finding names."""
+    ids = {r.device_id for r in rows if r.device_id and any(f["names"] for f in r.findings)}
+    if not ids:
+        return {}
+    out = {}
+    for slug, model, paths in (
+        ("interface", Interface, ("device",)),
+        ("ipaddress", IPAddress,
+         ("assigned_device", "assigned_interface__device", "primary_for", "oob_for")),
+    ):
+        may = rbac.restrict_queryset(
+            model.objects.filter(device__tenant=tenant) if slug == "interface"
+            else model.objects.filter(tenant=tenant), user, tenant, slug, "view")
+        hidden = set()
+        for path in paths:
+            hidden |= set(model.objects.filter(**{f"{path}__in": ids})
+                          .exclude(pk__in=may.values("pk")).values_list(path, flat=True))
+        out[slug] = ids - hidden
+    return out
 
 
 def _uuid(params, name):
@@ -71,8 +94,9 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
     def get_findings(self, obj) -> list[dict]:
         """``{key, ok, text, names, more}`` each. The names of ports and checks
         are for who may see those."""
-        may = self.context.get("may_name", ())
-        return [{**f, "names": f["names"] if NAMED.get(f["key"]) in may else []}
+        may = self.context.get("may_name", {})
+        return [{**f, "names": f["names"] if obj.device_id in may.get(NAMED.get(f["key"]), ())
+                 else []}
                 for f in obj.findings]
 
 
@@ -203,8 +227,9 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             if why := upgrades.window(UpgradeJob(in_window=True, maintenance=event))[1]:
                 raise serializers.ValidationError({"maintenance_id": why})
         busy = upgrades.busy_devices([d.pk for d in devices], but=now and now.pk)
-        wrong = [f"{d.name}: {why}" for d in devices
-                 if (why := upgrades.why_not_device(d, platform.pk, version, images, busy))]
+        stack = upgrades.stacked(devices)
+        wrong = [f"{d.name}: {why}" for d in devices if (why := upgrades.why_not_device(
+            d, platform.pk, version, images, busy, stack))]
         if wrong:
             more = [f"And {len(wrong) - 10} more."] if len(wrong) > 10 else []
             raise serializers.ValidationError({"device_ids": wrong[:10] + more})
@@ -220,7 +245,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             data["in_window"] = data["maintenance"] is not None
         # Any change needs a new look.
         data.update(status=UpgradeJob.Status.WAITING, approved_by=None, approved_at=None,
-                    changed_by=self.context["request"].user)
+                    approved_images="", changed_by=self.context["request"].user)
         return devices
 
     @transaction.atomic
@@ -234,6 +259,10 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
 
     @transaction.atomic
     def update(self, job, data):
+        # Somebody may have started it since it was checked.
+        now = upgrades._locked(job.pk)
+        if now is None or now.status not in now.EDITABLE:
+            raise serializers.ValidationError("An upgrade that was started can't be changed.")
         devices = self._stamp(data)
         if upgrades.solo(job.tenant):
             data["status"] = UpgradeJob.Status.READY
@@ -247,13 +276,16 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
 
     devices = serializers.SerializerMethodField()
     hidden_devices = serializers.SerializerMethodField()
+    images = serializers.SerializerMethodField()
+    #: What ``approve`` wants back: that this is what was looked at.
+    revision = serializers.SerializerMethodField()
     needs_approval = serializers.SerializerMethodField()
     why_not_approve = serializers.SerializerMethodField()
     why_not_run = serializers.SerializerMethodField()
 
     class Meta(UpgradeJobSerializer.Meta):
         fields = [*UpgradeJobSerializer.Meta.fields, "devices", "hidden_devices",
-                  "needs_approval", "why_not_approve", "why_not_run"]
+                  "images", "revision", "needs_approval", "why_not_approve", "why_not_run"]
 
     def _rows(self, obj):
         rows = getattr(obj, "_rows_seen", None)
@@ -271,10 +303,25 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
 
     def get_devices(self, obj) -> list[dict]:
         user = self.context["request"].user
-        may = {slug for slug in set(NAMED.values())
-               if rbac.has_action(user, obj.tenant, slug, "view")}
+        rows = self._rows(obj)[0]
+        may = _nameable(user, obj.tenant, rows)
         return UpgradeDeviceSerializer(
-            self._rows(obj)[0], many=True, context={**self.context, "may_name": may}).data
+            rows, many=True, context={**self.context, "may_name": may}).data
+
+    def get_images(self, obj) -> list[dict]:
+        """``{id, file_name, checksum, source_url}`` of the images of this
+        version that the caller may view."""
+        if obj.platform_id is None:
+            return []
+        qs = rbac.restrict_queryset(
+            SoftwareImage.objects.filter(
+                tenant=obj.tenant, platform_id=obj.platform_id, version=obj.version),
+            self.context["request"].user, obj.tenant, "softwareimage", "view")
+        return [{"id": str(i.pk), "file_name": i.file_name, "checksum": i.checksum,
+                 "source_url": i.source_url} for i in qs.order_by("file_name", "pk")]
+
+    def get_revision(self, obj) -> str:
+        return upgrades.revision(obj)
 
     def get_hidden_devices(self, obj) -> int:
         rows, total = self._rows(obj)
@@ -347,7 +394,10 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
             qs = qs.filter(platform_id=_uuid(params, "platform"))
         return qs
 
+    @transaction.atomic
     def perform_destroy(self, instance):
+        # Locked, so that it doesn't start in between.
+        instance = upgrades._locked(instance.pk) or instance
         if (instance.status in UpgradeJob.ACTIVE
                 or instance.devices.filter(status="running").exists()):
             raise ValidationError({"detail": "This upgrade is still going. Cancel it first."})
@@ -368,12 +418,22 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         return Response(UpgradeJobDetailSerializer(
             job, context=self.get_serializer_context()).data)
 
-    @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
+    @extend_schema(
+        request=inline_serializer("UpgradeApproval", {"revision": serializers.CharField()}),
+        responses=UpgradeJobDetailSerializer)
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):
-        """Be the second person. Not for who made it or changed it last."""
-        return self._act(request, UpgradeJob.EDITABLE, upgrades.why_not_approve,
-                         lambda job: upgrades.approve(job, request.user))
+        """Be the second person. Not for who made it or changed it last.
+        ``revision`` is the one of the upgrade that was looked at."""
+
+        def do(job):
+            if request.data.get("revision") != upgrades.revision(job):
+                raise ValidationError({"detail": "This upgrade or its software image was changed "
+                                                 "after you opened it. Look at it again."})
+            upgrades.approve(job, request.user)
+
+        return self._act(request, (*UpgradeJob.EDITABLE, UpgradeJob.Status.PAUSED),
+                         upgrades.why_not_approve, do)
 
     @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
     @action(detail=True, methods=["post"])
@@ -440,10 +500,11 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
             .order_by(natural("name"), "pk"))
         images = upgrades.images_of(platform_id, version)
         busy = upgrades.busy_devices([d.pk for d in rows], but=job)
+        stack = upgrades.stacked(rows)
         targets = Targets(tenant.pk)
         out = []
         for d in rows:
-            why = upgrades.why_not_device(d, platform_id, version, images, busy)
+            why = upgrades.why_not_device(d, platform_id, version, images, busy, stack)
             goal = targets.of(d)[0]
             out.append({
                 "id": str(d.pk), "name": d.name, "site": d.site.name if d.site else None,

@@ -25,10 +25,13 @@ version yet, not in another job, and has an image that isn't blocked.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from datetime import timedelta
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from . import upgrade_checks as checks
@@ -75,22 +78,54 @@ def images_of(platform_id, version) -> list:
                 .prefetch_related("device_types"))
 
 
-def busy_devices(device_ids, but=None) -> dict:
-    """``{device id: job}`` of the devices in another job that isn't finished."""
+def images_key(platform_id, version) -> str:
+    """What the images of a version are: another key means another file, or the
+    same one for other devices. Not their status: blocking one stops it anyway."""
+    rows = sorted(
+        [str(i.pk), i.file_name, i.size_bytes, i.checksum, i.source_url,
+         sorted(str(t.pk) for t in i.device_types.all())]
+        for i in images_of(platform_id, version))
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+def revision(job) -> str:
+    """What somebody who approves has looked at. Another one: it was changed."""
+    seen = f"{job.updated_at.isoformat()} {images_key(job.platform_id, job.version)}"
+    return hashlib.sha256(seen.encode()).hexdigest()
+
+
+def busy_devices(device_ids, but=None, running=False) -> dict:
+    """``{device id: job}`` of the devices that another job has to do or is
+    busy with. A cancelled job can still be busy. ``running``: only busy ones."""
     from .models import UpgradeDevice, UpgradeJob
 
-    rows = UpgradeDevice.objects.filter(
-        device_id__in=device_ids,
-        status__in=(UpgradeDevice.Status.PENDING, UpgradeDevice.Status.RUNNING),
-    ).exclude(job__status__in=UpgradeJob.FINAL).select_related("job")
+    S = UpgradeDevice.Status
+    q = Q(status=S.RUNNING)
+    if not running:
+        q |= Q(status=S.PENDING) & ~Q(job__status__in=UpgradeJob.FINAL)
+    rows = UpgradeDevice.objects.filter(q, device_id__in=device_ids).select_related("job")
     if but is not None:
         rows = rows.exclude(job_id=but)
     return {r.device_id: r.job for r in rows}
 
 
-def why_not_device(device, platform_id, version, images, busy) -> str:
+def stacked(devices) -> dict:
+    """``{device id: stack name}`` of the members of a stack that aren't its
+    master. A stack is upgraded as one, through its master."""
+    from api.models import VirtualChassis
+    from monitoring.vc_stack import stacks
+
+    ids = {d.virtual_chassis_id for d in devices if d.virtual_chassis_id}
+    if not ids:
+        return {}
+    names = dict(VirtualChassis.objects.filter(pk__in=ids).values_list("pk", "name"))
+    return {m.pk: names[vc] for tenant_id in {d.tenant_id for d in devices}
+            for vc, members in stacks(ids, tenant_id).items() for m in members[1:]}
+
+
+def why_not_device(device, platform_id, version, images, busy, stack) -> str:
     """Why ``device`` can't go to ``version``, or "". ``device`` with its
-    device type; ``busy`` from :func:`busy_devices`."""
+    device type; ``busy`` from :func:`busy_devices`, ``stack`` from :func:`stacked`."""
     from api.software_target import image_for
 
     if (device.platform_id or device.device_type.platform_id) != platform_id:
@@ -99,6 +134,9 @@ def why_not_device(device, platform_id, version, images, busy) -> str:
         return "It already runs this version."
     if device.pk in busy:
         return f"It is in the upgrade {busy[device.pk].name}."
+    if device.pk in stack:
+        return (f"It is a member of the stack {stack[device.pk]}. Choose the master, that "
+                "upgrades the whole stack.")
     return image_for(images, device.device_type)[1] or ("" if images else (
         "There is no software image of this version."))
 
@@ -124,16 +162,22 @@ def batch_of(job, n: int) -> int:
     return 1 + (n - job.first_devices) // max(job.batch_size, 1)
 
 
+def approved(job) -> bool:
+    """Whether a second person approved it, with the images as they are now."""
+    return (job.approved_at is not None
+            and job.approved_images == images_key(job.platform_id, job.version))
+
+
 def needs_approval(job) -> bool:
-    return (job.status in job.EDITABLE and job.approved_at is None
-            and not solo(job.tenant))
+    return (job.status in (*job.EDITABLE, job.Status.PAUSED)
+            and not solo(job.tenant) and not approved(job))
 
 
 def why_not_approve(job, user) -> str:
     """Why ``user`` may not be the second person, or ""."""
     from auth_api import rbac
 
-    if job.status not in job.EDITABLE or job.approved_at is not None:
+    if not needs_approval(job):
         return "This upgrade doesn't wait for approval."
     if not rbac.has_action(user, job.tenant, SLUG, "approve"):
         return "You need the right to approve software upgrades."
@@ -329,6 +373,11 @@ def _why_stop(job) -> str:
 
     if not rbac.has_action(job.started_by, job.tenant, SLUG, "run"):
         return f"{job.started_by.get_username()} may no longer run software upgrades."
+    if not solo(job.tenant) and not approved(job):
+        if job.approved_at is None:
+            return "Somebody else must approve this upgrade first."
+        return ("The software image was changed after the approval. Somebody else must approve "
+                "this upgrade again.")
     return why_not_target(job.target)
 
 
@@ -425,8 +474,8 @@ def _start_batch(job, rows) -> list[tuple]:
         Device.objects.filter(tenant_id=job.tenant_id, pk__in=ids),
         job.started_by, job.tenant, "device", "change").values_list("pk", flat=True))
     images = images_of(job.platform_id, job.version)
-    busy = {pk: other for pk, other in busy_devices(ids, but=job.pk).items()
-            if other.devices.filter(device_id=pk, status="running").exists()}
+    busy = busy_devices(ids, but=job.pk, running=True)
+    stack = stacked(devices.values())
     starts = []
     for row in rows:
         device = devices.get(row.device_id)
@@ -450,7 +499,7 @@ def _start_batch(job, rows) -> list[tuple]:
             row.save()
             continue
         else:
-            why = why_not_device(device, job.platform_id, job.version, images, busy)
+            why = why_not_device(device, job.platform_id, job.version, images, busy, stack)
             if not why and looked:
                 row.device = device
                 row.before, why = checks.snapshot(row)
@@ -467,6 +516,13 @@ def _start_batch(job, rows) -> list[tuple]:
         from api.software_target import image_for
 
         image, _why = image_for(images, device.device_type)
+        context = payload(job, device, image)
+        if found := _code(context):
+            row.status, row.finished_at = "failed", now
+            row.detail = (f"{found} has {{{{ or {{% in it, which Ansible would run as code. "
+                          "Nothing was started.")
+            row.save()
+            continue
         run = DeployRun.objects.create(
             tenant=job.tenant, target=job.target, target_name=job.target.name, event=EVENT,
             device_ids=[str(device.pk)], status="queued", attempt=row.attempt,
@@ -479,8 +535,20 @@ def _start_batch(job, rows) -> list[tuple]:
         row.deploy_run = run
         row.save()
         starts.append((str(run.pk), str(job.target_id), str(device.pk),
-                       {EVENT: payload(job, device, image)}, str(job.started_by_id)))
+                       {EVENT: context}, str(job.started_by_id)))
     return starts
+
+
+def _code(value) -> str:
+    """The first text in a payload that Ansible would take for a template, or
+    "". Variables given with ``-e`` are evaluated, so the name of a device could
+    otherwise run a command on the runner."""
+    if isinstance(value, dict):
+        value = value.values()
+    elif not isinstance(value, (list, tuple)):
+        text = value if isinstance(value, str) else ""
+        return text if any(mark in text for mark in ("{{", "{%", "{#")) else ""
+    return next((found for v in value if (found := _code(v))), "")
 
 
 def payload(job, device, image) -> dict:
@@ -524,17 +592,67 @@ def _dispatch(job, run_id, target_id, device_id, context, user_id) -> None:
 
 
 def send(run_id, target_id, device_id, context, user_id) -> None:
-    """Hand one device to the runner. A run that got its outcome while this
-    waited (it was too late) is not sent anymore."""
+    """Hand one device to the runner. This may have waited in the queue, so a run
+    that got its outcome is not sent anymore, nor one that may not start now."""
     from .dispatch import dispatch_deploy
     from .models import DeployRun
+    from .script_targets import finalise
 
-    if not DeployRun.objects.filter(pk=run_id, status="queued").exists():
+    run = DeployRun.objects.select_related("target").filter(pk=run_id, status="queued").first()
+    if run is None:
+        return
+    if why := _why_not_send(run) or _still_busy(run):
+        finalise(run.pk, "failed", why)
+        on_runs_final([run.pk])
         return
     result = dispatch_deploy(target_id, [device_id], event=EVENT, run_id=run_id,
                              user_id=user_id, pipeline=context)
     if not result["ok"]:
         on_runs_final([run_id])
+
+
+def _why_not_send(run) -> str:
+    from .models import UpgradeDevice
+
+    row = (UpgradeDevice.objects.select_related(
+        "device", "job__tenant", "job__target", "job__maintenance__status", "job__started_by",
+        "job__platform").filter(deploy_run=run).first())
+    if row is None or row.device is None:
+        return "The device was deleted."
+    if row.job.status == row.job.Status.CANCELLED:
+        return "The upgrade was cancelled before this device was sent to the runner."
+    may, never = window(row.job)
+    if why := _why_stop(row.job) or never:
+        return why
+    return "" if may else "The maintenance ended before this device was sent to the runner."
+
+
+def _still_busy(run) -> str:
+    """Whether the runner still works on the device from an earlier try that
+    took too long. Two installs at once can break it."""
+    from .models import DeployRun
+
+    # The last one that got to a runner: a try that was held back here has neither.
+    old = (DeployRun.objects.select_related("target", "script_run").filter(
+        ~Q(external_id="") | Q(script_run__isnull=False),
+        tenant_id=run.tenant_id, event=EVENT, device_ids__contains=run.device_ids)
+        .exclude(pk=run.pk).order_by("-created_at").first())
+    if old is None or old.status != "failed":
+        return ""
+    if old.script_run is not None and old.script_run.active:
+        return "The script of the last try is still busy with this device."
+    if old.target is None or old.target.kind != "awx" or not old.external_id:
+        return ""
+    try:
+        code, job = _awx_job(old.target, old.external_id)
+    except Exception:  # noqa: BLE001 - not known is not safe
+        code, job = 0, None
+    if code == 404 or (job and job.get("status") in (AWX_OK, *AWX_BAD)):
+        return ""
+    if job:
+        return f"AWX job {old.external_id} of the last try is still busy with this device."
+    return (f"AWX didn't say whether job {old.external_id} of the last try is still busy with "
+            "this device.")
 
 
 def enqueue_advance(job_id, tenant_id) -> None:
@@ -570,8 +688,13 @@ def on_runs_final(deploy_run_ids) -> None:
 
 def approve(job, user) -> None:
     job.approved_by, job.approved_at = user, timezone.now()
-    job.status = job.Status.READY
-    job.save(update_fields=["approved_by", "approved_at", "status", "updated_at"])
+    job.approved_images = images_key(job.platform_id, job.version)
+    if job.status == job.Status.PAUSED:
+        job.detail = "It is approved again. Continue to go on."
+    else:
+        job.status = job.Status.READY
+    job.save(update_fields=["approved_by", "approved_at", "approved_images", "status", "detail",
+                            "updated_at"])
 
 
 def start(job, user) -> None:
@@ -630,10 +753,30 @@ def cancel(job) -> None:
 # ── every minute ─────────────────────────────────────────────────────────────
 
 
-def poll_awx() -> int:
-    """Ask AWX how the jobs went that upgrades wait for."""
+def _awx_job(target, number) -> tuple[int, dict | None]:
+    """The HTTP status and what AWX says of a job. Raises when it isn't reachable."""
     from core.ssrf import safe_get
 
+    resp = safe_get(
+        f"{target.base_url.rstrip('/')}/api/v2/jobs/{number}/",
+        headers={"Authorization": f"Bearer {target.token or ''}"}, timeout=10,
+        verify=target.ssl_verify)
+    job = resp.json() if resp.status_code == 200 else None
+    return resp.status_code, job if isinstance(job, dict) else None
+
+
+def _say(target_id, text) -> None:
+    """Tell at the devices that wait for this AWX that it doesn't answer; "" when
+    it does again."""
+    from .models import UpgradeDevice
+
+    UpgradeDevice.objects.filter(
+        status="running", phase="install", deploy_run__target_id=target_id,
+        deploy_run__status="launched").exclude(detail=text).update(detail=text)
+
+
+def poll_awx() -> int:
+    """Ask AWX how the jobs went that upgrades wait for."""
     from .models import DeployRun
     from .script_targets import finalise
 
@@ -641,25 +784,24 @@ def poll_awx() -> int:
         status="launched", wait_for_result=True, target__kind="awx", target__enabled=True,
         tenant__is_active=True,
     ).exclude(external_id="").select_related("target").order_by("target_id", "created_at")
-    down, closed = set(), []
+    down, answered, closed = set(), set(), []
     for run in runs[:POLL_LIMIT]:
         t = run.target
         if t.pk in down:
             continue
         try:
-            resp = safe_get(
-                f"{t.base_url.rstrip('/')}/api/v2/jobs/{run.external_id}/",
-                headers={"Authorization": f"Bearer {t.token or ''}"}, timeout=10,
-                verify=t.ssl_verify)
-            job = resp.json() if resp.status_code == 200 else None
+            code, job = _awx_job(t, run.external_id)
         except Exception as exc:  # noqa: BLE001 - not reachable: ask again next time
             logger.warning("AWX %s did not answer: %s", t.name, exc)
             down.add(t.pk)
+            _say(t.pk, "AWX doesn't answer. Danbyte asks again every minute.")
             continue
-        if resp.status_code == 404:
+        if code == 404:
             outcome, detail = "failed", f"AWX no longer has job {run.external_id}."
-        elif not isinstance(job, dict):
+        elif job is None:
             down.add(t.pk)
+            _say(t.pk, f"AWX doesn't show how the job goes ({code}). Danbyte asks again every "
+                       "minute.")
             continue
         elif job.get("status") == AWX_OK:
             outcome, detail = "succeeded", f"AWX job {run.external_id} succeeded."
@@ -669,6 +811,9 @@ def poll_awx() -> int:
             if why := str(job.get("job_explanation") or "").strip():
                 detail += f" {why}"
         else:
+            if t.pk not in answered:
+                answered.add(t.pk)
+                _say(t.pk, "")
             continue
         if finalise(run.pk, outcome, detail):
             closed.append(run.pk)
@@ -691,8 +836,6 @@ def tick(now=None) -> None:
         event=EVENT, status="queued", result_deadline__lt=now
     ).values_list("pk", flat=True):
         finalise(pk, "failed", "It was never sent to the runner. Is a worker running?")
-    from django.db.models import Q
-
     due = UpgradeJob.objects.filter(
         Q(status__in=UpgradeJob.ACTIVE) | Q(devices__status="running"))
     for job_id in list(due.values_list("pk", flat=True).distinct()):

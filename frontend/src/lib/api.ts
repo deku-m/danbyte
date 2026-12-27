@@ -14785,6 +14785,15 @@ export interface UpgradeJobDetail extends UpgradeJob {
   devices: UpgradeDevice[]
   /** Devices in it that the caller can't see. */
   hidden_devices: number
+  /** The images of its version, as far as the caller may see them. */
+  images: {
+    id: string
+    file_name: string
+    checksum: string
+    source_url: string
+  }[]
+  /** Goes back with an approval: that this is what was looked at. */
+  revision: string
   needs_approval: boolean
   /** Why the caller can't approve or run it; "" when they can. */
   why_not_approve: string

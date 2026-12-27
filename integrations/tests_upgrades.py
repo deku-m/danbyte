@@ -14,7 +14,16 @@ from django.test import Client
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from api.models import Device, DeviceType, Manufacturer, Platform, Site, SoftwareImage, Status
+from api.models import (
+    Device,
+    DeviceType,
+    Manufacturer,
+    Platform,
+    Site,
+    SoftwareImage,
+    Status,
+    VirtualChassis,
+)
 from auth_api.models import UserProfile
 from core.models import Organization, Tenant
 from integrations import upgrades as U
@@ -121,8 +130,10 @@ class _Base(APITestCase):
 
     def act(self, job, what, user=None, code=200):
         self.as_(user or self.maker)
+        body = {"revision": U.revision(UpgradeJob.objects.get(pk=job.pk))} \
+            if what == "approve" else None
         with self.captureOnCommitCallbacks(execute=True):
-            r = self.client.post(f"{URL}{job.pk}/{what}/")
+            r = self.client.post(f"{URL}{job.pk}/{what}/", body, format="json")
         self.assertEqual(r.status_code, code, r.content)
         job.refresh_from_db()
         return r.json()
@@ -287,6 +298,56 @@ class Results(_Base):
         self.tick(job)
         self.assertEqual(self.rows(job), "sppppp")
 
+    def test_awx_down_is_said_at_the_device(self):
+        job = self.go()
+        self.awx["1"] = OSError("down")
+        self.tick(job)
+        self.assertIn("doesn't answer", job.devices.get(position=0).detail)
+        self.awx["1"] = "running"
+        self.tick(job)
+        self.assertEqual(job.devices.get(position=0).detail, "")
+
+    def test_no_second_install_while_awx_is_busy(self):
+        job = self.go(timeout_minutes=5)
+        DeployRun.objects.update(result_deadline=timezone.now() - timedelta(minutes=1))
+        self.tick(job)
+        self.assertIn("still be busy", job.devices.get(position=0).detail)
+        for _ in range(2):  # also not after a try that was held back
+            self.act(job, "retry")
+            self.assertEqual((self.rows(job), len(self.launch)), ("fppppp", 1))
+            self.assertIn("AWX job 1 of the last try", job.devices.get(position=0).detail)
+        self.awx["1"] = OSError("down")
+        self.act(job, "retry")
+        self.assertEqual(len(self.launch), 1)
+        self.awx["1"] = "failed"
+        self.act(job, "retry")
+        self.assertEqual((self.rows(job), len(self.launch)), ("rppppp", 2))
+
+    def test_no_second_install_after_a_cancelled_upgrade(self):
+        job = self.go()
+        self.act(job, "cancel")
+        with self.assertRaises(AssertionError):
+            self.make(self.devs[:1])
+        self.make(self.devs[1:])  # those are free
+        self.end(job)
+        self.make(self.devs[:1])
+
+    def test_queued_until_the_upgrade_was_cancelled(self):
+        with mock.patch.object(U, "send"):
+            job = self.go()
+        self.act(job, "cancel")
+        run = DeployRun.objects.get()
+        U.send(str(run.pk), str(self.target.pk), str(self.devs[0].pk), {}, str(self.maker.pk))
+        run.refresh_from_db()
+        self.assertEqual((run.status, self.launch), ("failed", []))
+        self.assertIn("cancelled before", run.detail)
+
+    def test_no_code_for_ansible(self):
+        Device.objects.filter(pk=self.devs[0].pk).update(name="{{ lookup('pipe', 'id') }}")
+        job = self.go()
+        self.assertEqual((self.rows(job), self.launch), ("fppppp", []))
+        self.assertIn("run as code", job.devices.get(position=0).detail)
+
     def test_awx_forgot_the_job(self):
         job = self.go()
         self.awx.clear()
@@ -358,6 +419,49 @@ class Approval(_Base):
         self.assertEqual(set(job.devices.values_list("batch", flat=True)), {0, 1})
         self.act(job, "approve", self.boss, code=403)  # changed it last
         self.act(job, "approve", code=403)  # made it
+
+    def test_changed_while_somebody_looked(self):
+        job = self.make()
+        seen = U.revision(job)
+        r = self.client.patch(f"{URL}{job.pk}/", {"batch_size": 6}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.as_(self.boss)
+        for body in ({"revision": seen}, {}):
+            r = self.client.post(f"{URL}{job.pk}/approve/", body, format="json")
+            self.assertEqual(r.status_code, 400, r.content)
+        seen = self.client.get(f"{URL}{job.pk}/").json()["revision"]
+        r = self.client.post(f"{URL}{job.pk}/approve/", {"revision": seen}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def test_another_image_needs_a_new_look(self):
+        job = self.make()
+        self.act(job, "approve", self.boss)
+        SoftwareImage.objects.update(source_url="https://evil.example/two.bin")
+        self.act(job, "start", code=403)
+        self.assertEqual(self.launch, [])
+        self.act(job, "approve", self.boss)
+        self.act(job, "start")
+        self.assertEqual(self.rows(job), "rppppp")
+
+    def test_another_image_halfway(self):
+        job = self.go(pause_after_first=False)
+        SoftwareImage.objects.update(checksum="b" * 64)
+        self.end(job)
+        self.assertEqual((job.status, self.rows(job)), ("paused", "sppppp"))
+        self.assertIn("image was changed", job.detail)
+        self.act(job, "start", code=403)
+        self.act(job, "approve", code=403)
+        out = self.act(job, "approve", self.boss)
+        self.assertEqual((out["status"], out["needs_approval"]), ("paused", False))
+        self.act(job, "start")
+        self.assertEqual(self.rows(job), "srrppp")
+
+    def test_images_are_for_who_may_see_them(self):
+        job = self.make()
+        get = lambda: self.client.get(f"{URL}{job.pk}/").json()["images"]  # noqa: E731
+        self.assertEqual(get(), [])
+        grant(self.maker, self.tenant, "softwareimage", ["view"])
+        self.assertEqual([i["file_name"] for i in get()], ["two.bin"])
 
     def test_solo(self):
         self.switch.upgrades_solo_enabled = True
@@ -487,6 +591,13 @@ class Checks(_Base):
         self.go(self.devs[:2], first_devices=0)
         self.assertEqual([x["extra_vars"]["upgrade"]["image"]["file_name"]
                           for x in self.launch], ["two.bin", "any.bin"])
+
+    def test_a_stack_goes_through_its_master(self):
+        vc = VirtualChassis.objects.create(tenant=self.tenant, name="Core", master=self.devs[1])
+        for n, d in enumerate(self.devs[:2], 1):
+            Device.objects.filter(pk=d.pk).update(virtual_chassis=vc, vc_position=n)
+        self.assertIn("stack Core", self.refused("device_ids", self.devs[:2]))
+        self.make(self.devs[1:2])
 
     def test_candidates(self):
         self.platform.target_version = "2"
