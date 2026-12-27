@@ -85,10 +85,22 @@ Each mail to somebody on call has an **Acknowledge** button. It opens a page wit
 Nothing is acknowledged until you press the button there. The link is personal: the alert says who acknowledged it. It works for 30 days,
 and stops working when the account of that person is deactivated or loses access to the tenant. It needs the [address of Danbyte](../features/email.md#address-of-danbyte).
 
+### History of an alert {#history}
+
+Press **History** beside an alert under **Monitoring → Alerts** to see who was emailed about it, when and why, and who acknowledged it.
+Names of people on call are shown to users who may view on-call teams. Alerts that were sent before this version have no history.
+
 ### Good to know
 
 A contact whose account was deactivated gets no mail. Pick another fallback contact when that happens to yours. A team that a channel mails
 can't be deleted: take it off the channel first.
+
+## Emails about your shifts {#shift-emails}
+
+A user of Danbyte gets an email the day before their shift, when it begins and when it is over. The email at the beginning lists the open
+alerts of the team, with a link to acknowledge them. Nights and weekends outside the on-call hours of a team don't cut a shift in parts.
+
+Choose which of them you get under **Preferences → Profile → On-call emails**. Contacts without an account don't get these emails, only alerts.
 
 ## The badge {#the-badge}
 

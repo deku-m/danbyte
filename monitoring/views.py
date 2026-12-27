@@ -39,6 +39,7 @@ from api.views import _get_active_tenant
 from auth_api import rbac, working_site
 from core.secret_routes import decides_outpost
 from core.stored_secret import require_again
+from oncall import history as oncall_history
 
 from django.db.models import BooleanField, Count, F, Func, Q
 from django.db.models.functions import Coalesce
@@ -2237,6 +2238,24 @@ def alert_ack_view(request, alert_id):
         note=(request.data or {}).get("note", ""),
     )
     return Response(AlertSerializer(alert).data)
+
+
+@extend_schema(
+    summary="What was done about an alert: who was mailed, when and why",
+    tags=["monitoring"],
+    responses=inline_serializer("AlertHistory", {"events": oncall_history.EVENTS}),
+)
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def alert_history_view(request, alert_id):
+    tenant = _get_active_tenant(request)
+    if tenant is None:
+        return Response({"detail": "No active tenant."}, status=403)
+    alert = _alert_base(request, tenant).select_related("tenant", "acknowledged_by").filter(
+        id=alert_id).first()
+    if alert is None:
+        return Response({"detail": "Not found."}, status=404)
+    return Response({"events": oncall_history.history(alert, request.user)})
 
 
 @extend_schema(

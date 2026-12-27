@@ -49,6 +49,7 @@ day, which is close to the exact value but not equal.
 | Call | What it does |
 |---|---|
 | `GET /api/monitoring/alerts/` | `ip`, `device`, `template`, `since`, `until`, `root_cause`, and `explained` as `include` (default), `exclude` or `only` |
+| `GET /api/monitoring/alerts/<id>/history/` | Who was mailed about it, when and why, and who acknowledged it. Names of a team only with *view* on on-call teams |
 | `GET /api/monitoring/root-causes/` | `status` is `open`, `resolved` or `all` |
 | `GET /api/monitoring/root-causes/<id>/` | One, with the alerts it explains |
 | `POST /api/monitoring/root-causes/<id>/ack/` | Acknowledges it. `?action=unack` takes it back |

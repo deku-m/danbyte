@@ -75,8 +75,10 @@ def run_alert_maintenance(now=None) -> dict:
         log.exception("advancing recurring maintenance windows failed")
     try:
         from oncall.alerting import pass_on, send_waiting
+        from oncall.shifts import send_shift_mails
 
         send_waiting(now)
+        send_shift_mails(now)
         pass_on(now)
     except Exception:  # noqa: BLE001 - never sinks the rest of the sweep
         log.exception("mailing the alerts of on-call teams failed")

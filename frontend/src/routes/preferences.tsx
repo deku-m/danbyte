@@ -81,6 +81,7 @@ function PreferencesPage() {
                   <PictureCard />
                   <WorkingHoursCard />
                   <TaskEmailsCard />
+                  <OnCallEmailsCard />
                 </SettingsGrid>
               ),
             },
@@ -492,6 +493,37 @@ function TaskEmailsCard() {
         hint="To or from a site you look after, also when late"
         checked={on("notify_deliveries")}
         onChange={(v) => d.set("notify_deliveries", v)}
+      />
+    </SettingsCard>
+  )
+}
+
+/** Which emails somebody gets about their own on-call shifts. */
+function OnCallEmailsCard() {
+  const d = usePrefDraft()
+  const on = (key: string) => d.get(key) !== false
+  return (
+    <SettingsCard
+      title="On-call emails"
+      onSave={d.save}
+      dirty={d.dirty}
+      saving={d.saving}
+    >
+      <FormCheckbox
+        label="The day before my shift"
+        checked={on("notify_oncall_before")}
+        onChange={(v) => d.set("notify_oncall_before", v)}
+      />
+      <FormCheckbox
+        label="When my shift begins"
+        hint="With the alerts that are open"
+        checked={on("notify_oncall_start")}
+        onChange={(v) => d.set("notify_oncall_start", v)}
+      />
+      <FormCheckbox
+        label="When my shift is over"
+        checked={on("notify_oncall_end")}
+        onChange={(v) => d.set("notify_oncall_end", v)}
       />
     </SettingsCard>
   )

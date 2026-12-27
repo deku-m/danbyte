@@ -208,7 +208,8 @@ class OnCallTurn(models.Model):
 
 class OnCallNotice(models.Model):
     """An alert that a channel mailed to somebody because of a team, or one
-    that waits for the team's hours (``waiting``, without a person yet)."""
+    that waits for the team's hours (``waiting``, without a person yet). Without
+    a team it went to the addresses of the channel: ``listed`` says how many."""
 
     class Reason(models.TextChoices):
         ON = "on", "On call"
@@ -219,6 +220,8 @@ class OnCallNotice(models.Model):
         TOLD = "told", "Was told before"
         SECOND = "second", "Nobody acknowledged it"
         LAST = "last", "Nobody acknowledged it, fallback"
+        START = "start", "Shift began"
+        LISTED = "listed", "Address of the channel"
 
     alert = models.ForeignKey(
         "monitoring.Alert", on_delete=models.CASCADE, related_name="oncall_notices"
@@ -226,7 +229,9 @@ class OnCallNotice(models.Model):
     channel = models.ForeignKey(
         "monitoring.NotificationChannel", on_delete=models.CASCADE, related_name="oncall_notices"
     )
-    team = models.ForeignKey(OnCallTeam, on_delete=models.CASCADE, related_name="notices")
+    team = models.ForeignKey(
+        OnCallTeam, on_delete=models.CASCADE, related_name="notices", null=True, blank=True
+    )
     contact = models.ForeignKey(
         Contact, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
     )
@@ -234,6 +239,7 @@ class OnCallNotice(models.Model):
     event = models.CharField(max_length=16, blank=True, default="")
     reason = models.CharField(max_length=8, choices=Reason.choices, blank=True, default="")
     waiting = models.BooleanField(default=False)
+    listed = models.PositiveSmallIntegerField(default=0)
     #: The same for all that went in one mail: its link to acknowledge.
     mail = models.UUIDField(null=True, blank=True, db_index=True)
     at = models.DateTimeField()
@@ -251,3 +257,29 @@ class OnCallNotice(models.Model):
 
     def __str__(self) -> str:
         return f"{self.alert_id} to {self.address or 'nobody yet'}"
+
+
+class OnCallShiftMail(models.Model):
+    """That somebody was mailed about a shift, so that it happens once."""
+
+    class Kind(models.TextChoices):
+        BEFORE = "before", "The day before"
+        START = "start", "It began"
+        END = "end", "It is over"
+
+    team = models.ForeignKey(OnCallTeam, on_delete=models.CASCADE, related_name="shift_mails")
+    contact = models.ForeignKey(Contact, on_delete=models.CASCADE, related_name="+")
+    kind = models.CharField(max_length=8, choices=Kind.choices)
+    #: The beginning of the shift, or its end.
+    shift_at = models.DateTimeField()
+
+    class Meta:
+        verbose_name = "on-call shift mail"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["team", "contact", "kind", "shift_at"], name="uniq_oncallshiftmail"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.kind} {self.shift_at} to {self.contact_id}"

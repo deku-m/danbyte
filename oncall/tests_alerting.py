@@ -83,7 +83,7 @@ class WhoTests(_Alerting):
         self.assertIn("you are on call for Network", said["ann@example.com"])
         self.assertIn("On-call mail", said["ann@example.com"])
         self.assertNotIn("on call for", said["list@example.com"])
-        row = OnCallNotice.objects.get()
+        row = OnCallNotice.objects.get(team__isnull=False)
         self.assertEqual((row.contact, row.reason, row.event), (self.ann, "on", "firing"))
 
     def test_one_mail_for_somebody_who_is_also_listed(self):
@@ -155,7 +155,7 @@ class WhoTests(_Alerting):
         alerts = [self._alert(), self._alert()]
         notify.notify_alert_group(self.tenant.pk, alerts, "firing")
         self.assertEqual(self._got(), ["ann@example.com", "list@example.com"])
-        self.assertEqual(OnCallNotice.objects.count(), 2)
+        self.assertEqual(OnCallNotice.objects.filter(team__isnull=False).count(), 2)
 
     def test_other_messages_and_the_test(self):
         notify.notify_event(self.tenant.pk, "Nearly full", "10.0.0.0/24", {})
@@ -238,7 +238,7 @@ class OffHoursTests(_Alerting):
         self.channel.oncall_teams.clear()
         run_alert_maintenance()
         self.assertEqual(self._got(), [])
-        self.assertFalse(OnCallNotice.objects.exists())
+        self.assertFalse(OnCallNotice.objects.filter(team__isnull=False).exists())
 
     def test_no_alert_goes_to_who_is_next(self):
         self._off("wait")

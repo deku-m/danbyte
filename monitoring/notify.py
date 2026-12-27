@@ -353,8 +353,8 @@ def mail_channel(channel, about, *, alerts=(), event: str = "", fail_silently: b
             errors.append(exc)
             return False
 
-    if listed:
-        send(channel_mail(channel, about), listed)
+    if listed and send(channel_mail(channel, about), listed) and alerts:
+        alerting.listed(channel, listed, alerts, event)
     for person in on_call:
         link = acknowledge.path(person) if alerts and event != "resolved" else ""
         if send(channel_mail(channel, about, person.why, link), [person.address]) and alerts:
@@ -372,7 +372,7 @@ def _where(ip) -> tuple[str, str]:
     return getattr(device, "name", "") or "", getattr(site, "name", "") or ""
 
 
-def _at(ip) -> str:
+def where_is(ip) -> str:
     """"kbh-srv1 at Copenhagen", for a subject; "" when neither is known."""
     device, site = _where(ip)
     return f"{device} at {site}" if device and site else device or site
@@ -384,7 +384,7 @@ def _changes_subject(rows: list) -> str:
     if len(rows) == 1:
         t = rows[0]
         bits = [str(getattr(t.target_ip, "ip_address", "")),
-                t.template.name if t.template_id else t.kind, _at(t.target_ip)]
+                t.template.name if t.template_id else t.kind, where_is(t.target_ip)]
         return f"{t.to_status.capitalize()}: {', '.join(b for b in bits if b)}"
     n = Counter(t.to_status for t in rows)
     order = ["down", "stale", "degraded", "up"]
@@ -1127,7 +1127,7 @@ def build_email_connection(dep):
     )
 
 
-def _severity_kind(severity: str) -> str:
+def severity_kind(severity: str) -> str:
     return {"critical": "critical", "warning": "warning"}.get(severity, "info")
 
 
@@ -1146,7 +1146,7 @@ def _alert_facts(alert, ip: str) -> list[tuple]:
     return [
         ("Target", f"{ip} ({dns})" if dns else ip), ("Device", device), ("Site", site),
         ("Check", _check(alert)),
-        ("Severity", alert.severity, _severity_kind(alert.severity)),
+        ("Severity", alert.severity, severity_kind(alert.severity)),
         ("Status", alert.check_status, alert.check_status),
         ("Since", lambda c: c.at(alert.opened_at)),
         ("Certificate", detail.get("subject_cn")),
@@ -1202,7 +1202,7 @@ def alert_about(alert, event: str, ip: str) -> About:
     """The mail for one alert. The subject keeps the words and the order of the
     other transports, as filters and ticket systems read them, and ends with
     the device and its site."""
-    at = _at(getattr(alert, "target_ip", None))
+    at = where_is(getattr(alert, "target_ip", None))
     pk = getattr(alert, "target_ip_id", None)
     return About(
         subject=_alert_summary(alert, event, ip) + (f", {at}" if at else ""),
@@ -1222,8 +1222,8 @@ def alert_group_about(alerts: list, event: str) -> About:
     worst = max((a.severity for a in alerts), key=lambda s: _SEV_RANK.get(s, 0))
     verb = {"resolved": "resolved", "reminder": "still firing",
             "escalated": "escalated"}.get(event, "firing")
-    rows = [[a.where, _at(a.target_ip),
-             (a.severity, _severity_kind(a.severity)),
+    rows = [[a.where, where_is(a.target_ip),
+             (a.severity, severity_kind(a.severity)),
              _alert_specific(a) or f"{a.kind} {a.check_status}"] for a in alerts]
     named = any(r[1] for r in rows)
     if not named:

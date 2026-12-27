@@ -336,6 +336,8 @@ class Off:
 #: The switches everybody has for their own mails.
 OWN_MAILS = Off("/preferences#task-emails", "Choose which emails you get",
                 "Preferences, Task emails")
+ON_CALL_MAILS = Off("/preferences#on-call-emails", "Choose which emails you get",
+                    "Preferences, On-call emails")
 
 
 @dataclass(frozen=True)

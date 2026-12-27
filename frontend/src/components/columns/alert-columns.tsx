@@ -19,6 +19,7 @@ import { apiErrorToast } from "@/lib/api-toast"
 import { SortHeader } from "@/components/data-table"
 import { timeAgoColumn } from "@/components/cells/time-ago"
 import { actionsColumn } from "@/components/columns/actions-column"
+import { AlertHistoryButton } from "@/components/monitoring/alert-history"
 import { CheckStatusBadge } from "@/components/monitoring/status-badge"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -301,12 +302,17 @@ export function buildAlertColumns(
         },
       },
     ],
-    // Ack / unack is the only row action alerts have - it rides the shared
-    // actions column's `extra` slot instead of a bespoke cell.
+    // Ack / unack and the history are the row actions alerts have - they ride
+    // the shared actions column's `extra` slot instead of a bespoke cell.
     [
       null,
       actionsColumn<MonitoringAlert>({
-        extra: (a) => (a.status === "firing" ? <AlertAckButton a={a} /> : null),
+        extra: (a) => (
+          <>
+            {a.status === "firing" && <AlertAckButton a={a} />}
+            <AlertHistoryButton a={a} />
+          </>
+        ),
       }),
     ],
   ]

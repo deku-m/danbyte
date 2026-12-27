@@ -2158,7 +2158,13 @@
       "label": "Security problems",
       "description": "Known security problems of the version you run",
       "page": "updates",
-      "keywords": ["security update", "vulnerability", "advisory", "cve", "ghsa"],
+      "keywords": [
+        "security update",
+        "vulnerability",
+        "advisory",
+        "cve",
+        "ghsa"
+      ],
       "scopes": ["deployment"],
       "docs": "getting-started/upgrading/#security-problems"
     },
@@ -2440,6 +2446,21 @@
       ],
       "scopes": ["user"],
       "docs": "features/planning/boards/#personal-emails-the-bell-mentions"
+    },
+    {
+      "key": "prefs.on-call-emails",
+      "label": "On-call emails",
+      "description": "Which emails you get about your on-call shifts",
+      "page": "preferences",
+      "tab": "profile",
+      "keywords": ["email", "on-call", "shift", "reminder"],
+      "fields": [
+        "The day before my shift",
+        "When my shift begins",
+        "When my shift is over"
+      ],
+      "scopes": ["user"],
+      "docs": "monitoring/on-call/#shift-emails"
     },
     {
       "key": "prefs.sidebar",

@@ -42,6 +42,7 @@ _WHY = {
     Reason.NO_EMAIL: "the person on call for {} can't be mailed and you are its fallback",
     Reason.TOLD: "you were mailed about this alert for {}",
     Reason.SECOND: "nobody acknowledged this alert in time and you are next for {}",
+    Reason.START: "your shift for {} began",
     Reason.LAST: "nobody acknowledged this alert in time and you are the fallback of {}",
 }
 
@@ -151,6 +152,16 @@ def sent(channel, person: Person, alerts, event: str) -> None:
     ])
 
 
+def listed(channel, addresses, alerts, event: str) -> None:
+    """Keep that the alerts went to the addresses of the channel itself."""
+    now = timezone.now()
+    OnCallNotice.objects.bulk_create([
+        OnCallNotice(alert=a, channel=channel, reason=Reason.LISTED, event=event,
+                     listed=len(addresses), at=now)
+        for a in alerts
+    ])
+
+
 def wait(channel, teams, alerts) -> None:
     """Keep the alerts for when the hours of these teams begin."""
     now = timezone.now()
@@ -198,10 +209,11 @@ def _mail_alerts(channel, person: Person, alerts, event: str, note: str = "") ->
     return True
 
 
-def _mails(channel) -> bool:
+def mails(tenant_id) -> bool:
+    """Whether this tenant sends mail at all."""
     from core.effective_settings import effective_email
 
-    return effective_email(channel.tenant_id).email_enabled
+    return effective_email(tenant_id).email_enabled
 
 
 _ALERT = ("alert__target_ip", "alert__template", "alert__watched_endpoint")
@@ -210,7 +222,7 @@ _ALERT = ("alert__target_ip", "alert__template", "alert__watched_endpoint")
 def _send_waiting(channel, now) -> int:
     from monitoring.notify import active_silence
 
-    if not _mails(channel):
+    if not mails(channel.tenant_id):
         return 0
     n = 0
     with transaction.atomic():
@@ -266,7 +278,7 @@ def pass_on(now=None) -> int:
 def _pass_on(channel, now) -> int:
     from monitoring.notify import active_silence
 
-    if not _mails(channel):
+    if not mails(channel.tenant_id):
         return 0
     n = 0
     with transaction.atomic():

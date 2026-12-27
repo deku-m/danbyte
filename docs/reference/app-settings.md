@@ -1641,6 +1641,21 @@ Which emails you get about tasks.
 
 More: [Personal emails, the bell & @mentions](../features/planning/boards.md#personal-emails-the-bell-mentions).
 
+### On-call emails {#prefs-on-call-emails}
+
+**Preferences → Profile → On-call emails**  
+Level: you. Who: every user.
+
+Which emails you get about your own [on-call](../monitoring/on-call.md) shifts.
+
+| Setting | What it does | Default |
+|---|---|---|
+| **The day before my shift** |  | On |
+| **When my shift begins** | With the alerts that are open. | On |
+| **When my shift is over** |  | On |
+
+More: [Emails about your shifts](../monitoring/on-call.md#shift-emails).
+
 ### Navigation {#prefs-navigation}
 
 **Preferences → Menu → Navigation**  

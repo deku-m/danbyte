@@ -339,6 +339,23 @@ def _alert_mail(event="firing", **kw):
     return build
 
 
+def _shift(kind):
+    def build():
+        from oncall.alerting import Person
+        from oncall.shifts import Turn, shift_mail
+
+        now = timezone.now()
+        start = {"before": now + timedelta(days=1), "start": now,
+                 "end": now - timedelta(days=7)}[kind]
+        turn = Turn(start, start + timedelta(days=7), "anna", alerts=3)
+        alerts = [] if kind == "before" else [_alert(acknowledged_at=None, **_named("HTTPS"))]
+        return shift_mail(
+            kind, SimpleNamespace(name="Network", tenant=None), turn,
+            Turn(turn.end, turn.end + timedelta(days=7), "tom"), {"tom": "Tom Berg"}, alerts,
+            Person("anna@example.net", SimpleNamespace(user=None)))
+    return build
+
+
 def _alert_group():
     from monitoring.notify import alert_group_about
 
@@ -648,6 +665,9 @@ SAMPLES = [
     Sample("alert_resolved", "Alert resolved", _MO,
            _alert_mail("resolved", kind="http", check_status="up")),
     Sample("alert_group", "Grouped alerts", _MO, _alert_group),
+    Sample("shift_before", "On-call shift tomorrow", _MO, _shift("before")),
+    Sample("shift_start", "On-call shift begins", _MO, _shift("start")),
+    Sample("shift_end", "On-call shift is over", _MO, _shift("end")),
     Sample("root_cause", "Root cause", _MO, _root_cause),
     Sample("status_change", "Status changes", _MO, _status_change),
     Sample("status_digest", "Status changes, collected", _MO, _status_digest),

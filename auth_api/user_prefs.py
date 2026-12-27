@@ -104,6 +104,11 @@ DEFAULTS: dict[str, Any] = {
                                    # after, not for who looks after all of them.
     "notify_deliveries":    True,  # Deliveries to your sites, and the ones you sent.
 
+    # ─── Emails about your on-call shifts (oncall.shifts) ────────────────
+    "notify_oncall_before": True,  # The day before.
+    "notify_oncall_start":  True,  # When it begins, with the open alerts.
+    "notify_oncall_end":    True,  # When it is over.
+
     # ─── IPAM defaults (set by admin, used as initial values on create) ──
     "default_ip_status_id": None,   # Status.id or None - picks tenant's is_default
     "default_ip_role_id":   None,   # IPRole.id or None - no role on create
