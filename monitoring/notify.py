@@ -239,11 +239,12 @@ def _send_webhook(channel, events: list[dict]) -> None:
 
 
 def resolve_recipients(channel) -> list[str]:
-    """Every email address a channel delivers to: its free-text
+    """The addresses a channel always delivers to: its free-text
     ``config.recipients`` plus each subscription - a subscribed user's email, and
     every member email of a subscribed group. Deduped, blanks dropped, order
     stable (config first). Subscriptions only add *people*, so this is meaningful
-    for email channels; other transports ignore it.
+    for email channels; other transports ignore it. Whoever is on call comes on
+    top of these, in :func:`mail_channel`.
     """
     seen: set[str] = set()
     out: list[str] = []
@@ -287,16 +288,22 @@ class About:
     kicker: str = "Monitoring"
 
 
-def channel_foot(channel) -> dict:
+def channel_foot(channel, why: str = "") -> dict:
+    """``why``: for somebody who gets it as they are on call. That is no
+    subscription, so there is none to turn off."""
     from core import email as ek
 
+    if why:
+        return {"why": f"{why} It comes from the notification channel {channel.name}.",
+                "off": ek.Off("/on-call", "See who is on call", "Monitoring, On-call")}
     return {"why": f"This address is on the notification channel {channel.name}.",
             "off": ek.Off("/notifications?tab=subscriptions", "Turn yours off",
                           "Notifications, Subscriptions")}
 
 
-def channel_mail(channel, about: About):
-    """The mail for a channel's addresses, everybody the same."""
+def channel_mail(channel, about: About, why: str = ""):
+    """The mail for a channel's addresses, everybody the same but for the
+    person on call (``why``)."""
     from auth_api.user_prefs import Clock
     from core import email as ek
 
@@ -309,7 +316,46 @@ def channel_mail(channel, about: About):
         about.subject, said(about.lead),
         ek.facts([(r[0], said(r[1]), *r[2:]) for r in about.facts]),
         *(said(p) for p in about.parts), path=about.path, action=about.action,
-        kicker=about.kicker, title=about.title, **channel_foot(channel))
+        kicker=about.kicker, title=about.title, **channel_foot(channel, why))
+
+
+def mail_channel(channel, about, *, alerts=(), event: str = "", fail_silently: bool = True,
+                 **how) -> bool:
+    """Mail ``about`` (an :class:`About`, or a function that makes one) to the
+    channel's addresses, and to whoever is on call for its teams, each with
+    why they get it. ``alerts`` and ``event``: what it is about, so that the
+    end of an alert reaches everybody who heard of it. True when there was
+    somebody to mail. With ``fail_silently=False`` everybody is tried before
+    the first error is raised."""
+    from core import email as ek
+    from oncall import alerting
+
+    on_call, waiting = alerting.people(channel, alerts, event)
+    theirs = {p.address.lower() for p in on_call}
+    listed = [a for a in resolve_recipients(channel) if a.lower() not in theirs]
+    if waiting:
+        alerting.wait(channel, waiting, alerts)
+    if not listed and not on_call:
+        return False
+    about = about() if callable(about) else about
+    how = {"tenant": channel.tenant_id, "fail_silently": fail_silently, **how}
+    errors = []
+
+    def send(mail, addresses) -> bool:
+        try:
+            return ek.send_mail(mail, addresses, **how)
+        except Exception as exc:  # noqa: BLE001 - raised below, the others still go
+            errors.append(exc)
+            return False
+
+    if listed:
+        send(channel_mail(channel, about), listed)
+    for person in on_call:
+        if send(channel_mail(channel, about, person.why), [person.address]) and alerts:
+            alerting.sent(channel, person, alerts, event)
+    if errors:
+        raise errors[0]
+    return True
 
 
 def _where(ip) -> tuple[str, str]:
@@ -377,15 +423,10 @@ def status_changes_about(rows: list) -> About:
 
 
 def _send_email(channel, rows: list) -> None:
-    from core import email as ek
-
-    recipients = resolve_recipients(channel)
-    if not recipients:
-        return
     # Raises on an SMTP failure so the change is sent again next run (#358).
-    ek.send_mail(channel_mail(channel, status_changes_about(_with_places(rows))), recipients,
-                 tenant=channel.tenant_id, fail_silently=False)
-    log.info("email digest %s → %s recipients (%s changes)", channel.name, len(recipients), len(rows))
+    if mail_channel(channel, lambda: status_changes_about(_with_places(rows)),
+                    fail_silently=False):
+        log.info("email digest %s (%s changes)", channel.name, len(rows))
 
 
 def _device_ip_ids(channel) -> set[str]:
@@ -640,14 +681,8 @@ def _send_status_digest(channel, rows: list, since, now) -> None:
         return
     if channel.kind != "email":
         return
-    recipients = resolve_recipients(channel)
-    if not recipients:
-        return
-    from core import email as ek
-
-    rows = _with_places(rows)
-    ek.send_mail(channel_mail(channel, status_digest_about(rows, since, now)), recipients,
-                 tenant=channel.tenant_id, fail_silently=False)
+    mail_channel(channel, lambda: status_digest_about(_with_places(rows), since, now),
+                 fail_silently=False)
 
 
 def status_digest_about(rows: list, since, now) -> About:
@@ -779,15 +814,11 @@ def notify_flapping(state, event: str, *, count: int = 0, window_minutes: int = 
                     "url": url,
                 }])
             elif ch.kind == "email":
-                recipients = resolve_recipients(ch)
-                if not recipients:
-                    continue
                 if about is None:
                     about = flapping_about(state, event, count=count,
                                            window_minutes=window_minutes, user=user)
-                from core.email import send_mail
-
-                send_mail(channel_mail(ch, about), recipients, tenant=ch.tenant_id)
+                if not mail_channel(ch, about):
+                    continue
             else:
                 continue
             told += 1
@@ -824,12 +855,7 @@ def notify_event(
                         timeout=getattr(settings, "MONITORING_WEBHOOK_TIMEOUT", 5),
                     )
             elif ch.kind == "email":
-                recipients = resolve_recipients(ch)
-                if recipients:
-                    from core import email as ek
-
-                    ek.send_mail(channel_mail(ch, _filled(about, subject, body)), recipients,
-                                 tenant=tenant_id, site=site_id)
+                mail_channel(ch, _filled(about, subject, body), site=site_id)
         except Exception:  # noqa: BLE001 - one channel must not break others
             log.exception("notify_event channel %s (%s) failed", ch.name, ch.kind)
 
@@ -856,14 +882,10 @@ def notify_plain(channel, subject: str, text: str = "", payload: dict | None = N
     body = f"{subject}\n{text}" if text else subject
     try:
         if kind == "email":
-            recipients = resolve_recipients(channel)
-            if recipients:
-                from core import email as ek
-
-                mail = _filled(about, subject, text)
-                if about is None:
-                    mail.kicker = str(payload.get("kicker") or "Danbyte")
-                ek.send_mail(channel_mail(channel, mail), recipients, tenant=channel.tenant_id)
+            mail = _filled(about, subject, text)
+            if about is None:
+                mail.kicker = str(payload.get("kicker") or "Danbyte")
+            mail_channel(channel, mail)
         elif kind == "slack":
             if cfg.get("url"):
                 _post(cfg["url"], json={"text": body}, timeout=timeout, proxies=proxies)
@@ -1219,13 +1241,11 @@ def _dispatch_to_channel(channel, alert, event: str, ip: str) -> None:
 
     if kind == "email":
         from core.effective_settings import effective_email
-        from core.email import send_mail
 
         eff = effective_email(channel.tenant_id)  # tenant SMTP override or dep
-        recipients = resolve_recipients(channel)
-        if recipients and eff.email_enabled:
-            send_mail(channel_mail(channel, alert_about(alert, event, ip)), recipients,
-                      tenant=channel.tenant_id)
+        if eff.email_enabled:
+            mail_channel(channel, lambda: alert_about(alert, event, ip), alerts=[alert],
+                         event=event)
     elif kind == "slack":
         if cfg.get("url"):
             _post(
@@ -1471,13 +1491,11 @@ def _dispatch_group_to_channel(channel, alerts: list, event: str, dep) -> None:
 
     if channel.kind == "email":
         from core.effective_settings import effective_email
-        from core.email import send_mail
 
         eff = effective_email(channel.tenant_id)  # tenant SMTP override or dep
-        recipients = resolve_recipients(channel)
-        if recipients and eff.email_enabled:
-            send_mail(channel_mail(channel, alert_group_about(alerts, event)), recipients,
-                      tenant=channel.tenant_id)
+        if eff.email_enabled:
+            mail_channel(channel, lambda: alert_group_about(alerts, event), alerts=alerts,
+                         event=event)
     elif channel.kind == "slack":
         if cfg.get("url"):
             _post(cfg["url"], json={"text": linked}, timeout=timeout, proxies=proxies)
@@ -1751,15 +1769,12 @@ def _dispatch_root_cause(ch, incident, event, text, url, payload, explained, wor
     linked = f"{text}\n{url}" if url else text
     kind = ch.kind
     if kind == "email":
-        from core import email as ek
         from core.effective_settings import effective_email
 
-        eff = effective_email(ch.tenant_id)
-        recipients = resolve_recipients(ch)
-        if not (recipients and eff.email_enabled):
-            return
-        ek.send_mail(channel_mail(ch, root_cause_about(incident, event, text, explained)),
-                     recipients, tenant=ch.tenant_id)
+        if effective_email(ch.tenant_id).email_enabled:
+            # As alerts, so that they wait outside the on-call hours of a team.
+            mail_channel(ch, lambda: root_cause_about(incident, event, text, explained),
+                         alerts=[*_root_alerts(incident), *explained], event=event)
     elif kind == "slack":
         if cfg.get("url"):
             _post(cfg["url"], json={"text": linked}, timeout=timeout, proxies=proxies)
@@ -1839,22 +1854,18 @@ def send_test(channel) -> None:
 
     if channel.kind == "email":
         from core.effective_settings import effective_email
-        from core.email import send_mail
 
         eff = effective_email(channel.tenant_id)
         if not eff.email_enabled:
             raise RuntimeError(
                 "Email delivery is disabled (Settings → Email & Delivery)."
             )
-        recipients = resolve_recipients(channel)
-        if not recipients:
+        # Not silent - a bad SMTP host/credential must surface.
+        if not mail_channel(channel, lambda: channel_test_about(_Fake()), fail_silently=False):
             raise RuntimeError(
                 "No recipients: add addresses or subscriptions to this channel."
             )
-        # Not silent - a bad SMTP host/credential must surface.
-        send_mail(channel_mail(channel, channel_test_about(_Fake())), recipients,
-                  tenant=channel.tenant_id, fail_silently=False)
-        log.info("test email for channel %s → %s", channel.name, recipients)
+        log.info("test email for channel %s", channel.name)
         return
 
     _dispatch_to_channel(channel, _Fake(), "firing", "203.0.113.1 (test)")

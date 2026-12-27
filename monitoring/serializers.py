@@ -13,7 +13,11 @@ from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
 from django.utils.text import slugify
-from drf_spectacular.utils import extend_schema_serializer
+from drf_spectacular.utils import (
+    extend_schema_field,
+    extend_schema_serializer,
+    inline_serializer,
+)
 from rest_framework import serializers
 
 from api.models import Device, DeviceRole, DeviceType, IPAddress, Platform, Prefix, Site, Status, VRF
@@ -28,6 +32,8 @@ from auth_api.people_scope import (
     PersonName,
 )
 from auth_api.people_scope import current as people_now
+from audit.bulk import log_field_change
+from oncall.models import OnCallTeam
 from .checkers import CheckConfigError, get_checker
 from .worker import _split_resolver
 from .models import (
@@ -1567,6 +1573,10 @@ class AlertRuleSerializer(TenantScopedModelSerializer):
         return value
 
 
+def _team_names(channel) -> str:
+    return ", ".join(channel.oncall_teams.order_by("name").values_list("name", flat=True))
+
+
 class NotificationChannelSerializer(TenantScopedModelSerializer):
     """A notification destination. ``config`` is the transport's plain target
     and is read back. Credentials are write-only and stored encrypted in
@@ -1585,6 +1595,12 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
     bot_token_set = serializers.SerializerMethodField()
     url_set = serializers.SerializerMethodField()
     routing_key_set = serializers.SerializerMethodField()
+    oncall_teams = serializers.SerializerMethodField()
+    oncall_team_ids = TenantScopedPrimaryKeyRelatedField(
+        source="oncall_teams", queryset=OnCallTeam.objects.all(), many=True, write_only=True,
+        required=False,
+        help_text="Email only: also mail whoever is on call for these teams.",
+    )
 
     class Meta:
         model = NotificationChannel
@@ -1594,6 +1610,7 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
             "status_change_mode", "status_change_interval_minutes",
             "status_change_last_run", "match_prefix", "match_ip", "match_device",
             "bot_token", "bot_token_set", "url_set", "routing_key_set",
+            "oncall_teams", "oncall_team_ids",
             "auto_created", "created_at", "updated_at",
         ]
         read_only_fields = [
@@ -1605,6 +1622,13 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
     _URL_KINDS = {"webhook", "slack", "teams", "discord"}
     # Credential keys carried inside ``config`` on write, never on read.
     _CONFIG_SECRETS = NotificationChannel.CONFIG_SECRET_KEYS
+
+    @extend_schema_field(inline_serializer("ChannelOnCallTeam", {
+        "id": serializers.UUIDField(), "name": serializers.CharField(),
+        "color": serializers.CharField()}, many=True))
+    def get_oncall_teams(self, obj):
+        return [{"id": str(t.pk), "name": t.name, "color": t.color}
+                for t in obj.oncall_teams.all()]
 
     def get_bot_token_set(self, obj) -> bool:
         return obj.secret_set("bot_token")
@@ -1676,12 +1700,17 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
         secrets = self._apply_secrets(None, validated_data)
         if secrets:
             validated_data["secrets"] = secrets
-        return super().create(validated_data)
+        channel = super().create(validated_data)
+        log_field_change(channel, "oncall_teams", "", _team_names(channel))
+        return channel
 
     def update(self, instance, validated_data):
         # Set before super().update() so the encrypted column rides the same save.
         instance.secrets = self._apply_secrets(instance, validated_data)
-        return super().update(instance, validated_data)
+        before = _team_names(instance)
+        channel = super().update(instance, validated_data)
+        log_field_change(channel, "oncall_teams", before, _team_names(channel))
+        return channel
 
     def _has_secret(self, attrs, key: str) -> bool:
         """Whether the channel will hold ``key`` after this write."""
@@ -1701,10 +1730,26 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
             raise serializers.ValidationError(
                 {"config": f"{kind} needs a webhook 'url'."}
             )
-        if kind == "email" and not config.get("recipients"):
+        teams = attrs.get("oncall_teams")
+        if teams is None and self.instance is not None:
+            teams = list(self.instance.oncall_teams.all())
+        if kind != "email":
+            if attrs.get("oncall_teams"):
+                raise serializers.ValidationError(
+                    {"oncall_team_ids": "Only an email channel can mail who is on call."}
+                )
+            if teams:
+                attrs["oncall_teams"] = []  # it was an email channel
+        elif not config.get("recipients") and not teams:
             raise serializers.ValidationError(
-                {"config": "email needs a 'recipients' list."}
+                {"config": "email needs a 'recipients' list or an on-call team."}
             )
+        no_address = [t.name for t in attrs.get("oncall_teams") or ()
+                      if not t.fallback.email]
+        if no_address:
+            raise serializers.ValidationError({"oncall_team_ids": (
+                "The fallback contact has no email address, so an alert could reach nobody: "
+                f"{', '.join(no_address)}.")})
         if kind == "pagerduty" and not self._has_secret(attrs, "routing_key"):
             raise serializers.ValidationError(
                 {"config": "pagerduty needs an Events v2 'routing_key'."}

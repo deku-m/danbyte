@@ -63,6 +63,15 @@ class OnCallTeamViewSet(TenantScopedViewSet):
     def get_queryset(self):
         return with_plan(super().get_queryset())
 
+    def perform_destroy(self, instance):
+        names = list(instance.notification_channels.order_by("name")
+                     .values_list("name", flat=True))
+        if names:
+            raise ValidationError({"detail": (
+                "Alerts are mailed to this team. Take it off these channels first: "
+                f"{', '.join(names)}.")})
+        super().perform_destroy(instance)
+
     @extend_schema(request=PreviewSerializer, responses=inline_serializer("OnCallPreview", {
         "turns": inline_serializer("OnCallPreviewTurn", {
             "starts_at": serializers.DateTimeField(),

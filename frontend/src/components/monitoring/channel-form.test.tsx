@@ -23,6 +23,7 @@ vi.mock("@/lib/api", async (orig) => ({
   ...(await orig<typeof Api>()),
   api: apiMock,
 }))
+vi.mock("@/lib/use-me", () => ({ useMe: () => ({ canDo: () => false }) }))
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 vi.mock("@tanstack/react-router", async (orig) => ({
   ...(await orig<object>()),
@@ -61,6 +62,7 @@ const channel = (over: Partial<NotificationChannel>): NotificationChannel => ({
   bot_token_set: false,
   url_set: false,
   routing_key_set: false,
+  oncall_teams: [],
   auto_created: false,
   created_at: "",
   updated_at: "",
@@ -84,6 +86,30 @@ beforeEach(() => {
   apiMock.mockResolvedValue({ id: "c1" })
 })
 afterEach(cleanup)
+
+describe("ChannelForm on-call teams", () => {
+  it("sends the teams, and needs no address then", async () => {
+    const team = { id: "t1", name: "Network", color: "#2563eb" }
+    renderForm(channel({ kind: "email", oncall_teams: [team] }))
+    expect(screen.getByLabelText("Always mail")).toHaveProperty(
+      "required",
+      false
+    )
+    fireEvent.click(screen.getByRole("button", { name: "Save channel" }))
+    await waitFor(() => expect(apiMock).toHaveBeenCalled())
+    expect(sentBody().oncall_team_ids).toEqual(["t1"])
+  })
+
+  it("asks for an address without a team", () => {
+    const team = { id: "t1", name: "Network", color: "#2563eb" }
+    renderForm(channel({ kind: "email", oncall_teams: [team] }))
+    fireEvent.click(screen.getByRole("button", { name: "Remove Network" }))
+    expect(screen.getByRole("textbox", { name: /Recipients/ })).toHaveProperty(
+      "required",
+      true
+    )
+  })
+})
 
 describe("ChannelForm credentials", () => {
   it("shows a stored webhook URL as stored and keeps it on save", async () => {

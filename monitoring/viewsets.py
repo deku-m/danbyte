@@ -2365,7 +2365,7 @@ class MonitoringDenySubnetViewSet(TenantScopedViewSet):
 
 
 class NotificationChannelViewSet(TenantScopedViewSet):
-    queryset = NotificationChannel.objects.all().order_by("name")
+    queryset = NotificationChannel.objects.prefetch_related("oncall_teams").order_by("name")
     serializer_class = NotificationChannelSerializer
 
     def get_queryset(self):
@@ -2476,6 +2476,8 @@ def notifications_me(request):
     if tenant is None:
         raise PermissionDenied("No active tenant selected.")
     user = request.user
+    from oncall.alerting import channels_of as oncall_channels_of
+
     can_sub = _can_subscribe(user, tenant)
     group_ids = list(user.groups.values_list("id", flat=True))
     subs = (
@@ -2517,6 +2519,16 @@ def notifications_me(request):
                     "can_unsubscribe": False,
                 })
                 subscribed_ids.add(ch.id)
+    # Channels that mail the user when it is their turn (oncall.alerting).
+    for ch, team in oncall_channels_of(user, tenant):
+        if ch.id not in subscribed_ids:
+            rows.append({
+                "channel": _channel_summary(ch),
+                "source": f"oncall:{team.name}",
+                "mandatory": True,
+                "can_unsubscribe": False,
+            })
+            subscribed_ids.add(ch.id)
     available = [
         _channel_summary(ch)
         for ch in NotificationChannel.objects.filter(

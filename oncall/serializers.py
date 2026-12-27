@@ -121,7 +121,8 @@ class OnCallTeamSerializer(NumIdModelSerializer):
         model = OnCallTeam
         fields = [
             "id", "name", "description", "color", "time_zone", "fallback", "fallback_id",
-            "rotation", "hours_days", "hours_from", "hours_to", "created_at", "updated_at",
+            "rotation", "hours_days", "hours_from", "hours_to", "off_hours_alerts",
+            "created_at", "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
 
@@ -142,6 +143,11 @@ class OnCallTeamSerializer(NumIdModelSerializer):
         def now(name):
             return attrs.get(name, getattr(self.instance, name, None))
 
+        fallback = attrs.get("fallback")
+        if fallback is not None and not fallback.email and self.instance is not None and (
+                self.instance.notification_channels.exists()):
+            raise serializers.ValidationError({"fallback_id": (
+                "Needs an email address: a channel mails its alerts to this team.")})
         if not now("hours_days"):
             attrs.update(hours_from=None, hours_to=None)
             return attrs

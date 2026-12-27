@@ -6,7 +6,7 @@ icon: lucide/phone-call
 
 Plan who can be reached when something fails, and see who that is now. Find it under **Monitoring → On-call**.
 
-Danbyte doesn't send alerts to the person on call. Alerts go to your [channels](notifications.md).
+Danbyte can [mail alerts](#alerts) to whoever is on call.
 
 ## Add a team {#add-a-team}
 
@@ -49,6 +49,29 @@ Above the calendar are the times in the next 28 days when nobody is on call. **F
 - nothing is planned,
 - everybody who could take the turn is away,
 - the account of the person was deactivated or deleted. Their turns aren't given to somebody else by themselves.
+
+## Alerts to the person on call {#alerts}
+
+1. Open **Monitoring → Alerts → Channels** and add a [channel](notifications.md#add-a-channel) of type **Email**, or edit one.
+2. Pick one or more teams under **On-call teams**.
+3. Save, and press **Send test** to mail whoever is on call now.
+
+The **Minimum severity** and the other filters of the channel decide which alerts are sent. Each mail says why the person gets it.
+
+| When | Who gets the alert |
+|---|---|
+| Somebody is on call | That person |
+| Nobody is on call, or the person has no email address or no access to this tenant any more | The contact under **If nobody is on call** |
+| Outside the on-call hours | What **Alerts at other times** of the team says |
+
+**Alerts at other times** either go to the fallback contact, or wait until the hours begin. An alert that waited is sent then, if it still
+fires and nobody acknowledged it. Other messages of the channel, such as a failed backup, don't wait: they go to whoever is on call next.
+
+A reminder goes to who is on call at that moment. When the alert is resolved, everybody who was mailed about it hears so, also after a
+handover. The addresses on the channel itself always get everything.
+
+A contact whose account was deactivated gets no mail. Pick another fallback contact when that happens to yours. A team that a channel mails
+can't be deleted: take it off the channel first.
 
 ## The badge {#the-badge}
 

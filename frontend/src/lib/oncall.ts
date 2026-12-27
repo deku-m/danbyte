@@ -36,6 +36,8 @@ export interface OnCallTeam extends OnCallTeamMini {
   hours_days: number[]
   hours_from: string | null
   hours_to: string | null
+  /** What happens with an alert outside the hours. */
+  off_hours_alerts: "fallback" | "wait"
 }
 
 export interface OnCallShift {

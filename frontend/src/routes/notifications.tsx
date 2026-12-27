@@ -111,6 +111,8 @@ function SourceBadge({ source }: { source: string }) {
   if (source === "direct") return <Badge variant="outline">Direct</Badge>
   if (source.startsWith("group:"))
     return <Badge variant="secondary">via {source.slice(6)}</Badge>
+  if (source.startsWith("oncall:"))
+    return <Badge variant="secondary">On-call, {source.slice(7)}</Badge>
   return <Badge variant="outline">{source}</Badge>
 }
 

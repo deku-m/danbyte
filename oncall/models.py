@@ -44,6 +44,14 @@ class OnCallTeam(TimestampedModel):
     )
     hours_from = models.TimeField(null=True, blank=True)
     hours_to = models.TimeField(null=True, blank=True)
+    class OffHours(models.TextChoices):
+        FALLBACK = "fallback", "Send them to the fallback"
+        WAIT = "wait", "Wait until the hours begin"
+
+    off_hours_alerts = models.CharField(
+        max_length=8, choices=OffHours.choices, default=OffHours.FALLBACK,
+        help_text="What happens with an alert outside the on-call hours.",
+    )
     # Up to when the past is in ``turns``.
     recorded_until = models.DateTimeField(editable=False)
 
@@ -186,3 +194,46 @@ class OnCallTurn(models.Model):
 
     def __str__(self) -> str:
         return f"{self.contact_name or 'Nobody'} for {self.team}"
+
+
+class OnCallNotice(models.Model):
+    """An alert that a channel mailed to somebody because of a team, or one
+    that waits for the team's hours (``waiting``, without a person yet)."""
+
+    class Reason(models.TextChoices):
+        ON = "on", "On call"
+        NEXT = "next", "Next on call"
+        NOBODY = "nobody", "Nobody on call"
+        OFF = "off", "Outside the hours"
+        NO_EMAIL = "no_email", "No email address"
+        TOLD = "told", "Was told before"
+
+    alert = models.ForeignKey(
+        "monitoring.Alert", on_delete=models.CASCADE, related_name="oncall_notices"
+    )
+    channel = models.ForeignKey(
+        "monitoring.NotificationChannel", on_delete=models.CASCADE, related_name="oncall_notices"
+    )
+    team = models.ForeignKey(OnCallTeam, on_delete=models.CASCADE, related_name="notices")
+    contact = models.ForeignKey(
+        Contact, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    address = models.EmailField(blank=True, default="")
+    event = models.CharField(max_length=16, blank=True, default="")
+    reason = models.CharField(max_length=8, choices=Reason.choices, blank=True, default="")
+    waiting = models.BooleanField(default=False)
+    at = models.DateTimeField()
+
+    class Meta:
+        ordering = ["at"]
+        verbose_name = "on-call notice"
+        indexes = [models.Index(fields=["channel", "alert"], name="oncall_notice_channel_alert")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["alert", "channel", "team"], condition=models.Q(waiting=True),
+                name="uniq_oncallnotice_waiting",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.alert_id} to {self.address or 'nobody yet'}"

@@ -1620,6 +1620,12 @@ class NotificationChannel(TimestampedModel):
         related_name="notification_channels",
         help_text="Only notify for IPs assigned to this device; blank = all.",
     )
+    # Email only: whoever is on call for these teams gets the mails too
+    # (oncall.alerting).
+    oncall_teams = models.ManyToManyField(
+        "oncall.OnCallTeam", blank=True, related_name="notification_channels",
+        help_text="Also mail whoever is on call for these teams.",
+    )
     # Auto-created by the per-prefix/IP "Notify me" shortcut - one shared channel
     # per scope, hidden from the manual channel list and cleaned up when its last
     # subscriber leaves. Distinguishes managed watches from admin-built channels.

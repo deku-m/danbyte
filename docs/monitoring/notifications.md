@@ -25,7 +25,7 @@ Press **Notify me** on its page. You get a mail at your own address each time it
 | PagerDuty | A routing key |
 | Telegram | A bot token and a chat ID |
 | Webhook | A URL. The alert is sent as JSON. `ip` is null for a [watched endpoint](certificates.md#watched-endpoints), and `target` names it |
-| Email | Addresses. Needs a [mail server](../features/email.md) |
+| Email | Addresses, or [on-call teams](on-call.md#alerts). Needs a [mail server](../features/email.md) |
 
 URLs, keys and tokens are stored encrypted and are never shown again. Leave the field empty to keep the one that is stored.
 
@@ -56,6 +56,7 @@ You can add users and groups to a mail channel, besides the addresses on it.
 
 - **Notifications → Subscriptions** shows what you get and why. You can leave what you joined yourself.
 - What an administrator gave you, or your group, you can't leave.
+- With an [on-call team](on-call.md#alerts) on the channel, whoever is on call gets the mails too.
 - A channel marked **self-subscribable** can be joined by users with *subscribe* on notification channels. Administrators don't have that
   permission by default. Superusers do.
 

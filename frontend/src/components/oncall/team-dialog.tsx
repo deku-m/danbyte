@@ -107,6 +107,7 @@ export function TeamDialog({
   const [hoursTo, setHoursTo] = useState(
     hhmm(team?.hours_to ?? null) || "18:00"
   )
+  const [offHours, setOffHours] = useState(team?.off_hours_alerts ?? "fallback")
   const [tried, setTried] = useState(false)
 
   const rotation = members.length
@@ -157,6 +158,7 @@ export function TeamDialog({
         hours_days: weekdays,
         hours_from: weekdays.length ? hoursFrom : null,
         hours_to: weekdays.length ? hoursTo : null,
+        off_hours_alerts: offHours,
       }
       return api<OnCallTeam>(
         team ? `/api/oncall/teams/${team.id}/` : "/api/oncall/teams/",
@@ -396,6 +398,19 @@ export function TeamDialog({
                     toError={fieldErrors.hours_to}
                   />
                 </div>
+                <FormSelect
+                  label="Alerts at other times"
+                  hint="For channels that mail this team."
+                  value={offHours}
+                  onChange={(v) =>
+                    setOffHours(v === "wait" ? "wait" : "fallback")
+                  }
+                  options={[
+                    { value: "fallback", label: "Go to the fallback contact" },
+                    { value: "wait", label: "Wait until the hours begin" },
+                  ]}
+                  error={fieldErrors.off_hours_alerts}
+                />
               </div>
             )}
           </div>

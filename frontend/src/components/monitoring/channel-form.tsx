@@ -29,6 +29,7 @@ import { DevicePicker } from "@/components/device-picker"
 import { CheckStatusBadge } from "./status-badge"
 import { CHANNEL_KINDS } from "./channels-list"
 import { apiErrorToast } from "@/lib/api-toast"
+import { OnCallTeamsField } from "./oncall-teams-field"
 
 const TRIGGER_STATUSES: CheckStatus[] = ["down", "stale", "degraded"]
 
@@ -96,6 +97,7 @@ export function ChannelForm({
   const [recipients, setRecipients] = useState(
     Array.isArray(cfg.recipients) ? (cfg.recipients as string[]).join("\n") : ""
   )
+  const [teams, setTeams] = useState(channel?.oncall_teams ?? [])
   const [sendStatusChanges, setSendStatusChanges] = useState(
     channel?.send_status_changes ?? false
   )
@@ -143,6 +145,9 @@ export function ChannelForm({
         min_severity: minSeverity,
         on_statuses: statuses,
         config: buildConfig(),
+        ...(kind === "email"
+          ? { oncall_team_ids: teams.map((t) => t.id) }
+          : {}),
         // Omitted unless typed, so an edit keeps the stored token.
         ...(kind === "telegram" && botToken.trim()
           ? { bot_token: botToken.trim() }
@@ -290,22 +295,25 @@ export function ChannelForm({
             )}
 
             {kind === "email" && (
-              // Shared Field + Textarea rather than FormTextarea: the native
-              // `required` guard is part of this form's behaviour and
-              // FormTextarea does not forward it.
-              <Field
-                label="Recipients"
-                required
-                hint="One address per line (or comma-separated)"
-              >
-                <Textarea
-                  value={recipients}
-                  onChange={(e) => setRecipients(e.target.value)}
-                  placeholder="oncall@acme.com&#10;noc@acme.com"
-                  className="min-h-20 font-mono text-[13px]"
-                  required
-                />
-              </Field>
+              <>
+                <OnCallTeamsField value={teams} onChange={setTeams} />
+                {/* Shared Field + Textarea rather than FormTextarea: the
+                    native `required` guard is part of this form's behaviour
+                    and FormTextarea does not forward it. */}
+                <Field
+                  label={teams.length ? "Always mail" : "Recipients"}
+                  required={!teams.length}
+                  hint="One address per line (or comma-separated)"
+                >
+                  <Textarea
+                    value={recipients}
+                    onChange={(e) => setRecipients(e.target.value)}
+                    placeholder="oncall@acme.com&#10;noc@acme.com"
+                    className="min-h-20 font-mono text-[13px]"
+                    required={!teams.length}
+                  />
+                </Field>
+              </>
             )}
           </FormSection>
         </FormColumn>

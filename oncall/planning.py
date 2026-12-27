@@ -30,6 +30,17 @@ def gone(ids, tenant=None) -> frozenset:
     return frozenset(qs.values_list("pk", flat=True))
 
 
+def shut_out(ids) -> frozenset:
+    """Who must not be mailed: :func:`gone`, and accounts that may not open the
+    tenant any more. They stay in the rotation, where they can be replaced."""
+    from auth_api.permissions import user_can_access_tenant
+
+    return gone(ids) | frozenset(
+        c.pk for c in Contact.objects.filter(
+            pk__in=ids, user__isnull=False).select_related("user", "tenant")
+        if not user_can_access_tenant(c.user, c.tenant))
+
+
 def with_plan(qs):
     return qs.select_related("fallback__user__profile", "rotation").prefetch_related(
         "rotation__members__contact__user__profile"

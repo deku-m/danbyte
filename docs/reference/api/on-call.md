@@ -66,14 +66,23 @@ Authorization: Token <token>
   },
   "hours_days": [0, 1, 2, 3, 4],
   "hours_from": "08:00",
-  "hours_to": "18:00"
+  "hours_to": "18:00",
+  "off_hours_alerts": "fallback"
 }
 ```
 
 - `member_ids` are contacts, in the order of their turns.
 - A change without `rotation` leaves it as it is. `null` takes it away.
 - `hours_days` is empty for day and night. 0 is Monday.
+- `off_hours_alerts` is what happens with alerts outside the hours: `fallback` sends them to the fallback contact, `wait` keeps them until the
+  hours begin.
+- A team that a channel mails can't be deleted. The answer is 400 with the names of the channels.
 - A contact in a rotation, or one that is a `fallback`, can't be deleted. The answer is 409.
 
 A shift takes `team_id`, `contact_id`, `starts_at`, `ends_at` and `note`. Without `is_cover`, Danbyte sets it when somebody else would be on
 call. Time away takes `contact_id`, `cover_id`, `starts_at` and `ends_at`. Neither can start in the past or end more than 5 years ahead.
+
+## Mail alerts to a team {#alerts}
+
+Set `oncall_team_ids` on a [channel](monitoring.md#channels) of kind `email`. It replaces the teams that were there. The channel answers with
+`oncall_teams`. With a team, `config.recipients` may be empty.
