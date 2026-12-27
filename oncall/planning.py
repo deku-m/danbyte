@@ -15,11 +15,14 @@ from api.models import Contact
 from core.timezones import resolve_timezone
 
 from .engine import OFF, Away, Plan, Planned, Segment, schedule
-from .models import OnCallAbsence, OnCallShift, OnCallTeam, OnCallTurn
+from .models import OnCallAbsence, OnCallPagerDutyShift, OnCallShift, OnCallTeam, OnCallTurn
 
 #: Changes this close together are one change: a team is saved in several
 #: writes, and the states in between never were.
 ONE_CHANGE = timedelta(seconds=5)
+
+#: How far ahead a schedule of PagerDuty is read.
+PAGERDUTY_AHEAD = timedelta(days=120)
 
 
 def gone(ids, tenant=None) -> frozenset:
@@ -55,7 +58,13 @@ def rotation_of(team: OnCallTeam):
 def plans(teams, since: datetime) -> dict:
     """``{team id: Plan}`` with everything that matters from ``since`` on."""
     teams = list(teams)
+    elsewhere = [t for t in teams if t.pagerduty_schedule]
+    teams = [t for t in teams if not t.pagerduty_schedule]
     shifts, away = defaultdict(list), defaultdict(list)
+    for s in OnCallPagerDutyShift.objects.filter(
+        team__in=elsewhere, ends_at__gt=since
+    ).order_by("pk") if elsewhere else ():
+        shifts[s.team_id].append(Planned(None, s.contact_id, s.starts_at, s.ends_at))
     for s in OnCallShift.objects.filter(
         team__in=teams, ends_at__gt=since
     ).order_by("created_at", "pk"):
@@ -74,12 +83,27 @@ def plans(teams, since: datetime) -> dict:
     return {
         t.pk: build(t, members[t.pk], rotation_of(t), shifts[t.pk], away[t.tenant_id], lost)
         for t in teams
+    } | {
+        # PagerDuty decides, also about time away and accounts.
+        t.pk: Plan(zone=_zone(t), shifts=tuple(shifts[t.pk]),
+                   until=read_until(t.pagerduty_synced_at or timezone.now()))
+        for t in elsewhere
     }
+
+
+def read_until(at: datetime) -> datetime:
+    """Up to when a schedule of PagerDuty is known that was read ``at``. The
+    same all day, so that the last shift doesn't grow each minute."""
+    return (at + PAGERDUTY_AHEAD).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _zone(team) -> ZoneInfo:
+    return ZoneInfo(resolve_timezone(team.time_zone) or "UTC")
 
 
 def build(team, members, rotation, shifts=(), away=(), lost=frozenset()) -> Plan:
     return Plan(
-        zone=ZoneInfo(resolve_timezone(team.time_zone) or "UTC"),
+        zone=_zone(team),
         members=tuple(members),
         turn_days=rotation.turn_days if rotation else 7,
         starts_on=rotation.starts_on if rotation else None,

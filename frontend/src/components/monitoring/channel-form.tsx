@@ -89,6 +89,10 @@ export function ChannelForm({
   const [routingKey, setRoutingKey] = useState("")
   const urlStored = channel?.url_set ?? false
   const keyStored = channel?.routing_key_set ?? false
+  const [region, setRegion] = useState(cfg.region === "eu" ? "eu" : "us")
+  const [apiKey, setApiKey] = useState("")
+  const [dropApiKey, setDropApiKey] = useState(false)
+  const apiKeyStored = channel?.api_key_set ?? false
   const [chatId, setChatId] = useState(String(cfg.chat_id ?? ""))
   const [threadId, setThreadId] = useState(String(cfg.message_thread_id ?? ""))
   // Write-only: a stored token never comes back, so blank means "keep it".
@@ -123,7 +127,15 @@ export function ChannelForm({
   const buildConfig = (): Record<string, unknown> => {
     if (URL_KINDS.includes(kind)) return url.trim() ? { url: url.trim() } : {}
     if (kind === "pagerduty")
-      return routingKey.trim() ? { routing_key: routingKey.trim() } : {}
+      return {
+        region,
+        ...(routingKey.trim() ? { routing_key: routingKey.trim() } : {}),
+        ...(dropApiKey
+          ? { api_key: "" }
+          : apiKey.trim()
+            ? { api_key: apiKey.trim() }
+            : {}),
+      }
     if (kind === "telegram")
       return {
         chat_id: chatId.trim(),
@@ -260,19 +272,53 @@ export function ChannelForm({
             )}
 
             {kind === "pagerduty" && (
-              <FormText
-                label="Routing key"
-                required={!keyStored}
-                type="password"
-                autoComplete="new-password"
-                mono
-                value={routingKey}
-                onChange={setRoutingKey}
-                placeholder={
-                  keyStored ? "Stored - type to replace" : "R0123456789ABCDEF…"
-                }
-                hint="PagerDuty Events API v2 integration key"
-              />
+              <>
+                <FormText
+                  label="Routing key"
+                  required={!keyStored}
+                  type="password"
+                  autoComplete="new-password"
+                  mono
+                  value={routingKey}
+                  onChange={setRoutingKey}
+                  placeholder={
+                    keyStored
+                      ? "Stored - type to replace"
+                      : "R0123456789ABCDEF…"
+                  }
+                  hint="PagerDuty Events API v2 integration key"
+                />
+                <FormSelect
+                  label="Region"
+                  value={region}
+                  onChange={(v) => setRegion(v === "eu" ? "eu" : "us")}
+                  options={[
+                    { value: "us", label: "United States" },
+                    { value: "eu", label: "Europe" },
+                  ]}
+                  hint="Where your PagerDuty account is. A European one has eu in its address."
+                />
+                <FormText
+                  label="API key"
+                  type="password"
+                  autoComplete="new-password"
+                  mono
+                  disabled={dropApiKey}
+                  value={apiKey}
+                  onChange={setApiKey}
+                  placeholder={
+                    apiKeyStored ? "Stored - type to replace" : "Optional"
+                  }
+                  hint="Reads acknowledgements and on-call schedules. A read-only key is enough."
+                />
+                {apiKeyStored && (
+                  <FormCheckbox
+                    label="Remove the stored API key"
+                    checked={dropApiKey}
+                    onChange={setDropApiKey}
+                  />
+                )}
+              </>
             )}
 
             {kind === "telegram" && (

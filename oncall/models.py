@@ -63,6 +63,21 @@ class OnCallTeam(TimestampedModel):
         Contact, on_delete=models.SET_NULL, null=True, blank=True, related_name="+",
         help_text="Who gets it then; empty is the next person of the rotation.",
     )
+    # A schedule that is kept in PagerDuty (:mod:`oncall.pagerduty`): the
+    # rotation, the shifts and the hours above don't count then.
+    pagerduty_channel = models.ForeignKey(
+        "monitoring.NotificationChannel", on_delete=models.RESTRICT, null=True, blank=True,
+        related_name="pagerduty_teams",
+        help_text="The PagerDuty channel whose API key reads the schedule.",
+    )
+    pagerduty_schedule = models.CharField(
+        max_length=64, blank=True, default="",
+        help_text="ID of a schedule in PagerDuty; empty when Danbyte keeps the schedule.",
+    )
+    pagerduty_schedule_name = models.CharField(
+        max_length=255, blank=True, default="", editable=False)
+    pagerduty_synced_at = models.DateTimeField(null=True, editable=False)
+    pagerduty_error = models.CharField(max_length=255, blank=True, default="", editable=False)
     # Up to when the past is in ``turns``.
     recorded_until = models.DateTimeField(editable=False)
 
@@ -326,3 +341,22 @@ class OnCallShiftPost(models.Model):
 
     def __str__(self) -> str:
         return f"{self.team} at {self.shift_at}"
+
+
+class OnCallPagerDutyShift(models.Model):
+    """A shift read from PagerDuty, for a team whose schedule is kept there."""
+
+    team = models.ForeignKey(
+        OnCallTeam, on_delete=models.CASCADE, related_name="pagerduty_shifts"
+    )
+    contact = models.ForeignKey(Contact, on_delete=models.CASCADE, related_name="+")
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField()
+
+    class Meta:
+        ordering = ["pk"]
+        verbose_name = "on-call shift of PagerDuty"
+        indexes = [models.Index(fields=["team", "ends_at"], name="oncall_pdshift_team_end")]
+
+    def __str__(self) -> str:
+        return f"{self.contact} for {self.team}"

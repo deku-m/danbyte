@@ -52,7 +52,7 @@ export function OnCallStrip({
   teams: TeamSchedule[]
   tall?: boolean
   /** Without it the shifts are only shown. */
-  canPick?: (s: OnCallSegment) => boolean
+  canPick?: (s: OnCallSegment, team: TeamSchedule) => boolean
   onPick?: (team: TeamSchedule, s: OnCallSegment) => void
 }) {
   const { settings } = useDateFormat()
@@ -90,7 +90,7 @@ export function OnCallStrip({
             const [a, b] = [x(Math.max(start, from)), x(Math.min(end, to))]
             const wide = b - a > 0.2
             const cover = !!seg.contact && !!seg.instead
-            const pick = !!canPick?.(seg)
+            const pick = !!canPick?.(seg, t)
             return (
               <Tooltip key={seg.starts_at}>
                 <TooltipTrigger asChild>

@@ -64,13 +64,19 @@ class Person:
         return f"You get this because {said}."
 
 
+def _ours(channel):
+    """The teams that Danbyte itself alerts. PagerDuty does it for the others,
+    so nobody hears of an alert twice."""
+    return channel.oncall_teams.filter(pagerduty_schedule="")
+
+
 def people(channel, alerts=(), event: str = "", now=None) -> tuple[list[Person], list]:
     """``(people, waiting)``: who gets a message about ``alerts`` now, and the
     teams for which those alerts wait until their hours begin.
 
     A message about no alert, such as a failed backup, never waits: outside
     the hours it goes to whoever is on call next."""
-    teams = list(with_plan(channel.oncall_teams.all())) if channel.kind == "email" else []
+    teams = list(with_plan(_ours(channel))) if channel.kind == "email" else []
     if not teams:
         return [], []
     now = now or timezone.now()
@@ -130,7 +136,8 @@ def channels_of(user, tenant):
     contact = Contact.objects.filter(tenant=tenant, user=user).first()
     if contact is None:
         return
-    teams = {t.pk: t for t in OnCallTeam.objects.filter(tenant=tenant).filter(
+    teams = {t.pk: t for t in OnCallTeam.objects.filter(
+        tenant=tenant, pagerduty_schedule="").filter(
         Q(fallback=contact) | Q(rotation__members__contact=contact)
         | Q(shifts__contact=contact, shifts__ends_at__gt=timezone.now())
     ).distinct()}
@@ -230,7 +237,7 @@ def _send_waiting(channel, now) -> int:
         rows = list(OnCallNotice.objects.filter(channel=channel, waiting=True)
                     .select_related(*_ALERT)
                     .select_for_update(of=("self",), skip_locked=True).order_by("alert__opened_at"))
-        teams = set(channel.oncall_teams.values_list("pk", flat=True))
+        teams = set(_ours(channel).values_list("pk", flat=True))
         by_team: dict = {}
         for row in rows:
             if row.team_id not in teams:
@@ -282,7 +289,7 @@ def _pass_on(channel, now) -> int:
         return 0
     n = 0
     with transaction.atomic():
-        teams = {t.pk: t for t in with_plan(channel.oncall_teams.filter(pass_on_minutes__gt=0))}
+        teams = {t.pk: t for t in with_plan(_ours(channel).filter(pass_on_minutes__gt=0))}
         rows = (OnCallNotice.objects.filter(
             channel=channel, team__in=teams, waiting=False, alert__status="firing",
             alert__acknowledged_at__isnull=True, alert__notify_state="sent",

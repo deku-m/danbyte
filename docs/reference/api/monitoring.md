@@ -74,8 +74,8 @@ is a 409. `GET /api/ips/?monitoring_excluded=true` lists the excluded addresses.
 
 ## Channels {#channels}
 
-- The URL is sent as `config.url`, the PagerDuty key as `config.routing_key` and the Telegram token as `bot_token`.
-- They are never read back. `url_set`, `routing_key_set` and `bot_token_set` say whether they are stored.
+- The URL is sent as `config.url`, the PagerDuty keys as `config.routing_key` and `config.api_key` and the Telegram token as `bot_token`.
+- They are never read back. `url_set`, `routing_key_set`, `api_key_set` and `bot_token_set` say whether they are stored.
 - On `PATCH`, leave the key out to keep it and send an empty text to clear it.
 
 ## What a webhook gets

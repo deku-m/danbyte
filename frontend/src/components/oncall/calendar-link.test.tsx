@@ -29,7 +29,13 @@ it("makes a link only when asked, and shows it once", async () => {
           : { created_at: null }
     )
   )
-  const team = { id: "t", name: "Network", color: "#2563eb", time_zone: "UTC" }
+  const team = {
+    id: "t",
+    name: "Network",
+    color: "#2563eb",
+    time_zone: "UTC",
+    schedule_from: "danbyte" as const,
+  }
   render(
     <QueryClientProvider client={new QueryClient()}>
       <CalendarLinkButton team={team} />

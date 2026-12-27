@@ -88,6 +88,12 @@ def run_alert_maintenance(now=None) -> dict:
         post_shift_changes(now)
     except Exception:  # noqa: BLE001 - never sinks the rest of the sweep
         log.exception("telling channels of shift changes failed")
+    try:
+        from .pagerduty import queue_poll
+
+        queue_poll()
+    except Exception:  # noqa: BLE001 - never sinks the rest of the sweep
+        log.exception("asking PagerDuty failed")
     firing = list(
         leave_out(Alert.objects.filter(status=AlertStatus.FIRING)).select_related(
             "target_ip", "template", "watched_endpoint"

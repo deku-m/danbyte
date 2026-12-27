@@ -60,7 +60,13 @@ const BOB = person("bob", "Bob")
 const NOC = person("noc", "NOC desk")
 
 const row = (name: string, patch: Partial<OnCallNow> = {}): OnCallNow => ({
-  team: { id: name, name, color: "#2563eb", time_zone: "UTC" },
+  team: {
+    id: name,
+    name,
+    color: "#2563eb",
+    time_zone: "UTC",
+    schedule_from: "danbyte",
+  },
   state: "on",
   contact: ANN,
   instead: null,
@@ -70,6 +76,8 @@ const row = (name: string, patch: Partial<OnCallNow> = {}): OnCallNow => ({
   ends_at: "2026-01-12T08:00:00Z",
   fallback: NOC,
   use_fallback: false,
+  outdated: "",
+  outdated_since: null,
   next: null,
   ...patch,
 })
@@ -281,5 +289,51 @@ describe("a new team", () => {
       rotation: { member_ids: ["bob", "made"], turn_days: 7 },
       hours_days: [],
     })
+  })
+
+  it("can have its schedule in PagerDuty", async () => {
+    me.permissions = { oncallteam: ["view"], notificationchannel: ["view"] }
+    const answer = apiMock.getMockImplementation()!
+    apiMock.mockImplementation(async (path, init) => {
+      if (path.startsWith("/api/monitoring/channels/"))
+        return {
+          count: 2,
+          next: null,
+          results: [
+            { id: "pd", name: "Pager", kind: "pagerduty", api_key_set: true },
+            { id: "x", name: "No key", kind: "pagerduty", api_key_set: false },
+          ],
+        }
+      if (path === "/api/oncall/pagerduty-schedules/?channel=pd")
+        return [{ id: "S3", name: "Core on-call" }]
+      return answer(path, init)
+    })
+    const onClose = vi.fn()
+    show(<TeamDialog team={null} onClose={onClose} />)
+    fireEvent.change(screen.getByLabelText(/^Name/), {
+      target: { value: "Core" },
+    })
+    await pick(/If nobody is on call/, "NOC desk")
+    fireEvent.keyDown(
+      await screen.findByRole("combobox", { name: /Schedule kept in/ }),
+      { key: "Enter" }
+    )
+    fireEvent.click(await screen.findByRole("option", { name: "PagerDuty" }))
+    expect(screen.queryByText("Rotation")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Save team" }))
+    await screen.findByText("Pick a schedule.")
+    await pick(/^Schedule(?! kept)/, "Core on-call")
+    fireEvent.click(screen.getByRole("button", { name: "Save team" }))
+    await waitFor(() => expect(onClose).toHaveBeenCalled())
+    const [, init] = apiMock.mock.calls.find(
+      ([p]) => p === "/api/oncall/teams/"
+    )!
+    const body = JSON.parse(String(init?.body))
+    expect(body).toMatchObject({
+      pagerduty_channel_id: "pd",
+      pagerduty_schedule: "S3",
+    })
+    // What Danbyte plans itself is left as it is.
+    expect(body).not.toHaveProperty("rotation")
   })
 })

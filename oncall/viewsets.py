@@ -1,6 +1,7 @@
 """On-call API: teams, shifts, time away, and who is on call."""
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -23,9 +24,10 @@ from api.views import _get_active_tenant
 from api.viewsets import TenantScopedViewSet
 from auth_api import rbac
 from auth_api.people_scope import current as people_now
-from monitoring.models import MonitoringSettings
+from monitoring.models import MonitoringSettings, NotificationChannel
+from monitoring.pagerduty import PagerDutyError
 
-from . import feed
+from . import feed, pagerduty
 from .engine import NOBODY, OFF, Away, Plan, Segment, current, schedule
 from .models import OnCallAbsence, OnCallFeed, OnCallShift, OnCallTeam
 from .planning import ONE_CHANGE, gone, plans, segments, with_plan
@@ -36,6 +38,8 @@ from .serializers import (
     OnCallTeamSerializer,
     PreviewSerializer,
 )
+
+log = logging.getLogger("oncall.viewsets")
 
 #: The longest window ``schedule/`` works out at once.
 MAX_DAYS = 100
@@ -62,7 +66,26 @@ class OnCallTeamViewSet(TenantScopedViewSet):
     rbac_action_map = {"preview": "view", "calendar_link": "view"}
 
     def get_queryset(self):
-        return with_plan(super().get_queryset())
+        return with_plan(super().get_queryset()).select_related("pagerduty_channel", "tenant")
+
+    def create(self, request, *args, **kwargs):
+        return self._read(super().create(request, *args, **kwargs))
+
+    def update(self, request, *args, **kwargs):
+        return self._read(super().update(request, *args, **kwargs))
+
+    def _read(self, response):
+        """Answer with who is on call in a PagerDuty schedule that was just
+        picked. After the change is saved: PagerDuty may take a while."""
+        team = self.get_queryset().filter(pk=response.data["id"]).first()
+        if team is not None and team.pagerduty_schedule and team.pagerduty_synced_at is None:
+            try:
+                pagerduty.sync(team)
+            except Exception:  # noqa: BLE001 - the team is saved; it is tried again each minute
+                log.exception("reading the PagerDuty schedule of %s failed", team.name)
+            team = self.get_queryset().get(pk=team.pk)
+            response.data = self.get_serializer(team).data
+        return response
 
     def perform_destroy(self, instance):
         names = list(instance.notification_channels.order_by("name")
@@ -243,6 +266,8 @@ _SEGMENT = {
         "ends_at": serializers.DateTimeField(allow_null=True),
         "fallback": ContactMiniSerializer(),
         "use_fallback": serializers.BooleanField(),
+        "outdated": serializers.CharField(),
+        "outdated_since": serializers.DateTimeField(allow_null=True),
         "next": inline_serializer("OnCallNext", {
             "contact": ContactMiniSerializer(allow_null=True),
             "starts_at": serializers.DateTimeField()}, allow_null=True),
@@ -254,7 +279,8 @@ def current_view(request):
     """Who is on call now, for each team.
 
     ``use_fallback`` is true when nobody is: contact ``fallback`` then.
-    ``ends_at`` is null when nothing is planned to change."""
+    ``ends_at`` is null when nothing is planned to change. ``outdated`` says why
+    a schedule kept in PagerDuty could not be read since ``outdated_since``."""
     tenant, teams = _teams(request)
     now = timezone.now()
     ready = plans(teams, now)
@@ -275,6 +301,8 @@ def current_view(request):
             "ends_at": seg.end if ends else None,
             "fallback": ContactMiniSerializer(team.fallback).data,
             "use_fallback": seg.contact is None,
+            "outdated": pagerduty.problem(team, now),
+            "outdated_since": team.pagerduty_synced_at,
             "next": {"contact": people.one(nxt.contact), "starts_at": nxt.start} if nxt else None,
         })
     ms = MonitoringSettings.for_tenant(tenant)
@@ -388,3 +416,34 @@ def person_view(request):
     with transaction.atomic():
         contact = contact_for_pick(request.user, tenant, uid)
     return Response(ContactMiniSerializer(contact).data)
+
+
+@extend_schema(
+    parameters=[
+        OpenApiParameter("channel", OpenApiTypes.UUID, required=True,
+                         description="A PagerDuty channel with an API key."),
+    ],
+    responses=inline_serializer("OnCallPagerDutySchedule", {
+        "id": serializers.CharField(), "name": serializers.CharField()}, many=True),
+)
+@api_view(["GET"])
+@permission_classes([permissions.IsAuthenticated])
+def pagerduty_schedules_view(request):
+    """The schedules in PagerDuty, to pick one for a team."""
+    tenant = _get_active_tenant(request)
+    if tenant is None:
+        raise PermissionDenied("No active tenant selected.")
+    if not any(rbac.has_action(request.user, tenant, "oncallteam", a) for a in ("add", "change")):
+        raise PermissionDenied("You can't change on-call teams.")
+    if not rbac.has_action(request.user, tenant, "notificationchannel", "view"):
+        raise PermissionDenied("You can't view channels.")
+    channel = rbac.restrict_queryset(
+        NotificationChannel.objects.filter(tenant=tenant, kind="pagerduty"),
+        request.user, tenant, "notificationchannel", "view",
+    ).filter(pk=uuid_param(request, "channel")).first()
+    if channel is None or not channel.secret_set("api_key"):
+        raise ValidationError({"channel": "Not a PagerDuty channel with an API key."})
+    try:
+        return Response(pagerduty.schedules(channel.transport_config()))
+    except PagerDutyError as exc:
+        raise ValidationError({"detail": str(exc)}) from None

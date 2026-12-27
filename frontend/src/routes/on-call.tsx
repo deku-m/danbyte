@@ -86,6 +86,8 @@ function OnCallPage() {
   const [team, setTeam] = useState<OnCallTeam | null | undefined>()
   const [away, setAway] = useState(false)
   const teams = now.data?.teams.map((t) => t.team) ?? []
+  /** Whose shifts are planned here. */
+  const ours = teams.filter((t) => t.schedule_from === "danbyte")
   const newTeam = canDo("oncallteam", "add") && (
     <Button
       size="sm"
@@ -119,7 +121,7 @@ function OnCallPage() {
                   <Plane className="h-3.5 w-3.5" /> Time away
                 </Button>
               )}
-              {canDo("oncallshift", "add") && (
+              {canDo("oncallshift", "add") && ours.length > 0 && (
                 <Button
                   size="sm"
                   writes="POST /api/oncall/shifts/"
@@ -154,7 +156,7 @@ function OnCallPage() {
       {draft && (
         <ShiftDialog
           draft={draft}
-          teams={teams}
+          teams={ours}
           onClose={() => setDraft(null)}
         />
       )}
@@ -259,7 +261,7 @@ function Schedule({
                   : ", and nothing is planned after."}{" "}
                 {whyText(segment)} Contact {fallback.name}.
               </span>
-              {canAdd && (
+              {canAdd && team.schedule_from === "danbyte" && (
                 <Button
                   size="sm"
                   variant="outline"
@@ -332,7 +334,8 @@ function Schedule({
                 week={week}
                 teams={shown.data?.teams ?? []}
                 tall={view === "week"}
-                canPick={(s) =>
+                canPick={(s, t) =>
+                  t.team.schedule_from === "danbyte" &&
                   endOf(s) > Date.now() &&
                   (canAdd || (canChange && !!s.shift_id))
                 }
@@ -386,6 +389,12 @@ function NowCard({ now: t }: { now: OnCallNow }) {
         </p>
       )}
       <Reach who={reach} />
+      {t.outdated && (
+        <p className="text-[12.5px] text-destructive">
+          This may be out of date. {t.outdated}
+          {t.outdated_since && ` Last read ${at(t.outdated_since)}.`}
+        </p>
+      )}
       <p className="text-[12px] text-muted-foreground">
         {whyText(t)} {t.next && `Then ${t.next.contact?.name ?? "nobody"}.`}
       </p>
@@ -504,8 +513,24 @@ function Teams({
 }
 
 function Rotation({ team: t }: { team: OnCallTeam }) {
+  const at = useOnCallTime()
   const hours =
     t.hours_days.length > 0 && `${hhmm(t.hours_from)} to ${hhmm(t.hours_to)}`
+  if (t.schedule_from === "pagerduty")
+    return (
+      <span>
+        {t.pagerduty_schedule_name || t.pagerduty_schedule}
+        <span className="text-muted-foreground"> · kept in PagerDuty</span>
+        {t.pagerduty_error && (
+          <span className="block text-destructive">
+            {t.pagerduty_error}{" "}
+            {t.pagerduty_synced_at
+              ? `Last read ${at(t.pagerduty_synced_at)}.`
+              : "It was never read."}
+          </span>
+        )}
+      </span>
+    )
   return (
     <span>
       {t.rotation ? (

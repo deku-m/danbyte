@@ -80,6 +80,7 @@ def _contact(sender, instance, update_fields=None, **kwargs):
             return
     _record(OnCallTeam.objects.filter(tenant=instance.tenant_id).filter(
         Q(rotation__members__contact=instance.pk) | Q(shifts__contact=instance.pk)
+        | Q(pagerduty_shifts__contact=instance.pk)
         | Q(tenant__oncall_absences__contact=instance.pk)
         | Q(tenant__oncall_absences__cover=instance.pk)
     ).distinct())

@@ -1,11 +1,12 @@
 """Serializers of on-call teams, shifts and time away."""
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 
 from django.db import transaction
 from django.utils import timezone
-from drf_spectacular.utils import extend_schema_field
+from drf_spectacular.utils import extend_schema_field, inline_serializer
 from rest_framework import serializers
 
 from api.models import Contact
@@ -16,6 +17,7 @@ from api.serializers import (
 )
 from audit.bulk import log_field_change
 from core.timezones import resolve_timezone
+from monitoring.models import NotificationChannel
 
 from .engine import schedule
 from .models import OnCallAbsence, OnCallMember, OnCallRotation, OnCallShift, OnCallTeam
@@ -122,15 +124,36 @@ class OnCallTeamSerializer(NumIdModelSerializer):
         help_text="Weekdays with on-call hours, 0 (Mon) to 6 (Sun). Empty is day and night.",
     )
 
+    schedule_from = serializers.SerializerMethodField(
+        help_text="Where the schedule is kept: danbyte or pagerduty.")
+    pagerduty_channel = serializers.SerializerMethodField()
+    pagerduty_channel_id = TenantScopedPrimaryKeyRelatedField(
+        source="pagerduty_channel", queryset=NotificationChannel.objects.filter(kind="pagerduty"),
+        write_only=True, required=False, allow_null=True,
+        help_text="A PagerDuty channel with an API key.",
+    )
+
     class Meta:
         model = OnCallTeam
         fields = [
             "id", "name", "description", "color", "time_zone", "fallback", "fallback_id",
             "rotation", "hours_days", "hours_from", "hours_to", "off_hours_alerts",
             "pass_on_minutes", "second", "second_id",
+            "schedule_from", "pagerduty_channel", "pagerduty_channel_id", "pagerduty_schedule",
+            "pagerduty_schedule_name", "pagerduty_synced_at", "pagerduty_error",
             "created_at", "updated_at",
         ]
-        read_only_fields = ["id", "created_at", "updated_at"]
+        read_only_fields = ["id", "created_at", "updated_at", "pagerduty_schedule_name",
+                            "pagerduty_synced_at", "pagerduty_error"]
+
+    def get_schedule_from(self, obj) -> str:
+        return "pagerduty" if obj.pagerduty_schedule else "danbyte"
+
+    @extend_schema_field(inline_serializer("OnCallPagerDutyChannel", {
+        "id": serializers.UUIDField(), "name": serializers.CharField()}, allow_null=True))
+    def get_pagerduty_channel(self, obj):
+        c = obj.pagerduty_channel
+        return {"id": str(c.pk), "name": c.name} if c else None
 
     def validate_time_zone(self, value):
         return _zone(value)
@@ -146,6 +169,12 @@ class OnCallTeamSerializer(NumIdModelSerializer):
             return value
         return _still_there(value)
 
+    def validate_pagerduty_schedule(self, value):
+        # It becomes part of an address that is asked with the API key.
+        if not re.fullmatch(r"[A-Za-z0-9_-]*", value):
+            raise serializers.ValidationError("Not the ID of a schedule in PagerDuty.")
+        return value
+
     def validate_hours_days(self, value):
         return sorted(set(value))
 
@@ -155,6 +184,7 @@ class OnCallTeamSerializer(NumIdModelSerializer):
         def now(name):
             return attrs.get(name, getattr(self.instance, name, None))
 
+        self._check_pagerduty(attrs, now)
         fallback = attrs.get("fallback")
         if fallback is not None and not fallback.email and self.instance is not None and (
                 self.instance.notification_channels.exists()):
@@ -171,6 +201,33 @@ class OnCallTeamSerializer(NumIdModelSerializer):
                 {"hours_to": "Must differ from the start. For whole days, use 00:00 to 23:59."})
         return attrs
 
+    def _check_pagerduty(self, attrs, now) -> None:
+        if not now("pagerduty_schedule"):
+            if now("pagerduty_channel") is not None:
+                if attrs.get("pagerduty_channel") is not None:
+                    raise serializers.ValidationError(
+                        {"pagerduty_schedule": "Pick a schedule of PagerDuty."})
+                attrs["pagerduty_channel"] = None
+        else:
+            channel = now("pagerduty_channel")
+            if channel is None:
+                raise serializers.ValidationError(
+                    {"pagerduty_channel_id": "Pick the PagerDuty channel it is read through."})
+            if not channel.secret_set("api_key"):
+                raise serializers.ValidationError(
+                    {"pagerduty_channel_id": "This channel has no API key."})
+            mails = [] if self.instance is None else list(
+                self.instance.notification_channels.filter(kind="email").order_by("name")
+                .values_list("name", flat=True))
+            if mails:
+                raise serializers.ValidationError({"pagerduty_schedule": (
+                    "PagerDuty alerts this team then. Take it off these email channels first: "
+                    f"{', '.join(mails)}.")})
+        was = self.instance
+        if (now("pagerduty_channel"), now("pagerduty_schedule")) != (
+                (was.pagerduty_channel, was.pagerduty_schedule) if was else (None, "")):
+            attrs.update(pagerduty_schedule_name="", pagerduty_synced_at=None, pagerduty_error="")
+
     @transaction.atomic
     def create(self, validated_data):
         rotation = validated_data.pop("rotation", None)
@@ -183,7 +240,10 @@ class OnCallTeamSerializer(NumIdModelSerializer):
     def update(self, instance, validated_data):
         given = "rotation" in validated_data
         rotation = validated_data.pop("rotation", None)
+        was = instance.pagerduty_channel_id, instance.pagerduty_schedule
         team = super().update(instance, validated_data)
+        if was != (team.pagerduty_channel_id, team.pagerduty_schedule):
+            team.pagerduty_shifts.all().delete()
         if given:
             self._set_rotation(team, rotation)
         return team
@@ -215,9 +275,14 @@ class OnCallTeamSerializer(NumIdModelSerializer):
 
 
 class OnCallTeamMiniSerializer(serializers.ModelSerializer):
+    schedule_from = serializers.SerializerMethodField()
+
     class Meta:
         model = OnCallTeam
-        fields = ["id", "name", "color", "time_zone"]
+        fields = ["id", "name", "color", "time_zone", "schedule_from"]
+
+    def get_schedule_from(self, obj) -> str:
+        return "pagerduty" if obj.pagerduty_schedule else "danbyte"
 
 
 def _check_times(serializer, attrs) -> None:
@@ -269,6 +334,8 @@ class OnCallShiftSerializer(NumIdModelSerializer):
     def validate_team_id(self, value):
         if self.instance is not None and self.instance.team_id != value.pk:
             raise serializers.ValidationError("A shift stays with its team. Add a new one.")
+        if value.pagerduty_schedule:
+            raise serializers.ValidationError("The schedule of this team is kept in PagerDuty.")
         return value
 
     def validate_contact_id(self, value):

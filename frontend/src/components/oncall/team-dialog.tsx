@@ -3,12 +3,18 @@ import { keepPreviousData, useMutation, useQuery } from "@tanstack/react-query"
 import { ArrowDown, ArrowUp, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
-import { api } from "@/lib/api"
-import type { ContactMini, UserAvatarInfo } from "@/lib/api"
+import { api, apiErrorMessage } from "@/lib/api"
+import type {
+  ContactMini,
+  NotificationChannel,
+  UserAvatarInfo,
+} from "@/lib/api"
+import { apiAll } from "@/lib/api-all"
 import { pickedUser, useContactOptions } from "@/lib/contact-options"
 import { useDateFormat } from "@/lib/datetime"
 import { hhmm, useOnCallChanged, useOnCallTime } from "@/lib/oncall"
 import type { OnCallReason, OnCallTeam } from "@/lib/oncall"
+import { useMe } from "@/lib/use-me"
 import { useTimezoneOptions } from "@/lib/use-timezones"
 import { Button } from "@/components/ui/button"
 import {
@@ -119,6 +125,13 @@ export function TeamDialog({
     hhmm(team?.hours_to ?? null) || "18:00"
   )
   const [offHours, setOffHours] = useState(team?.off_hours_alerts ?? "fallback")
+  const [from, setFrom] = useState(team?.schedule_from ?? "danbyte")
+  const [pdChannel, setPdChannel] = useState(
+    team?.pagerduty_channel?.id ?? null
+  )
+  const [pdSchedule, setPdSchedule] = useState(team?.pagerduty_schedule || null)
+  const pagerDuty = usePagerDuty(team, pdChannel, from === "pagerduty")
+  const elsewhere = from === "pagerduty"
   const [tried, setTried] = useState(false)
 
   const rotation = members.length
@@ -157,22 +170,31 @@ export function TeamDialog({
 
   const save = useMutation({
     mutationFn: async () => {
-      // One after the other: two of them could make the same contact.
-      const ids: string[] = []
-      for (const m of members) ids.push(await contactIdOf(m.value))
-      const body = {
+      const same = {
         name: name.trim(),
         color,
         time_zone: zone,
         fallback_id: await contactIdOf(fallback ?? ""),
-        pass_on_minutes: passOn,
-        second_id: second && (await contactIdOf(second)),
-        rotation: rotation && { ...rotation, member_ids: ids },
-        hours_days: weekdays,
-        hours_from: weekdays.length ? hoursFrom : null,
-        hours_to: weekdays.length ? hoursTo : null,
-        off_hours_alerts: offHours,
+        pagerduty_channel_id: elsewhere ? pagerDuty.channel : null,
+        pagerduty_schedule: elsewhere ? pdSchedule : "",
       }
+      // One after the other: two of them could make the same contact.
+      const ids: string[] = []
+      if (!elsewhere)
+        for (const m of members) ids.push(await contactIdOf(m.value))
+      // What Danbyte plans itself stays as it was, for a way back.
+      const body = elsewhere
+        ? same
+        : {
+            ...same,
+            pass_on_minutes: passOn,
+            second_id: second && (await contactIdOf(second)),
+            rotation: rotation && { ...rotation, member_ids: ids },
+            hours_days: weekdays,
+            hours_from: weekdays.length ? hoursFrom : null,
+            hours_to: weekdays.length ? hoursTo : null,
+            off_hours_alerts: offHours,
+          }
       return api<OnCallTeam>(
         team ? `/api/oncall/teams/${team.id}/` : "/api/oncall/teams/",
         { method: team ? "PATCH" : "POST", body: JSON.stringify(body) }
@@ -180,7 +202,9 @@ export function TeamDialog({
     },
     onSuccess: (saved) => {
       changed()
-      toast.success(`Saved ${saved.name}`)
+      if (saved.pagerduty_error)
+        toast.error(`Saved ${saved.name}. ${saved.pagerduty_error}`)
+      else toast.success(`Saved ${saved.name}`)
       onClose()
     },
     onError: (err) => {
@@ -192,8 +216,9 @@ export function TeamDialog({
     name: !name.trim(),
     fallback: !fallback,
     zone: !zone,
-    start: !!rotation && !start,
-    time: !!rotation && !time,
+    start: !elsewhere && !!rotation && !start,
+    time: !elsewhere && !!rotation && !time,
+    schedule: elsewhere && !(pagerDuty.channel && pdSchedule),
   }
   const need = (field: keyof typeof missing, text: string) =>
     tried && missing[field] ? text : undefined
@@ -206,7 +231,9 @@ export function TeamDialog({
             {team ? `Edit ${team.name}` : "New on-call team"}
           </DialogTitle>
           <DialogDescription>
-            A handover stays at the same local time when the clocks change.
+            {elsewhere
+              ? "PagerDuty alerts who is on call. Danbyte only shows the schedule."
+              : "A handover stays at the same local time when the clocks change."}
           </DialogDescription>
         </DialogHeader>
         <form
@@ -257,196 +284,256 @@ export function TeamDialog({
               error={fieldErrors.time_zone || need("zone", "Pick a time zone.")}
             />
           </div>
-          <Field
-            label="Rotation"
-            group
-            error={fieldErrors.rotation || fieldErrors.user_id}
-            hint={
-              members.length
-                ? undefined
-                : "Leave empty for a team that only plans single shifts."
-            }
-          >
-            <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2">
-              {members.map((m, i) => (
-                <div
-                  key={m.value}
-                  className="flex items-center gap-2 rounded-md border border-border py-1 pr-1 pl-2"
-                >
-                  <span className="num w-4 text-xs text-muted-foreground">
-                    {i + 1}
-                  </span>
-                  <UserAvatar
-                    name={m.name}
-                    avatar={m.avatar}
-                    id={m.avatarId}
-                    size="sm"
-                  />
-                  <span className="mr-auto min-w-0 truncate">
-                    {m.name}
-                    {m.gone && (
-                      <span className="text-destructive">
-                        {" "}
-                        (account no longer active)
-                      </span>
-                    )}
-                  </span>
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant="ghost"
-                    aria-label={`Move ${m.name} up`}
-                    disabled={!i}
-                    onClick={() => move(i, -1)}
-                  >
-                    <ArrowUp className="h-4 w-4" />
-                  </Button>
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant="ghost"
-                    aria-label={`Move ${m.name} down`}
-                    disabled={i === members.length - 1}
-                    onClick={() => move(i, 1)}
-                  >
-                    <ArrowDown className="h-4 w-4" />
-                  </Button>
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant="ghost"
-                    aria-label={`Remove ${m.name}`}
-                    onClick={() => setMembers(members.filter((x) => x !== m))}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
-                </div>
-              ))}
-              <WhoField
-                label="Add a person"
-                labelHidden
-                value={null}
-                onChange={add}
-                without={members.map((m) => m.value)}
-                placeholder="Add a contact or person"
+          {(pagerDuty.channels.length > 0 || elsewhere) && (
+            <div className="grid gap-4 sm:grid-cols-2">
+              <FormSelect
+                label="Schedule kept in"
+                value={from}
+                onChange={(v) =>
+                  setFrom(v === "pagerduty" ? "pagerduty" : "danbyte")
+                }
+                options={[
+                  { value: "danbyte", label: "Danbyte" },
+                  { value: "pagerduty", label: "PagerDuty" },
+                ]}
+                info="PagerDuty then alerts who is on call and decides who is next. Danbyte shows the schedule and doesn't change it."
+                error={elsewhere ? undefined : fieldErrors.pagerduty_schedule}
               />
-            </div>
-          </Field>
-          {rotation && (
-            <>
-              <div className="grid gap-4 sm:grid-cols-3">
-                <FormSelect
-                  label="Each turn lasts"
-                  value={days}
-                  onChange={(v) => v && setDays(v)}
-                  options={
-                    EVERY.some((o) => o.value === days)
-                      ? EVERY
-                      : [
-                          ...EVERY,
-                          { value: days, label: turnText(Number(days)) },
-                        ]
+              {elsewhere && pagerDuty.channels.length > 1 && (
+                <FormCombobox
+                  label="PagerDuty channel"
+                  value={pagerDuty.channel}
+                  onChange={(v) => {
+                    setPdChannel(v)
+                    setPdSchedule(null)
+                  }}
+                  options={pagerDuty.channels.map((c) => ({
+                    value: c.id,
+                    label: c.name,
+                  }))}
+                />
+              )}
+              {elsewhere && (
+                <FormCombobox
+                  label="Schedule"
+                  required
+                  value={pdSchedule}
+                  onChange={setPdSchedule}
+                  options={pagerDuty.schedules}
+                  placeholder={
+                    pagerDuty.loading ? "Loading…" : "Pick a schedule"
+                  }
+                  searchPlaceholder="Search schedules…"
+                  emptyText="No schedules in PagerDuty."
+                  error={
+                    fieldErrors.pagerduty_schedule ||
+                    fieldErrors.pagerduty_channel_id ||
+                    pagerDuty.error ||
+                    need("schedule", "Pick a schedule.")
                   }
                 />
-                <FormDate
-                  label="First turn starts"
-                  value={start}
-                  onChange={setStart}
-                  clearable={false}
-                  error={need("start", "Fill in the first day.")}
+              )}
+            </div>
+          )}
+          {!elsewhere && (
+            <>
+              <Field
+                label="Rotation"
+                group
+                error={fieldErrors.rotation || fieldErrors.user_id}
+                hint={
+                  members.length
+                    ? undefined
+                    : "Leave empty for a team that only plans single shifts."
+                }
+              >
+                <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2">
+                  {members.map((m, i) => (
+                    <div
+                      key={m.value}
+                      className="flex items-center gap-2 rounded-md border border-border py-1 pr-1 pl-2"
+                    >
+                      <span className="num w-4 text-xs text-muted-foreground">
+                        {i + 1}
+                      </span>
+                      <UserAvatar
+                        name={m.name}
+                        avatar={m.avatar}
+                        id={m.avatarId}
+                        size="sm"
+                      />
+                      <span className="mr-auto min-w-0 truncate">
+                        {m.name}
+                        {m.gone && (
+                          <span className="text-destructive">
+                            {" "}
+                            (account no longer active)
+                          </span>
+                        )}
+                      </span>
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`Move ${m.name} up`}
+                        disabled={!i}
+                        onClick={() => move(i, -1)}
+                      >
+                        <ArrowUp className="h-4 w-4" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`Move ${m.name} down`}
+                        disabled={i === members.length - 1}
+                        onClick={() => move(i, 1)}
+                      >
+                        <ArrowDown className="h-4 w-4" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`Remove ${m.name}`}
+                        onClick={() =>
+                          setMembers(members.filter((x) => x !== m))
+                        }
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
+                    </div>
+                  ))}
+                  <WhoField
+                    label="Add a person"
+                    labelHidden
+                    value={null}
+                    onChange={add}
+                    without={members.map((m) => m.value)}
+                    placeholder="Add a contact or person"
+                  />
+                </div>
+              </Field>
+              {rotation && (
+                <>
+                  <div className="grid gap-4 sm:grid-cols-3">
+                    <FormSelect
+                      label="Each turn lasts"
+                      value={days}
+                      onChange={(v) => v && setDays(v)}
+                      options={
+                        EVERY.some((o) => o.value === days)
+                          ? EVERY
+                          : [
+                              ...EVERY,
+                              { value: days, label: turnText(Number(days)) },
+                            ]
+                      }
+                    />
+                    <FormDate
+                      label="First turn starts"
+                      value={start}
+                      onChange={setStart}
+                      clearable={false}
+                      error={need("start", "Fill in the first day.")}
+                    />
+                    <FormTime
+                      label="Handover at"
+                      value={time}
+                      onChange={setTime}
+                      clearable={false}
+                      error={need("time", "Fill in a time.")}
+                    />
+                  </div>
+                  <ComingTurns
+                    members={members}
+                    body={{ ...rotation, time_zone: zone }}
+                  />
+                </>
+              )}
+              <div className="grid gap-3 border-t border-border pt-4">
+                <FormCheckbox
+                  label="Only on call at certain hours"
+                  checked={weekdays.length > 0}
+                  onChange={(v) => setWeekdays(v ? [0, 1, 2, 3, 4] : [])}
                 />
-                <FormTime
-                  label="Handover at"
-                  value={time}
-                  onChange={setTime}
-                  clearable={false}
-                  error={need("time", "Fill in a time.")}
-                />
+                {weekdays.length > 0 && (
+                  <div className="grid gap-4 pl-6">
+                    <Field label="Days" group error={fieldErrors.hours_days}>
+                      <div className="flex flex-wrap gap-x-4 gap-y-2">
+                        {WEEKDAYS.map((d, i) => (
+                          <FormCheckbox
+                            key={d}
+                            label={d}
+                            checked={weekdays.includes(i)}
+                            onChange={(v) =>
+                              setWeekdays(
+                                v
+                                  ? [...weekdays, i].sort()
+                                  : weekdays.filter((x) => x !== i)
+                              )
+                            }
+                          />
+                        ))}
+                      </div>
+                    </Field>
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <FormFromTo
+                        kind="time"
+                        overnight
+                        required
+                        from={hoursFrom}
+                        to={hoursTo}
+                        onChange={(a, b) => {
+                          setHoursFrom(a)
+                          setHoursTo(b)
+                        }}
+                        toInfo="A time at or before the start is on the next day."
+                        fromError={fieldErrors.hours_from}
+                        toError={fieldErrors.hours_to}
+                      />
+                    </div>
+                    <FormSelect
+                      label="Alerts at other times"
+                      hint="For channels that mail this team."
+                      value={offHours}
+                      onChange={(v) =>
+                        setOffHours(v === "wait" ? "wait" : "fallback")
+                      }
+                      options={[
+                        {
+                          value: "fallback",
+                          label: "Go to the fallback contact",
+                        },
+                        { value: "wait", label: "Wait until the hours begin" },
+                      ]}
+                      error={fieldErrors.off_hours_alerts}
+                    />
+                  </div>
+                )}
               </div>
-              <ComingTurns
-                members={members}
-                body={{ ...rotation, time_zone: zone }}
-              />
+              <div className="grid gap-4 border-t border-border pt-4 sm:grid-cols-2">
+                <FormSelect
+                  label="If nobody acknowledges an alert"
+                  value={String(passOn)}
+                  onChange={(v) => v && setPassOn(Number(v))}
+                  options={passOnOptions(passOn)}
+                  info="For channels that mail this team. The alert goes to the second person, and after the same time to the fallback contact."
+                  error={fieldErrors.pass_on_minutes}
+                />
+                {passOn > 0 && (
+                  <WhoField
+                    label="Second person"
+                    held={team?.second}
+                    value={second}
+                    onChange={setSecond}
+                    placeholder="Next in the rotation"
+                    error={fieldErrors.second_id}
+                  />
+                )}
+              </div>
             </>
           )}
-          <div className="grid gap-3 border-t border-border pt-4">
-            <FormCheckbox
-              label="Only on call at certain hours"
-              checked={weekdays.length > 0}
-              onChange={(v) => setWeekdays(v ? [0, 1, 2, 3, 4] : [])}
-            />
-            {weekdays.length > 0 && (
-              <div className="grid gap-4 pl-6">
-                <Field label="Days" group error={fieldErrors.hours_days}>
-                  <div className="flex flex-wrap gap-x-4 gap-y-2">
-                    {WEEKDAYS.map((d, i) => (
-                      <FormCheckbox
-                        key={d}
-                        label={d}
-                        checked={weekdays.includes(i)}
-                        onChange={(v) =>
-                          setWeekdays(
-                            v
-                              ? [...weekdays, i].sort()
-                              : weekdays.filter((x) => x !== i)
-                          )
-                        }
-                      />
-                    ))}
-                  </div>
-                </Field>
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <FormFromTo
-                    kind="time"
-                    overnight
-                    required
-                    from={hoursFrom}
-                    to={hoursTo}
-                    onChange={(a, b) => {
-                      setHoursFrom(a)
-                      setHoursTo(b)
-                    }}
-                    toInfo="A time at or before the start is on the next day."
-                    fromError={fieldErrors.hours_from}
-                    toError={fieldErrors.hours_to}
-                  />
-                </div>
-                <FormSelect
-                  label="Alerts at other times"
-                  hint="For channels that mail this team."
-                  value={offHours}
-                  onChange={(v) =>
-                    setOffHours(v === "wait" ? "wait" : "fallback")
-                  }
-                  options={[
-                    { value: "fallback", label: "Go to the fallback contact" },
-                    { value: "wait", label: "Wait until the hours begin" },
-                  ]}
-                  error={fieldErrors.off_hours_alerts}
-                />
-              </div>
-            )}
-          </div>
-          <div className="grid gap-4 border-t border-border pt-4 sm:grid-cols-2">
-            <FormSelect
-              label="If nobody acknowledges an alert"
-              value={String(passOn)}
-              onChange={(v) => v && setPassOn(Number(v))}
-              options={passOnOptions(passOn)}
-              info="For channels that mail this team. The alert goes to the second person, and after the same time to the fallback contact."
-              error={fieldErrors.pass_on_minutes}
-            />
-            {passOn > 0 && (
-              <WhoField
-                label="Second person"
-                held={team?.second}
-                value={second}
-                onChange={setSecond}
-                placeholder="Next in the rotation"
-                error={fieldErrors.second_id}
-              />
-            )}
-          </div>
           <FormFooter
             writes={
               team ? "PATCH /api/oncall/teams/{}/" : "POST /api/oncall/teams/"
@@ -459,6 +546,58 @@ export function TeamDialog({
       </DialogContent>
     </Dialog>
   )
+}
+
+/** The PagerDuty channels that can read a schedule, and the schedules of the
+ * picked one. What the team has is listed also when it can't be asked for. */
+function usePagerDuty(
+  team: OnCallTeam | null,
+  picked: string | null,
+  on: boolean
+) {
+  const { canDo } = useMe()
+  const q = useQuery({
+    queryKey: ["channels", "pagerduty"],
+    queryFn: () => apiAll<NotificationChannel>("/api/monitoring/channels/"),
+    enabled: canDo("notificationchannel", "view"),
+    select: (d) =>
+      d.results
+        .filter((c) => c.kind === "pagerduty" && c.api_key_set)
+        .map((c) => ({ id: c.id, name: c.name })),
+  })
+  const held = team?.pagerduty_channel
+  const channels = [...(q.data ?? [])]
+  if (held && !channels.some((c) => c.id === held.id)) channels.unshift(held)
+  const channel = picked ?? channels.at(0)?.id ?? null
+  const list = useQuery({
+    queryKey: ["pagerduty-schedules", channel],
+    queryFn: () =>
+      api<{ id: string; name: string }[]>(
+        `/api/oncall/pagerduty-schedules/?channel=${channel}`
+      ),
+    enabled: on && !!channel && !!q.data,
+    retry: false,
+  })
+  const schedules = (list.data ?? []).map((s) => ({
+    value: s.id,
+    label: s.name,
+  }))
+  if (
+    team?.pagerduty_schedule &&
+    channel === held?.id &&
+    !schedules.some((s) => s.value === team.pagerduty_schedule)
+  )
+    schedules.unshift({
+      value: team.pagerduty_schedule,
+      label: team.pagerduty_schedule_name || team.pagerduty_schedule,
+    })
+  return {
+    channels,
+    channel,
+    schedules,
+    loading: list.isLoading,
+    error: list.error ? apiErrorMessage(list.error) : undefined,
+  }
 }
 
 /** What the server makes of a rotation that is not saved yet. */

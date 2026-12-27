@@ -22,7 +22,7 @@ Press **Notify me** on its page. You get a mail at your own address each time it
 |---|---|
 | Slack, Discord | The URL of an incoming webhook |
 | Microsoft Teams | The URL of a workflow, and optionally [on-call teams](on-call.md#teams) to mention |
-| PagerDuty | A routing key |
+| PagerDuty | A routing key, and optionally [an API key](#pagerduty) |
 | Telegram | A bot token and a chat ID |
 | Webhook | A URL. The alert is sent as JSON. `ip` is null for a [watched endpoint](certificates.md#watched-endpoints), and `target` names it |
 | Email | Addresses, or [on-call teams](on-call.md#alerts). Needs a [mail server](../features/email.md) |
@@ -35,6 +35,17 @@ Messages have links to Danbyte when the [address of Danbyte](../features/email.m
 
 Teams answers *accepted* before anything is posted. When the test succeeds but no message shows, look at the run history of the workflow
 in Teams.
+
+### PagerDuty {#pagerduty}
+
+The **Routing key** is the key of an *Events API v2* integration on a service in PagerDuty. Alerts open incidents with it, and resolve them.
+Acknowledging an alert acknowledges its incident.
+
+Pick the **Region** of your account. The address of a European account has `eu` in it.
+
+With an **API key**, an incident that is acknowledged in PagerDuty is acknowledged in Danbyte too, and an on-call team can have
+[its schedule in PagerDuty](on-call.md#pagerduty). An administrator of PagerDuty makes one under **Integrations → API Access Keys**. A read-only key
+is enough. Danbyte tries it when you save.
 
 ### Telegram
 

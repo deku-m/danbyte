@@ -18,6 +18,7 @@ The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/
 | `teams/<id>/calendar-link/` | Your own link to a team's calendar. `POST` makes one and answers once with its `path`, and with `mine` for only your shifts. `GET` says when it was made, `DELETE` ends it |
 | `GET calendar.ics?key=<key>` | Behind that link. Needs no sign-in |
 | `POST acknowledge/` | Behind the link in a mail. Takes its `token` instead of a sign-in, and acknowledges with `confirm: true` |
+| `GET pagerduty-schedules/?channel=<id>` | The schedules in PagerDuty (`id`, `name`), read with the API key of that channel |
 | `POST people/` | The contact of a user (`user_id`), made when they have none |
 
 ## Who is on call {#current}
@@ -27,7 +28,8 @@ The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/
   "active": true,
   "badge": {"show": true, "hide_inactive": false},
   "teams": [{
-    "team": {"id": "…", "name": "Network", "color": "#2563eb", "time_zone": "Europe/Amsterdam"},
+    "team": {"id": "…", "name": "Network", "color": "#2563eb", "time_zone": "Europe/Amsterdam",
+             "schedule_from": "danbyte"},
     "state": "on",
     "contact": {"id": "…", "name": "Sanne de Vries", "email": "…", "phone": "…"},
     "instead": null,
@@ -47,9 +49,10 @@ The endpoints behind [on-call](../../monitoring/on-call.md), under `/api/oncall/
 - `source` is `rotation`, `shift`, `cover`, `none` or `off`.
 - `instead` is whose turn it was. `reason` says why: `away`, or `account` when that account is no longer active.
 - `ends_at` is null when nothing is planned to change.
+- `outdated` is empty, or says why a schedule kept in PagerDuty could not be read since `outdated_since`.
 
 `schedule/` has the same fields for each stretch of time, in `teams[].segments`. The stretches follow each other without gaps. The first and
-the last can reach outside the days you asked for.
+the last can reach outside the days you asked for. A schedule kept in PagerDuty is known for 120 days ahead and stops there.
 
 ## A team {#teams}
 
@@ -83,6 +86,9 @@ Authorization: Token <token>
   hours begin.
 - `pass_on_minutes` is how long an alert waits for somebody to acknowledge it before the next person gets it. 0 is never. `second_id` is who
   that is; `null` is the next person of the rotation.
+- For a schedule that is kept in PagerDuty, set `pagerduty_channel_id` and `pagerduty_schedule`, the ID of the schedule there. `schedule_from` is
+  `pagerduty` then, and the rotation, the hours and `pass_on_minutes` don't count. `pagerduty_synced_at` is when it was last read and
+  `pagerduty_error` why it couldn't be. Set `pagerduty_schedule` to `""` to go back. Shifts can't be planned for such a team.
 - A team that a channel mails can't be deleted. The answer is 400 with the names of the channels.
 - A contact in a rotation, or one that is a `fallback`, can't be deleted. The answer is 409.
 

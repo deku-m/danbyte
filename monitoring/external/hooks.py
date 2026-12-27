@@ -7,7 +7,7 @@ register what they want called, so adding a system adds a registration, not
 another receiver on monitoring's signals.
 
 * **Acknowledgement writers** are keyed by the check kind whose alerts they
-  answer for. Each is registered with the system it writes to, and is not
+  answer for, or by :data:`ANY`. Each is registered with the system it writes to, and is not
   called for an acknowledgement that *came from* that system (``source``) -
   a mark read from a remote system must never be echoed back to it.
 * **Window listeners** receive a tenant id whenever one of its windows
@@ -20,6 +20,8 @@ from collections.abc import Callable
 
 #: check kind -> {system: writer(alert, acknowledged, actor=..., source=...)}
 _ACK_WRITERS: dict[str, dict[str, Callable]] = {}
+#: In place of a check kind: whatever the check.
+ANY = "*"
 #: name -> listener(tenant_id)
 _WINDOW_LISTENERS: dict[str, Callable] = {}
 
@@ -41,7 +43,7 @@ def register_window_listener(name: str, fn: Callable) -> None:
 
 
 def ack_writers(check_kind: str) -> dict[str, Callable]:
-    return dict(_ACK_WRITERS.get(check_kind, {}))
+    return {**_ACK_WRITERS.get(ANY, {}), **_ACK_WRITERS.get(check_kind, {})}
 
 
 def window_listeners() -> dict[str, Callable]:

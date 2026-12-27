@@ -108,6 +108,26 @@ team that lets its alerts wait. The message itself is always posted.
 Teams finds somebody by the address they sign in to Microsoft with. Danbyte uses their email address. When yours is another one, fill it in under
 **Preferences → Profile → Microsoft Teams**. Somebody who isn't a member of the team in Microsoft Teams can't be mentioned.
 
+## PagerDuty {#pagerduty}
+
+[PagerDuty](https://www.pagerduty.com) is a paid service that calls, texts and sends notifications to phones. Danbyte works without it.
+
+With an API key on a [PagerDuty channel](notifications.md#pagerduty):
+
+- **Acknowledge in both places.** Acknowledging an alert in Danbyte acknowledges its incident in PagerDuty, and the other way around. Danbyte asks
+  PagerDuty every minute, so it doesn't have to be reachable from the internet. Taking an acknowledgement back in Danbyte stays in Danbyte.
+- **A schedule from PagerDuty.** Edit the team, choose *PagerDuty* under **Schedule kept in** and pick the **Schedule**. The badge, the page, the
+  calendar and the API then show who is on call there, up to four months ahead.
+
+For a team with its schedule in PagerDuty:
+
+- Danbyte never changes the schedule. Plan shifts and time away in PagerDuty.
+- PagerDuty alerts who is on call and decides who is next. Danbyte sends the team no emails, so nobody is alerted twice. An email channel can't
+  have such a team. A Microsoft Teams channel can, and mentions who is on call.
+- People are matched by their email address. Somebody that Danbyte doesn't know gets a contact.
+- When several people are on call at the same time, Danbyte shows one of them.
+- When PagerDuty doesn't answer, the last schedule that was read stays. After 15 minutes the page says so, with the reason.
+
 ## Emails about your shifts {#shift-emails}
 
 A user of Danbyte gets an email the day before their shift, when it begins and when it is over. The email at the beginning lists the open
@@ -148,6 +168,7 @@ deletes its past too.
 | See the page and the badge | *view* on on-call teams |
 | Change teams and rotations | *add*, *change* or *delete* on on-call teams |
 | Plan shifts | *add*, *change* or *delete* on on-call shifts |
+| Pick a schedule of PagerDuty | *change* on on-call teams and *view* on notification channels |
 | Plan time away | the same on on-call time away, and *view* to see it |
 
 Who is on call for a team can be seen by everybody who sees the team, with phone number and email. Site roles don't have these permissions,

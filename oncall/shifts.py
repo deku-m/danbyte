@@ -74,7 +74,9 @@ def send_shift_mails(now=None) -> int:
 
     now = now or timezone.now()
     OnCallShiftMail.objects.filter(shift_at__lt=now - KEEP).delete()
-    teams = [t for t in with_plan(leave_out(OnCallTeam.objects.all())).select_related("tenant")
+    teams = [t for t in with_plan(leave_out(
+        # PagerDuty tells its own people.
+        OnCallTeam.objects.filter(pagerduty_schedule=""))).select_related("tenant")
              if mails(t.tenant_id)]
     ready = segments(teams, now - WEEK, now + WEEK)
     n = 0

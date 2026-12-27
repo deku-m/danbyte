@@ -19,7 +19,8 @@ export function OnCallTeamsField({
   onChange,
 }: {
   value: Team[]
-  /** They are mentioned in a chat instead of mailed. */
+  /** They are mentioned in a chat instead of mailed. PagerDuty alerts its own
+   * teams, so those get no mails. */
   mention?: boolean
   onChange: (teams: Team[]) => void
 }) {
@@ -32,7 +33,9 @@ export function OnCallTeamsField({
   })
   if (!canView && !value.length) return null
   const picked = new Set(value.map((t) => t.id))
-  const free = (q.data?.results ?? []).filter((t) => !picked.has(t.id))
+  const free = (q.data?.results ?? []).filter(
+    (t) => !picked.has(t.id) && (mention || t.schedule_from === "danbyte")
+  )
   return (
     <Field
       label="On-call teams"

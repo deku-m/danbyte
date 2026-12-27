@@ -2377,6 +2377,14 @@ class NotificationChannelViewSet(TenantScopedViewSet):
             qs = qs.filter(auto_created=False)
         return qs
 
+    def perform_destroy(self, instance):
+        names = ", ".join(instance.pagerduty_teams.order_by("name").values_list("name", flat=True))
+        if names:
+            raise ValidationError({"detail": (
+                "The schedule of these on-call teams is read through this channel: "
+                f"{names}.")})
+        super().perform_destroy(instance)
+
     @action(detail=True, methods=["post"])
     def test(self, request, pk=None):
         """Send a synthetic test alert through this channel."""

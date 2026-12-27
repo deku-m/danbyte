@@ -11,6 +11,7 @@ from .viewsets import (
     OnCallShiftViewSet,
     OnCallTeamViewSet,
     current_view,
+    pagerduty_schedules_view,
     person_view,
     schedule_view,
 )
@@ -26,5 +27,6 @@ urlpatterns = [
     path("calendar.ics", calendar_ics, name="oncall-calendar-ics"),
     path("acknowledge/", acknowledge_view, name="oncall-acknowledge"),
     path("people/", person_view, name="oncall-person"),
+    path("pagerduty-schedules/", pagerduty_schedules_view, name="oncall-pagerduty-schedules"),
     *router.urls,
 ]

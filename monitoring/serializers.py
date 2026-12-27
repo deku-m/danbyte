@@ -1595,6 +1595,7 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
     bot_token_set = serializers.SerializerMethodField()
     url_set = serializers.SerializerMethodField()
     routing_key_set = serializers.SerializerMethodField()
+    api_key_set = serializers.SerializerMethodField()
     oncall_teams = serializers.SerializerMethodField()
     oncall_team_ids = TenantScopedPrimaryKeyRelatedField(
         source="oncall_teams", queryset=OnCallTeam.objects.all(), many=True, write_only=True,
@@ -1610,13 +1611,13 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
             "enabled", "self_subscribable", "send_status_changes",
             "status_change_mode", "status_change_interval_minutes",
             "status_change_last_run", "match_prefix", "match_ip", "match_device",
-            "bot_token", "bot_token_set", "url_set", "routing_key_set",
+            "bot_token", "bot_token_set", "url_set", "routing_key_set", "api_key_set",
             "oncall_teams", "oncall_team_ids", "oncall_shift_changes",
             "auto_created", "created_at", "updated_at",
         ]
         read_only_fields = [
             "created_at", "updated_at", "status_change_last_run", "auto_created",
-            "bot_token_set", "url_set", "routing_key_set",
+            "bot_token_set", "url_set", "routing_key_set", "api_key_set",
         ]
 
     # config validation per transport: which key the channel needs to deliver.
@@ -1641,6 +1642,9 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
         return obj.secret_set("routing_key") or bool(
             (obj.config or {}).get("routing_key")
         )
+
+    def get_api_key_set(self, obj) -> bool:
+        return obj.secret_set("api_key")
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -1745,6 +1749,11 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
             raise serializers.ValidationError(
                 {"config": "email needs a 'recipients' list or an on-call team."}
             )
+        elsewhere = [t.name for t in attrs.get("oncall_teams") or () if t.pagerduty_schedule]
+        if elsewhere and kind == "email":
+            raise serializers.ValidationError({"oncall_team_ids": (
+                "PagerDuty alerts these teams, so Danbyte doesn't mail them: "
+                f"{', '.join(elsewhere)}.")})
         no_address = [t.name for t in attrs.get("oncall_teams") or ()
                       if not t.fallback.email]
         if no_address and kind == "email":
@@ -1760,6 +1769,7 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
             raise serializers.ValidationError(
                 {"config": "pagerduty needs an Events v2 'routing_key'."}
             )
+        self._validate_pagerduty(attrs, kind, config)
         if kind == "telegram":
             self._validate_telegram(attrs, config)
         scopes = [
@@ -1771,6 +1781,34 @@ class NotificationChannelSerializer(TenantScopedModelSerializer):
                 "Scope to at most one of subnet, IP or device."
             )
         return attrs
+
+    def _validate_pagerduty(self, attrs, kind, config) -> None:
+        """The region, an API key that PagerDuty takes, and no team left
+        without the channel its schedule is read through."""
+        from .pagerduty import REGIONS, PagerDutyError, check_key
+
+        if self.instance is not None and (
+                kind != "pagerduty" or not self._has_secret(attrs, "api_key")):
+            read = ", ".join(self.instance.pagerduty_teams.order_by("name")
+                             .values_list("name", flat=True))
+            if read:
+                raise serializers.ValidationError({"config": (
+                    "The schedule of these on-call teams is read with the API key of this "
+                    f"channel: {read}.")})
+        if kind != "pagerduty":
+            return
+        if config.get("region") not in (None, "", *REGIONS):
+            raise serializers.ValidationError({"config": "'region' is us or eu."})
+        key = self._incoming_secrets(attrs).get("api_key")
+        was = getattr(self.instance, "config", None) or {}
+        if not key and self.instance is not None and (
+                (config.get("region") or "us") != (was.get("region") or "us")):
+            key = (self.instance.secrets or {}).get("api_key")  # the same key elsewhere
+        if key:
+            try:
+                check_key({"region": config.get("region"), "api_key": key})
+            except PagerDutyError as exc:
+                raise serializers.ValidationError({"config": str(exc)}) from None
 
     def _validate_telegram(self, attrs, config) -> None:
         """Telegram is not URL-based: it needs a bot token (write-only, kept in

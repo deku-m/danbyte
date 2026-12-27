@@ -17,6 +17,8 @@ export interface OnCallTeamMini {
   name: string
   color: string
   time_zone: string
+  /** Danbyte only reads a schedule that is kept in PagerDuty. */
+  schedule_from: "danbyte" | "pagerduty"
 }
 
 export interface OnCallRotation {
@@ -42,6 +44,13 @@ export interface OnCallTeam extends OnCallTeamMini {
   pass_on_minutes: number
   /** Who gets it then; null is the next person of the rotation. */
   second: ContactMini | null
+  pagerduty_channel: { id: string; name: string } | null
+  pagerduty_schedule: string
+  pagerduty_schedule_name: string
+  /** When it was read last; null when never. */
+  pagerduty_synced_at: string | null
+  /** Why it could not be read the last time. */
+  pagerduty_error: string
 }
 
 export interface OnCallShift {
@@ -97,6 +106,10 @@ export interface OnCallNow {
   ends_at: string | null
   fallback: ContactMini
   use_fallback: boolean
+  /** Why a schedule kept in PagerDuty could not be read, or empty. */
+  outdated: string
+  /** When it was read last; null when never. */
+  outdated_since: string | null
   next: { contact: ContactMini | null; starts_at: string } | null
 }
 

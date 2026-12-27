@@ -62,6 +62,7 @@ const channel = (over: Partial<NotificationChannel>): NotificationChannel => ({
   bot_token_set: false,
   url_set: false,
   routing_key_set: false,
+  api_key_set: false,
   oncall_teams: [],
   oncall_shift_changes: false,
   auto_created: false,
@@ -139,5 +140,28 @@ describe("ChannelForm credentials", () => {
     const input = screen.getByPlaceholderText("Stored - type to replace")
     expect(input).toHaveProperty("value", "")
     expect(input).toHaveProperty("type", "password")
+  })
+
+  it("keeps, replaces or removes a PagerDuty API key", async () => {
+    const pd = channel({
+      kind: "pagerduty",
+      routing_key_set: true,
+      api_key_set: true,
+      config: { region: "eu" },
+    })
+    const save = async () => {
+      apiMock.mockClear()
+      fireEvent.click(screen.getByRole("button", { name: "Save channel" }))
+      await waitFor(() => expect(apiMock).toHaveBeenCalled())
+      return sentBody().config
+    }
+    renderForm(pd)
+    expect(await save()).toEqual({ region: "eu" })
+    fireEvent.change(screen.getByLabelText("API key"), {
+      target: { value: " u+new " },
+    })
+    expect(await save()).toEqual({ region: "eu", api_key: "u+new" })
+    fireEvent.click(screen.getByLabelText("Remove the stored API key"))
+    expect(await save()).toEqual({ region: "eu", api_key: "" })
   })
 })

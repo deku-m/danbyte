@@ -72,6 +72,8 @@ class Plan:
     away: tuple[Away, ...] = ()
     #: Contacts whose account was deactivated or deleted.
     gone: frozenset[Id] = field(default_factory=frozenset)
+    #: Nothing is known from here on, which is not the same as nobody.
+    until: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -160,7 +162,9 @@ def is_free(plan: Plan, contact: Id, now: datetime) -> bool:
 
 def schedule(plan: Plan, start: datetime, end: datetime) -> list[Segment]:
     """The window cut into stretches with one answer each: in order, without
-    gaps or overlaps."""
+    gaps or overlaps. It stops where nothing more is known."""
+    if plan.until is not None:
+        end = min(end, plan.until)
     if end <= start:
         return []
     turns = list(_turns(plan, start, end))
@@ -221,7 +225,7 @@ def current(plan: Plan, now: datetime) -> tuple[Segment, Segment | None, bool]:
     end of the first is known: nothing may be planned to change."""
     span = 8 * DAY
     while True:
-        segs = schedule(plan, now, now + span)
+        segs = schedule(plan, now, now + span) or [Segment(now, now + span, None, NOBODY)]
         nxt = next((s for s in segs[1:] if s.source != OFF and
                     (s.contact, s.source == NOBODY) !=
                     (segs[0].contact, segs[0].source == NOBODY)), None)

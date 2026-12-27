@@ -13453,6 +13453,8 @@ export interface NotificationChannel {
   bot_token_set: boolean
   url_set: boolean
   routing_key_set: boolean
+  /** PagerDuty: the key Danbyte asks it with. */
+  api_key_set: boolean
   /** Email and Teams: whoever is on call for these gets the mails too, or is
    *  mentioned. Written as `oncall_team_ids`. */
   oncall_teams: { id: string; name: string; color: string }[]
