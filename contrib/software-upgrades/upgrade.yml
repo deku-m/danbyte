@@ -1,0 +1,60 @@
+---
+# Upgrade one device to the image Danbyte sends. See README.md.
+- name: Check what Danbyte sent
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Refuse what is missing or could be something else on a command line
+      ansible.builtin.assert:
+        that:
+          - upgrade_with in ['iosxe', 'nxos', 'eos', 'junos']
+          - upgrade.device.primary_ip is truthy
+          - upgrade.version is match('^[0-9A-Za-z][0-9A-Za-z.()_-]*$')
+          - upgrade.image.file_name is match('^[0-9A-Za-z][0-9A-Za-z._+-]*$')
+          - upgrade.image.checksum is match('^[0-9a-fA-F]+$')
+          - upgrade.image.checksum_type in ['md5', 'sha512']
+          - upgrade.image.source_url is match('^https?://[0-9A-Za-z._~:/%+-]+$')
+        fail_msg: >-
+          Danbyte must send a device with a primary address, and an image with a file name, an MD5 or SHA-512
+          checksum and a source URL.
+
+    - name: Take the device as the host to work on
+      ansible.builtin.add_host:
+        name: "{{ upgrade.device.name }}"
+        groups: device
+        ansible_host: "{{ upgrade.device.primary_ip }}"
+
+- name: Upgrade the device
+  hosts: device
+  gather_facts: false
+  vars:
+    image: "{{ hostvars['localhost'].upgrade.image }}"
+    # 17.09.05 and 17.9.5 are the same version, and systems write both.
+    zeros: '(?<![0-9])0+(?=[0-9])'
+    version: "{{ hostvars['localhost'].upgrade.version }}"
+    wanted: "{{ version | regex_replace(zeros, '') }}"
+    runs: "{{ ansible_net_version | default('') | regex_replace(zeros, '') }}"
+    system: "{{ hostvars['localhost'].upgrade_with }}"
+    # Where the image goes on IOS XE: bootflash: on most routers.
+    disk: "{{ hostvars['localhost'].upgrade_disk | default('flash:') }}"
+    connections:
+      iosxe: ansible.netcommon.network_cli
+      nxos: ansible.netcommon.network_cli
+      eos: ansible.netcommon.network_cli
+      junos: ansible.builtin.local
+    systems: {iosxe: cisco.ios.ios, nxos: cisco.nxos.nxos, eos: arista.eos.eos, junos: ""}
+    ansible_connection: "{{ connections[system] }}"
+    ansible_network_os: "{{ systems[system] }}"
+    # Copying, checking and installing an image take long.
+    ansible_connect_timeout: 600
+    ansible_command_timeout: 3600
+    # Minutes for the restart to begin, and for the device to answer again.
+    restart_begins: 30
+    restart_takes: 30
+    # Seconds it is away at least, and that it needs after it answers.
+    restart_least: 60
+    restart_settles: 120
+  tasks:
+    - name: Do it the way of this system
+      ansible.builtin.include_tasks: "tasks/{{ system }}.yml"

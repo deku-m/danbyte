@@ -1,0 +1,54 @@
+---
+# Cisco NX-OS on Nexus 3000 and 9000: one image file.
+- name: Read the version
+  cisco.nxos.nxos_facts:
+    gather_subset: [min]
+
+- name: Stop here when it runs the version already
+  ansible.builtin.meta: end_host
+  when: runs == wanted
+
+- name: Look for the image, and check it
+  cisco.nxos.nxos_command:
+    commands: "show file bootflash:{{ image.file_name }} {{ image.checksum_type }}sum"
+  register: there
+  failed_when: false
+
+- name: Fetch the image
+  when: image.checksum | lower not in there.stdout | default([''], true) | first | string
+  block:
+    # Another VRF: set upgrade_vrf in the extra variables of the target.
+    - name: Copy it to the device
+      cisco.nxos.nxos_command:
+        commands:
+          - terminal dont-ask
+          - "copy {{ image.source_url }} bootflash:{{ image.file_name }} vrf {{ hostvars['localhost'].upgrade_vrf | default('management') }}"
+
+    - name: Check it
+      cisco.nxos.nxos_command:
+        commands: "show file bootflash:{{ image.file_name }} {{ image.checksum_type }}sum"
+      register: copied
+      failed_when: image.checksum | lower not in copied.stdout | default([''], true) | first | string
+
+- name: Save the config
+  cisco.nxos.nxos_config:
+    save_when: always
+
+# It looks at the impact first, and refuses an image that doesn't fit.
+- name: Install
+  cisco.nxos.nxos_install_os:
+    system_image_file: "{{ image.file_name }}"
+    issu: "no"
+  register: installed
+
+- name: Wait until it is back
+  ansible.builtin.include_tasks: back.yml
+
+- name: Read the version again
+  cisco.nxos.nxos_facts:
+    gather_subset: [min]
+
+- name: Check the version
+  ansible.builtin.assert:
+    that: runs == wanted
+    fail_msg: "It runs {{ ansible_net_version }}, not {{ version }}."

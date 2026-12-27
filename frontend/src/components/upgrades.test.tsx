@@ -8,6 +8,7 @@ import {
   buildUpgradeColumns,
   buildUpgradeDeviceColumns,
 } from "@/components/columns/upgrade-columns"
+import { upgradeCheckLabel } from "@/components/upgrade-check"
 import { INTEGRATION_CARDS } from "@/components/settings/integration-catalog"
 import { integrationKeysFor } from "@/components/integration-gate"
 
@@ -23,6 +24,20 @@ describe("software upgrades", () => {
 
   it("names a status as people do", () => {
     expect(upgradeStatusLabel("waiting")).toBe("Waiting for approval")
+  })
+
+  it("says what the check after came to", () => {
+    const f = (ok: boolean | null) =>
+      ({ key: "checks", ok, text: "", names: [], more: 0 }) as const
+    const label = (
+      status: "running" | "failed" | "succeeded",
+      ...oks: (boolean | null)[]
+    ) => upgradeCheckLabel({ status, findings: oks.map(f) })
+    expect(label("running")).toBe("")
+    expect(label("running", true, false)).toBe("Not yet")
+    expect(label("failed", true, false)).toBe("Not as before")
+    expect(label("succeeded", true, null)).toBe("As before")
+    expect(label("succeeded", null, null)).toBe("Not checked")
   })
 
   it("has every column once", () => {

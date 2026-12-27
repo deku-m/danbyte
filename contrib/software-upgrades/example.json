@@ -1,0 +1,15 @@
+{
+  "upgrade": {
+    "job": "Access switches to 17.9.5",
+    "device": {"name": "sw-ams-01", "primary_ip": "192.0.2.11", "platform": "ios-xe", "device_type": "C9300-48P", "site": "Amsterdam"},
+    "from_version": "17.9.4a",
+    "version": "17.9.5",
+    "image": {
+      "file_name": "cat9k_iosxe.17.09.05.SPA.bin",
+      "size_bytes": 1234567890,
+      "checksum": "0123456789abcdef0123456789abcdef",
+      "checksum_type": "md5",
+      "source_url": "https://files.example.com/cat9k_iosxe.17.09.05.SPA.bin"
+    }
+  }
+}

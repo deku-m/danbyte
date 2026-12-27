@@ -10,6 +10,10 @@ outcome:
 * AWX doesn't report, so :func:`poll_awx` asks it every minute;
 * past the job's timeout the device counts as failed (``pipelines.sweep_timeouts``).
 
+Unless the job says no, Danbyte looks at each device before and after: a running
+device goes through the phases *before*, *install* and *after*
+(:mod:`integrations.upgrade_checks`). Only *install* has the runner at work.
+
 :func:`advance` moves a job on. It runs when a device is done and every minute
 (:func:`tick`, on the scripts tick), and may run any number of times: the row
 lock keeps two workers from starting the same device. The next batch starts when
@@ -27,6 +31,7 @@ from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
 
+from . import upgrade_checks as checks
 from .dispatch import UPGRADE
 
 logger = logging.getLogger("danbyte.deploy")
@@ -233,15 +238,77 @@ def _set(job, status, detail="", *, final=False) -> None:
 
 
 def _collect(job) -> None:
-    """Take over the outcome of the devices whose dispatch is final."""
-    for row in job.devices.filter(status="running").select_related("deploy_run"):
+    """Take over the outcome of the devices whose dispatch is final, and look at
+    the ones that are checked after it."""
+    for row in job.devices.filter(status="running").exclude(phase="before").select_related(
+            "deploy_run", "device__tenant", "device__device_type__platform", "device__platform"):
+        if row.phase == "after":
+            _look(job, row)
+            continue
         run = row.deploy_run
         if run is not None and run.status not in run.FINAL_STATUSES:
             continue
         row.status = "succeeded" if run is not None and run.status == "succeeded" else "failed"
         row.detail = run.detail if run is not None else "Its deploy run was deleted."
-        row.finished_at = (run.finished_at if run is not None else None) or timezone.now()
+        ended = (run.finished_at if run is not None else None) or timezone.now()
+        if row.status == "succeeded" and job.check_devices and row.device is not None:
+            row.status, row.phase, row.installed_at = "running", "after", ended
+            row.detail = "Installed. Danbyte looks whether it is as before."
+            _ask(job, row)
+            row.save()
+            continue
+        row.finished_at = ended
         row.save(update_fields=["status", "detail", "finished_at", "updated_at"])
+
+
+def _look(job, row) -> None:
+    """Check a device after its upgrade: well, not yet, or not in time."""
+    now = timezone.now()
+    if row.device is None:
+        row.status, row.detail, row.finished_at = "failed", "The device was deleted.", now
+        row.save()
+        return
+    row.findings = checks.compare(row, job.version)
+    late = now >= row.installed_at + timedelta(minutes=job.settle_minutes)
+    # Nothing to compare with is only known once it was asked.
+    asked = row.snmp is not None or late
+    if checks.verdict(row.findings) is not False and asked:
+        row.status, row.finished_at = "succeeded", now
+        row.detail = checks.sentence(row.findings)
+    elif late:
+        row.status, row.finished_at = "failed", now
+        row.detail = checks.sentence(row.findings)
+    elif checks.stale(row, now):
+        _ask(job, row)
+    row.save()
+
+
+def _ask(job, row) -> None:
+    """A new reading of the device, once this is committed. The caller saves."""
+    row.probed_at = timezone.now()
+    args, tenant_id = (str(row.pk),), job.tenant_id
+
+    def go():
+        try:
+            from jobs import followups
+
+            followups.enqueue(checks.probe, *args, kind="upgrade-check", tenant_id=tenant_id)
+        except Exception:  # noqa: BLE001 - Redis down: from here
+            try:
+                checks.probe(*args)
+            except Exception:  # noqa: BLE001 - the next tick asks again
+                logger.exception("upgrade device %s could not be read", args[0])
+
+    transaction.on_commit(go)
+
+
+def _put_back(job) -> None:
+    """Devices that are only being looked at before: nothing was installed, so
+    they wait again."""
+    for row in job.devices.filter(status="running", phase="before"):
+        row.status, row.phase, row.started_at = "pending", "", None
+        row.attempt = max(row.attempt - 1, 0)
+        row.save()
 
 
 def _why_stop(job) -> str:
@@ -286,12 +353,22 @@ def advance(job_id) -> str | None:
 def _step(job) -> list[tuple]:
     S = job.Status
     _collect(job)
+    starts: list[tuple] = []
     if job.status not in job.ACTIVE:
-        return []
+        _put_back(job)
+        return starts
     while True:
-        rows = list(job.devices.all())
+        rows = list(job.devices.select_related("device__tenant"))
+        read = [r for r in rows if r.status == "running" and r.phase == "before"
+                and checks.gathered(r)]
+        if read:
+            if not _may_go(job):
+                _put_back(job)
+                return starts
+            starts += _start_batch(job, read)
+            continue
         if any(r.status == "running" for r in rows):
-            return []
+            return starts
         failed = sum(r.status == "failed" for r in rows)
         news = failed - job.accepted_failures
         pending = [r for r in rows if r.status == "pending"]
@@ -300,37 +377,39 @@ def _step(job) -> list[tuple]:
                 _set(job, S.FAILED, _failures(failed), final=True)
             else:
                 _set(job, S.SUCCEEDED, final=True)
-            return []
+            return starts
         # The first batch is done and nobody looked at it yet.
         fresh = (not job.first_checked and pending[0].batch > 0
                  and any(r.batch == 0 for r in rows)
                  and not any(r.batch for r in rows if r.status != "pending"))
         if news > 0 and (news >= job.max_failures or fresh):
             _set(job, S.PAUSED, f"{_failures(failed)} No more devices start.")
-            return []
+            return starts
         if fresh and job.pause_after_first:
             _set(job, S.PAUSED, "The first devices are done. Look at them, then continue.")
-            return []
-        if why := _why_stop(job):
-            _set(job, S.PAUSED, why)
-            return []
-        may, never = window(job)
-        if never:
-            _set(job, S.PAUSED, never)
-            return []
-        if not may:
-            if job.status != S.SCHEDULED:
-                _set(job, S.SCHEDULED)
-            return []
+            return starts
+        if not _may_go(job):
+            return starts
         if job.status != S.RUNNING:
             _set(job, S.RUNNING)
-        batch = [r for r in pending if r.batch == pending[0].batch]
-        if starts := _start_batch(job, batch):
-            return starts
-        # Nothing in it could start: those rows have their outcome now.
+        # Around again: rows that couldn't start have their outcome now.
+        starts += _start_batch(job, [r for r in pending if r.batch == pending[0].batch])
+
+
+def _may_go(job) -> bool:
+    """Whether devices may start now. If not, the job pauses or waits."""
+    may, never = window(job)
+    if why := _why_stop(job) or never:
+        _set(job, job.Status.PAUSED, why)
+        return False
+    if not may and job.status != job.Status.SCHEDULED:
+        _set(job, job.Status.SCHEDULED)
+    return may
 
 
 def _start_batch(job, rows) -> list[tuple]:
+    """Start these rows: with their check before, or with the install once that
+    is in. What may be done is asked both times."""
     from api.models import Device
     from auth_api import rbac
 
@@ -341,7 +420,7 @@ def _start_batch(job, rows) -> list[tuple]:
     # Locked: a device in two jobs starts in one of them.
     devices = {d.pk: d for d in Device.objects.select_for_update(of=("self",))
                .filter(tenant_id=job.tenant_id, pk__in=ids)
-               .select_related("device_type", "platform", "primary_ip", "site").order_by("pk")}
+               .select_related("device_type", "platform", "primary_ip", "site", "tenant").order_by("pk")}
     mine = set(rbac.restrict_queryset(
         Device.objects.filter(tenant_id=job.tenant_id, pk__in=ids),
         job.started_by, job.tenant, "device", "change").values_list("pk", flat=True))
@@ -351,13 +430,20 @@ def _start_batch(job, rows) -> list[tuple]:
     starts = []
     for row in rows:
         device = devices.get(row.device_id)
-        row.attempt += 1
-        row.started_at = now
-        row.finished_at = None
+        looked = row.status == "running"
+        if not looked:
+            row.attempt += 1
+            row.started_at, row.finished_at = now, None
         if device is None:
             why = "The device was deleted."
         elif device.pk not in mine:
             why = f"{job.started_by.get_username()} may not change this device."
+        elif row.phase == "after":
+            # It was installed and only the check after it failed: check again.
+            row.status, row.detail, row.installed_at, row.snmp = "running", "", now, None
+            _ask(job, row)
+            row.save()
+            continue
         elif device.software_version == job.version:
             row.status, row.finished_at = "succeeded", now
             row.detail = "It already ran this version, so nothing was started."
@@ -365,8 +451,17 @@ def _start_batch(job, rows) -> list[tuple]:
             continue
         else:
             why = why_not_device(device, job.platform_id, job.version, images, busy)
+            if not why and looked:
+                row.device = device
+                row.before, why = checks.snapshot(row)
         if why:
             row.status, row.detail, row.finished_at = "failed", why, now
+            row.save()
+            continue
+        if job.check_devices and not looked:
+            row.status, row.phase, row.detail, row.snmp = "running", "before", "", None
+            row.before, row.findings = {}, []
+            _ask(job, row)
             row.save()
             continue
         from api.software_target import image_for
@@ -378,7 +473,7 @@ def _start_batch(job, rows) -> list[tuple]:
             wait_for_result=True,
             result_deadline=now + timedelta(minutes=job.timeout_minutes),
         )
-        row.status, row.detail = "running", ""
+        row.status, row.phase, row.detail, row.snmp = "running", "install", "", None
         row.from_version = device.software_version
         row.image_file = image.file_name
         row.deploy_run = run
@@ -507,18 +602,26 @@ def retry(job, user) -> int:
         if row.batch:
             row.batch = max(last, 0) + 1 + n // max(job.batch_size, 1)
             n += 1
+        # Installed, and not on the wrong version: only its check is done again.
+        installed = row.phase == "after" and not any(
+            f["key"] == "version" and f["ok"] is False for f in row.findings)
+        row.phase = "after" if installed else ""
         row.status, row.detail, row.finished_at = "pending", "", None
-        row.save(update_fields=["batch", "status", "detail", "finished_at", "updated_at"])
+        row.findings = []
+        row.save(update_fields=["batch", "status", "phase", "findings", "detail", "finished_at",
+                                "updated_at"])
     job.status = job.Status.PAUSED
     start(job, user)
     return len(failed)
 
 
 def pause(job) -> None:
+    _put_back(job)
     _set(job, job.Status.PAUSED, "Paused by a person. Devices that were busy finish.")
 
 
 def cancel(job) -> None:
+    _put_back(job)
     job.devices.filter(status="pending").update(
         status="skipped", detail="The upgrade was cancelled.", finished_at=timezone.now())
     _set(job, job.Status.CANCELLED, "Devices that were busy finish.", final=True)

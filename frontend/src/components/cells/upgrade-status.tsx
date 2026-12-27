@@ -1,4 +1,8 @@
-import type { UpgradeDeviceStatus, UpgradeJobStatus } from "@/lib/api"
+import type {
+  UpgradeDevice,
+  UpgradeDeviceStatus,
+  UpgradeJobStatus,
+} from "@/lib/api"
 import { Badge } from "@/components/ui/badge"
 
 type Variant = "secondary" | "info" | "success" | "warning" | "destructive"
@@ -41,10 +45,15 @@ export function UpgradeStatusBadge({ status }: { status: UpgradeJobStatus }) {
   return <Badge variant={JOB[status].variant}>{JOB[status].label}</Badge>
 }
 
+/** With what a running device is doing: checking before, installing, checking after. */
 export function UpgradeDeviceStatusBadge({
-  status,
+  device: { status, phase, phase_display },
 }: {
-  status: UpgradeDeviceStatus
+  device: Pick<UpgradeDevice, "status" | "phase" | "phase_display">
 }) {
-  return <Badge variant={DEVICE[status].variant}>{DEVICE[status].label}</Badge>
+  return (
+    <Badge variant={DEVICE[status].variant}>
+      {status === "running" && phase ? phase_display : DEVICE[status].label}
+    </Badge>
+  )
 }

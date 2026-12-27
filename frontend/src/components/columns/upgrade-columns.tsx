@@ -17,6 +17,7 @@ import {
   upgradeDeviceStatusLabel,
   upgradeStatusLabel,
 } from "@/components/cells/upgrade-status"
+import { UpgradeCheck, upgradeCheckLabel } from "@/components/upgrade-check"
 import { actionsColumn } from "@/components/columns/actions-column"
 import type { ActionsColumnOpts } from "@/components/columns/actions-column"
 import { Badge } from "@/components/ui/badge"
@@ -168,9 +169,7 @@ export function buildUpgradeDeviceColumns(
       id: "status",
       accessorKey: "status",
       header: ({ column }) => <SortHeader column={column} label="Result" />,
-      cell: ({ row }) => (
-        <UpgradeDeviceStatusBadge status={row.original.status} />
-      ),
+      cell: ({ row }) => <UpgradeDeviceStatusBadge device={row.original} />,
       meta: {
         facet: {
           kind: "enum",
@@ -181,6 +180,12 @@ export function buildUpgradeDeviceColumns(
           }),
         },
       },
+    },
+    {
+      id: "check",
+      accessorFn: (r) => upgradeCheckLabel(r),
+      header: ({ column }) => <SortHeader column={column} label="Check" />,
+      cell: ({ row }) => <UpgradeCheck device={row.original} />,
     },
     {
       id: "from",

@@ -71,6 +71,9 @@ export function UpgradeForm({
   const [failures, setFailures] = useState(String(job?.max_failures ?? 1))
   const [timeout, setTimeout_] = useState(String(job?.timeout_minutes ?? 60))
 
+  const [check, setCheck] = useState(job?.check_devices ?? true)
+  const [settle, setSettle] = useState(String(job?.settle_minutes ?? 15))
+
   const platforms = useQuery({
     queryKey: ["platforms-picker"],
     queryFn: () =>
@@ -120,6 +123,8 @@ export function UpgradeForm({
         batch_size: Number(batch),
         max_failures: Number(failures),
         timeout_minutes: Number(timeout),
+        check_devices: check,
+        settle_minutes: Number(settle),
       }
       return saveObject<UpgradeJob>({
         objectType: "integrations.upgradejob",
@@ -299,6 +304,25 @@ export function UpgradeForm({
               info="Without a result by then, the device counts as failed. The job in AWX is not stopped."
               error={fieldErrors.timeout_minutes}
             />
+            <FormCheckbox
+              label="Check each device before and after"
+              checked={check}
+              onChange={setCheck}
+              hint="Its version, monitoring, ports and neighbours, as far as Danbyte reads them"
+            />
+            {check && (
+              <FormText
+                label="Minutes to be as it was"
+                type="number"
+                inputMode="numeric"
+                min={1}
+                max={240}
+                value={settle}
+                onChange={setSettle}
+                info="After your automation is done. What isn't back by then makes the device fail."
+                error={fieldErrors.settle_minutes}
+              />
+            )}
           </FormSection>
         </FormColumn>
       </FormColumns>

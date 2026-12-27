@@ -1,0 +1,66 @@
+---
+# Arista EOS with one supervisor. With two, use "install source ... now reload" instead of the
+# boot system line and the reload: it also updates the other supervisor.
+- name: Read the version
+  arista.eos.eos_facts:
+    gather_subset: [min]
+
+- name: Stop here when it runs the version already
+  ansible.builtin.meta: end_host
+  when: runs == wanted
+
+- name: Look for the image, and check it
+  arista.eos.eos_command:
+    commands: "verify /{{ image.checksum_type }} flash:{{ image.file_name }}"
+  register: there
+  failed_when: false
+
+- name: Fetch the image
+  when: image.checksum | lower not in there.stdout | default([''], true) | first | string
+  block:
+    - name: Read the free space
+      arista.eos.eos_command:
+        commands: "dir flash:"
+      register: listing
+
+    - name: Check the space
+      ansible.builtin.assert:
+        that: free | int > image.size_bytes | default(0, true)
+        fail_msg: There is too little space on flash.
+      vars:
+        free: "{{ listing.stdout[0] | regex_findall('([0-9]+) bytes free') | first | default(0) }}"
+
+    - name: Copy it to the device
+      arista.eos.eos_command:
+        commands: "copy {{ image.source_url }} flash:{{ image.file_name }}"
+
+    - name: Check it
+      arista.eos.eos_command:
+        commands: "verify /{{ image.checksum_type }} flash:{{ image.file_name }}"
+      register: copied
+      failed_when: image.checksum | lower not in copied.stdout | default([''], true) | first | string
+
+- name: Start from it next time, and save the config
+  arista.eos.eos_config:
+    lines: "boot system flash:/{{ image.file_name }}"
+    save_when: always
+
+# Losing the connection is what should happen here.
+- name: Restart
+  arista.eos.eos_command:
+    commands: reload now
+  register: installed
+  failed_when: false
+  ignore_unreachable: true
+
+- name: Wait until it is back
+  ansible.builtin.include_tasks: back.yml
+
+- name: Read the version again
+  arista.eos.eos_facts:
+    gather_subset: [min]
+
+- name: Check the version
+  ansible.builtin.assert:
+    that: runs == wanted
+    fail_msg: "It runs {{ ansible_net_version }}, not {{ version }}."

@@ -35,6 +35,10 @@ from .toggles import IntegrationToggleMixin
 
 MAX_DEVICES = 500
 MAX_TIMEOUT_MINUTES = 24 * 60
+#: What a person must be able to see to get the names in a finding.
+NAMED = {"checks": "ipaddress", "ports": "interface", "loose": "interface",
+         "neighbors": "interface"}
+
 
 def _devices(user, tenant, verb):
     return rbac.restrict_queryset(
@@ -53,13 +57,23 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
     #: What the device reports now: the proof, next to what the runner said.
     current_version = serializers.CharField(
         source="device.software_version", read_only=True, default="")
+    phase_display = serializers.CharField(source="get_phase_display", read_only=True)
+    findings = serializers.SerializerMethodField()
 
     class Meta:
         model = UpgradeDevice
         fields = ["id", "device", "device_name", "batch", "from_version", "current_version",
-                  "status", "status_display", "detail", "image_file", "attempt",
+                  "status", "status_display", "phase", "phase_display", "detail", "findings",
+                  "image_file", "attempt",
                   "started_at", "finished_at"]
         read_only_fields = fields
+
+    def get_findings(self, obj) -> list[dict]:
+        """``{key, ok, text, names, more}`` each. The names of ports and checks
+        are for who may see those."""
+        may = self.context.get("may_name", ())
+        return [{**f, "names": f["names"] if NAMED.get(f["key"]) in may else []}
+                for f in obj.findings]
 
 
 class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
@@ -81,6 +95,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
     max_failures = serializers.IntegerField(min_value=1, max_value=MAX_DEVICES, default=1)
     timeout_minutes = serializers.IntegerField(
         min_value=5, max_value=MAX_TIMEOUT_MINUTES, default=60)
+    settle_minutes = serializers.IntegerField(min_value=1, max_value=240, default=15)
     status_display = serializers.CharField(source="get_status_display", read_only=True)
     waits_for = serializers.SerializerMethodField()
     counts = serializers.SerializerMethodField()
@@ -94,7 +109,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             "id", "name", "description", "platform", "platform_id", "version",
             "target", "target_id", "maintenance", "maintenance_id", "in_window",
             "device_ids", "first_devices", "pause_after_first", "batch_size",
-            "max_failures", "timeout_minutes", "status", "status_display", "detail",
+            "max_failures", "timeout_minutes", "check_devices", "settle_minutes", "status", "status_display", "detail",
             "waits_for", "counts", "created_by_name", "approved_by_name", "approved_at",
             "started_by_name", "started_at", "finished_at", "permissions",
             "created_at", "updated_at",
@@ -255,7 +270,11 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
         return rows
 
     def get_devices(self, obj) -> list[dict]:
-        return UpgradeDeviceSerializer(self._rows(obj)[0], many=True).data
+        user = self.context["request"].user
+        may = {slug for slug in set(NAMED.values())
+               if rbac.has_action(user, obj.tenant, slug, "view")}
+        return UpgradeDeviceSerializer(
+            self._rows(obj)[0], many=True, context={**self.context, "may_name": may}).data
 
     def get_hidden_devices(self, obj) -> int:
         rows, total = self._rows(obj)

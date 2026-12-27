@@ -200,6 +200,12 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
     { label: "Stops after", value: `${plural(j.max_failures)} failed` },
     { label: "Time per device", value: `${j.timeout_minutes} minutes` },
     {
+      label: "Checks",
+      value: j.check_devices
+        ? `Before and after, ${j.settle_minutes === 1 ? "1 minute" : `${j.settle_minutes} minutes`} to be as it was`
+        : "None",
+    },
+    {
       label: "Description",
       value: j.description ? (
         <span className="whitespace-normal">{j.description}</span>

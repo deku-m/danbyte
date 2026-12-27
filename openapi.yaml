@@ -163295,6 +163295,13 @@ components:
           maximum: 1440
           minimum: 5
           default: 60
+        check_devices:
+          type: boolean
+        settle_minutes:
+          type: integer
+          maximum: 240
+          minimum: 1
+          default: 15
     PatchedUserRequest:
       type: object
       properties:
@@ -181742,6 +181749,13 @@ components:
           maximum: 1440
           minimum: 5
           default: 60
+        check_devices:
+          type: boolean
+        settle_minutes:
+          type: integer
+          maximum: 240
+          minimum: 1
+          default: 15
         status:
           allOf:
           - $ref: '#/components/schemas/Status7c7Enum'
@@ -181882,6 +181896,13 @@ components:
           maximum: 1440
           minimum: 5
           default: 60
+        check_devices:
+          type: boolean
+        settle_minutes:
+          type: integer
+          maximum: 240
+          minimum: 1
+          default: 15
         status:
           allOf:
           - $ref: '#/components/schemas/Status7c7Enum'
@@ -182056,6 +182077,13 @@ components:
           maximum: 1440
           minimum: 5
           default: 60
+        check_devices:
+          type: boolean
+        settle_minutes:
+          type: integer
+          maximum: 240
+          minimum: 1
+          default: 15
       required:
       - device_ids
       - name

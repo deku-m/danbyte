@@ -4,8 +4,8 @@ icon: lucide/circle-arrow-up
 
 # Software upgrades
 
-Bring devices to another software version, a few at a time. Danbyte plans it, asks for approval, starts each device in turn
-and stops when too many fail. The upgrade itself is done by your own [automation](automation-targets.md): an AWX job, a
+Bring devices to another software version, a few at a time. Danbyte plans it, asks for approval, starts each device in turn,
+checks it before and after, and stops when too many fail. The upgrade itself is done by your own [automation](automation-targets.md): an AWX job, a
 webhook or a script. Danbyte doesn't sign in to the device and doesn't send it the file.
 
 This is off until an administrator turns on **Software upgrades** under **Settings → Integrations**.
@@ -33,8 +33,10 @@ This is off until an administrator turns on **Software upgrades** under **Settin
 
     The device is a success when the [script](scripts.md#as-a-deploy-target) ends without an error.
 
+There are [example playbooks](#playbooks) to start from.
+
 !!! warning
-    Try your job on a test device first. Danbyte believes what the job says. It doesn't check the device before or after.
+    Try your job on a test device first.
 
 ## Plan an upgrade {#plan}
 
@@ -53,6 +55,8 @@ This is off until an administrator turns on **Software upgrades** under **Settin
 | **Devices at the same time after that** | The next batch starts when all of the one before are done |
 | **Stop after failed devices** | No more devices start once so many failed |
 | **Minutes per device** | Without a result by then, the device counts as failed |
+| **Check each device before and after** | See [below](#checks) |
+| **Minutes to be as it was** | How long a device may take for that, once your job is done |
 
 A device can be in one unfinished upgrade at a time. An upgrade has at most 500 devices.
 
@@ -63,6 +67,32 @@ after that needs a new approval. To do without, turn on **Upgrades without appro
 
 Then press **Start**. Before each batch, Danbyte checks again that the integration, the target and the person who pressed
 Start are still allowed to do this, that the image isn't blocked, and that the device doesn't run the version already.
+
+## Checks before and after {#checks}
+
+Danbyte looks at each device itself, from the outside. It uses what [monitoring](monitoring.md) and
+[SNMP](snmp-discovery.md) know, and has both read the device again at that moment.
+
+**Before**, a device that doesn't answer is left alone: nothing is installed, and it counts as failed. A device without
+monitoring and without SNMP isn't held back.
+
+**After** your job says it is done, the device must be as it was within **Minutes to be as it was**:
+
+| | Fails when |
+|---|---|
+| *Version* | It reports another version than the one of the upgrade |
+| *Monitoring* | A check that was up isn't |
+| *Cabled ports* | A port with a [cable](../dcim/cabling.md) in Danbyte had a link and hasn't |
+| *Neighbours* | A switch or access point that it saw over LLDP or CDP is gone |
+| *Other ports* | Never. Ports without a cable in Danbyte that lost their link are only mentioned |
+
+Press the badge under **Check** to see what was found. *Not checked* means that Danbyte could tell nothing of this device. That
+doesn't make it fail.
+
+After a failed check, **Retry failed** checks again without installing again, unless the device still reports another version.
+
+!!! tip
+    Let your job end when the device is back, not when it restarts. Danbyte can only see that it has a new start by its version.
 
 ## While it runs {#run}
 
@@ -80,6 +110,7 @@ Start are still allowed to do this, that the image isn't blocked, and that the d
 - **Continue** after a failure accepts it: the count of **Stop after failed devices** starts again.
 - **Reports now** is the version Danbyte last read from the device, for example over SNMP. It follows after the next read, so
   it can be behind the result.
+- While a device is *Checking before*, nothing is installed yet. **Pause** and **Cancel upgrade** stop it there.
 
 !!! note
     A device that took too long is *Failed* here, but its job may still be going. Look in AWX before you retry it.
@@ -102,6 +133,15 @@ The usual [fields of a deploy](../reference/api/automation.md#deploy), with `eve
 When a version has several images, the device gets one for its own device type before one for every type, and then the one
 with the better status. In a playbook these are variables, such as `upgrade.image.file_name`. The host to work on is
 `upgrade.device`.
+
+## Example playbooks {#playbooks}
+
+The folder [`contrib/software-upgrades`](https://github.com/danbyte-net/danbyte/tree/main/contrib/software-upgrades) of
+Danbyte has Ansible playbooks that work with this, for Cisco IOS XE and NX-OS, Arista EOS and Juniper Junos. They check the free
+space and the checksum, save the config, install, wait for the restart and look at the version. Its README says how to add
+them to AWX.
+
+They are a start, not a product. Read the one for your devices and change it to how you work.
 
 ## Permissions
 

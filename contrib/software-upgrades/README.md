@@ -1,0 +1,48 @@
+# Software upgrade playbooks
+
+Example Ansible playbooks for [software upgrades](../../docs/features/software-upgrades.md) from Danbyte. One job
+upgrades one device to the image Danbyte sends.
+
+| `upgrade_with` | For | Collection |
+|---|---|---|
+| `iosxe` | Cisco IOS XE in install mode, 16.6 and later | `cisco.ios` |
+| `nxos` | Cisco NX-OS on Nexus 3000 and 9000 | `cisco.nxos` |
+| `eos` | Arista EOS with one supervisor | `arista.eos` |
+| `junos` | Juniper Junos | `juniper.device`, and `junos-eznc` for Python |
+
+**These are examples. They restart the device.** Nobody has run them on every model. Read the one you use, change it to your
+own way of working, and try it on a test device first.
+
+## What they do
+
+1. Refuse a device, file name, address or checksum that isn't what it should be.
+2. Stop when the device already runs the version, or has too little space.
+3. Have the device fetch the image from its **Source URL**, unless it is there already. For Junos the runner fetches it.
+4. Compare the checksum. A wrong one stops here, before anything changed.
+5. Save the config, install, and restart.
+6. Wait until the device is back and reports the new version.
+
+Danbyte then looks at it from the outside: monitoring, ports and neighbours.
+
+## In AWX
+
+1. Copy this folder to a Git repository of your own, and add that as a project.
+2. Make an inventory with only the host `localhost`, with the variable `ansible_connection: local`.
+3. Make a job template with `upgrade.yml`, that inventory, and a Machine credential for the devices. Turn on **Prompt on
+   launch** for the variables, and **Concurrent jobs**.
+4. In Danbyte, add an automation target for it, tick **Use for software upgrades**, and set the extra variables to
+   `{"upgrade_with": "iosxe"}`. Use one target per kind of device.
+
+Two more extra variables: `upgrade_disk` is `bootflash:` on most IOS XE routers, and `upgrade_vrf` is the VRF in which a
+Nexus fetches the image, `management` by default.
+
+Give the image a **File name**, a **Checksum** (MD5 or SHA-512) and a **Source URL** without a password in it.
+
+## By hand
+
+```bash
+ansible-galaxy collection install -r requirements.yml
+ansible-playbook upgrade.yml -u admin -k -e upgrade_with=iosxe -e @example.json
+```
+
+`example.json` has what Danbyte sends.

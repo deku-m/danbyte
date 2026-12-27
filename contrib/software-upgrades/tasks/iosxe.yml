@@ -1,0 +1,66 @@
+---
+# Cisco IOS XE in install mode.
+- name: Read the version and the free space
+  cisco.ios.ios_facts:
+    gather_subset: [min, hardware]
+
+- name: Stop here when it runs the version already
+  ansible.builtin.meta: end_host
+  when: runs == wanted
+
+- name: Look for the image, and check it
+  cisco.ios.ios_command:
+    commands: "verify /{{ image.checksum_type }} {{ disk }}{{ image.file_name }} {{ image.checksum }}"
+  register: there
+  failed_when: false
+
+- name: Fetch the image
+  when: "'Verified' not in there.stdout | default([''], true) | first"
+  block:
+    - name: Check the space, the image is needed twice
+      ansible.builtin.assert:
+        that: ansible_net_filesystems_info[disk].spacefree_kb * 1024 > 2 * (image.size_bytes | default(0, true))
+        fail_msg: There is too little space on {{ disk }} Try "install remove inactive".
+      when: ansible_net_filesystems_info[disk] is defined
+
+    - name: Remove a broken copy
+      cisco.ios.ios_command:
+        commands: "delete /force {{ disk }}{{ image.file_name }}"
+      failed_when: false
+
+    - name: Copy it to the device
+      cisco.ios.ios_command:
+        commands:
+          - command: "copy {{ image.source_url }} {{ disk }}{{ image.file_name }}"
+            prompt: Destination filename
+            answer: "\r"
+
+    - name: Check it
+      cisco.ios.ios_command:
+        commands: "verify /{{ image.checksum_type }} {{ disk }}{{ image.file_name }} {{ image.checksum }}"
+      register: copied
+      failed_when: "'Verified' not in copied.stdout | default([''], true) | first"
+
+- name: Save the config, or the install refuses
+  cisco.ios.ios_config:
+    save_when: always
+
+# It restarts by itself, so losing the connection is what should happen here.
+- name: Install
+  cisco.ios.ios_command:
+    commands: "install add file {{ disk }}{{ image.file_name }} activate commit prompt-level none"
+  register: installed
+  failed_when: false
+  ignore_unreachable: true
+
+- name: Wait until it is back
+  ansible.builtin.include_tasks: back.yml
+
+- name: Read the version again
+  cisco.ios.ios_facts:
+    gather_subset: [min]
+
+- name: Check the version
+  ansible.builtin.assert:
+    that: runs == wanted
+    fail_msg: "It runs {{ ansible_net_version }}, not {{ version }}."

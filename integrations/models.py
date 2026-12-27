@@ -441,6 +441,10 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
     first_checked = models.BooleanField(default=False)
     #: How long the runner may take for one device.
     timeout_minutes = models.PositiveIntegerField(default=60)
+    #: Look at each device before and after, see ``integrations.upgrade_checks``.
+    check_devices = models.BooleanField(default=True, db_default=True)
+    #: How long a device may take to be as it was, once the runner is done.
+    settle_minutes = models.PositiveIntegerField(default=15, db_default=15)
 
     #: Devices start only while this maintenance is on. ``in_window`` stays
     #: when it is deleted, so that the job doesn't start at any time instead.
@@ -489,6 +493,13 @@ class UpgradeDevice(TimestampedModel):
         FAILED = "failed", "Failed"
         SKIPPED = "skipped", "Not done"
 
+    class Phase(models.TextChoices):
+        """Where a running device is, and where a finished one ended."""
+
+        BEFORE = "before", "Checking before"
+        INSTALL = "install", "Installing"
+        AFTER = "after", "Checking after"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     job = models.ForeignKey(UpgradeJob, on_delete=models.CASCADE, related_name="devices")
     device = models.ForeignKey(
@@ -507,6 +518,19 @@ class UpgradeDevice(TimestampedModel):
         DeployRun, on_delete=models.SET_NULL, null=True, related_name="upgrade_device"
     )
     attempt = models.PositiveSmallIntegerField(default=0)
+    phase = models.CharField(
+        max_length=8, choices=Phase.choices, blank=True, default="", db_default="")
+    #: How it was before (``upgrade_checks.snapshot``): ids, for the comparison.
+    before = models.JSONField(default=dict, blank=True, db_default=models.Value(
+        {}, models.JSONField()))
+    #: What the last look after found (``upgrade_checks.compare``).
+    findings = models.JSONField(default=list, blank=True, db_default=models.Value(
+        [], models.JSONField()))
+    #: Whether a reading over SNMP can be expected; null: not asked yet.
+    snmp = models.BooleanField(null=True, blank=True)
+    probed_at = models.DateTimeField(null=True, blank=True)
+    #: When the runner said it was done.
+    installed_at = models.DateTimeField(null=True, blank=True)
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
 

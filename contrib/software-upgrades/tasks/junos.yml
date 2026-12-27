@@ -1,0 +1,52 @@
+---
+# Juniper Junos, over NETCONF. The runner fetches the image and gives it to the device.
+- name: Read the version
+  juniper.device.facts:
+  register: before
+
+- name: Stop here when it runs the version already
+  ansible.builtin.meta: end_host
+  when: before.facts.version == version
+
+- name: Make a place for the image
+  ansible.builtin.tempfile:
+    state: directory
+  register: place
+
+- name: Install the image
+  block:
+    - name: Fetch it, and check it
+      ansible.builtin.get_url:
+        url: "{{ image.source_url }}"
+        dest: "{{ place.path }}/{{ image.file_name }}"
+        checksum: "{{ image.checksum_type }}:{{ image.checksum }}"
+        mode: "0600"
+
+    # It checks the config against the new version first.
+    - name: Install and restart
+      juniper.device.software:
+        local_package: "{{ place.path }}/{{ image.file_name }}"
+        version: "{{ version }}"
+        validate: true
+        reboot: true
+        install_timeout: 3600
+      register: installed
+  always:
+    - name: Remove the copy on the runner
+      ansible.builtin.file:
+        path: "{{ place.path }}"
+        state: absent
+
+- name: Wait until it is back
+  ansible.builtin.include_tasks: back.yml
+  vars:
+    answers_on: 830
+
+- name: Read the version again
+  juniper.device.facts:
+  register: after
+
+- name: Check the version
+  ansible.builtin.assert:
+    that: after.facts.version == version
+    fail_msg: "It runs {{ after.facts.version }}, not {{ version }}."

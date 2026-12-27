@@ -1,0 +1,30 @@
+---
+# Wait until the device restarted and answers again.
+- name: Wait for the restart to begin
+  ansible.builtin.wait_for:
+    host: "{{ ansible_host }}"
+    port: "{{ ansible_port | default(answers_on | default(22)) }}"
+    state: stopped
+    timeout: "{{ restart_begins * 60 }}"
+    msg: "The device didn't restart. It said: {{ installed.stdout | default(installed.msg | default('nothing')) }}"
+  delegate_to: localhost
+  vars:
+    ansible_connection: local
+
+- name: Wait until it answers again
+  ansible.builtin.wait_for:
+    host: "{{ ansible_host }}"
+    port: "{{ ansible_port | default(answers_on | default(22)) }}"
+    delay: "{{ restart_least }}"
+    timeout: "{{ restart_takes * 60 }}"
+    msg: The device didn't come back in time.
+  delegate_to: localhost
+  vars:
+    ansible_connection: local
+
+- name: Let it finish starting
+  ansible.builtin.pause:
+    seconds: "{{ restart_settles }}"
+
+- name: Sign in again
+  ansible.builtin.meta: reset_connection

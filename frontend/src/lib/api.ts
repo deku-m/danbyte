@@ -14727,6 +14727,9 @@ export interface UpgradeJob {
   batch_size: number
   max_failures: number
   timeout_minutes: number
+  /** Danbyte looks at each device before and after. */
+  check_devices: boolean
+  settle_minutes: number
   status: UpgradeJobStatus
   status_display: string
   /** Why it paused or failed. */
@@ -14745,6 +14748,17 @@ export interface UpgradeJob {
   updated_at: string
 }
 
+/** One thing Danbyte looked at after an upgrade. */
+export interface UpgradeFinding {
+  key: "version" | "checks" | "ports" | "loose" | "neighbors"
+  /** Null: Danbyte can't tell, or it is only mentioned. */
+  ok: boolean | null
+  text: string
+  /** The ports or checks that are meant, empty when the caller can't see them. */
+  names: string[]
+  more: number
+}
+
 export interface UpgradeDevice {
   id: string
   device: string | null
@@ -14756,7 +14770,11 @@ export interface UpgradeDevice {
   current_version: string
   status: UpgradeDeviceStatus
   status_display: string
+  /** Where a running device is, and where a finished one ended. */
+  phase: "" | "before" | "install" | "after"
+  phase_display: string
   detail: string
+  findings: UpgradeFinding[]
   image_file: string
   attempt: number
   started_at: string | null
@@ -14798,6 +14816,8 @@ export interface UpgradeJobWritePayload {
   batch_size: number
   max_failures: number
   timeout_minutes: number
+  check_devices: boolean
+  settle_minutes: number
 }
 
 export interface SoftwareImageWritePayload {
