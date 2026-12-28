@@ -15,6 +15,7 @@ A PDF report prints devices, prefixes, addresses or a topology map as clean tabl
 | Several saved maps | Tick them under **Maps → Topology** |
 | One device, VM or stack, ready-made | **Export → Spec sheet**, see [below](#spec-sheets) |
 | Parts in stock | [Inventory report](../dcim/stock.md#inventory-report) |
+| A software upgrade | [**PDF report…**](software-upgrades.md#report) on its page |
 
 ## Make a report {#what-you-can-choose}
 

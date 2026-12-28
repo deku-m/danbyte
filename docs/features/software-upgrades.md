@@ -345,9 +345,17 @@ that reads the config is then the one that wrote it. Danbyte never sees the conf
 
 ## Keep a report {#report}
 
-Once an upgrade has started, **Report** on its page gives a PDF to save, print or send: who made, approved and started it, the
-image with its checksum, and for each device the versions, the times and what the checks found. It holds only what you may see
-yourself. Devices that you may not see are only counted.
+Once an upgrade has started, **PDF report…** on its page makes a [report](reports.md) to save, print or send. Tick what is in it:
+
+| Section | What is on it |
+|---|---|
+| **The upgrade** | Who made, approved and started it, when, and the image with its checksum |
+| **Devices** | The versions, the result, the checksum and the times of each device |
+| **Checks after the install** | What Danbyte [saw](#checks) of each device |
+| **Your own checks** | How [those](#own-checks) went, before and after |
+
+As for every report you choose the paper, a [cover page](reports.md#cover-page) and a [sensitivity label](reports.md#sensitivity-label).
+It holds only what you may see yourself. Devices that you may not see are only counted.
 
 ## What your job gets {#payload}
 

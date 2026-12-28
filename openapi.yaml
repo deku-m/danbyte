@@ -102374,8 +102374,9 @@ paths:
     get:
       operationId: upgrades_report_retrieve
       description: |-
-        The upgrade as a PDF: who approved it, the image and its checksum, and how
-        each device went. It holds the devices that the caller can see.
+        The upgrade as a PDF, with what the caller sees of it. ``?estimate=1``
+        says what it would cost, ``?print=1`` keeps it for a print link.
+      summary: What an upgrade report can hold
       parameters:
       - in: path
         name: id
@@ -102383,6 +102384,84 @@ paths:
           type: string
           format: uuid
         description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {}
+          description: ''
+    post:
+      operationId: upgrades_report_create
+      description: |-
+        The upgrade as a PDF, with what the caller sees of it. ``?estimate=1``
+        says what it would cost, ``?print=1`` keeps it for a print link.
+      summary: Make the report of an upgrade (PDF)
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpgradeReportRequestRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/UpgradeReportRequestRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UpgradeReportRequestRequest'
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+            application/json:
+              schema:
+                type: object
+                additionalProperties: {}
+          description: ''
+  /api/upgrades/{id}/report/{token}/:
+    get:
+      operationId: upgrades_report_retrieve_2
+      description: |-
+        404 the whole viewset while the integration is off for the active tenant.
+
+        ``integration_keys`` holds one or more toggle keys; any enabled key opens
+        the viewset (a Windows connection can serve DHCP and DNS, so its endpoint
+        stays reachable while either toggle is on).
+      summary: A kept upgrade report PDF
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      - in: path
+        name: token
+        schema:
+          type: string
         required: true
       tags:
       - upgrades
@@ -137123,13 +137202,23 @@ components:
         sections:
           type: array
           items:
-            $ref: '#/components/schemas/SectionsEnum'
+            $ref: '#/components/schemas/InventoryReportRequestSectionsEnum'
           default:
           - totals
           - counts
           - items
         options:
           $ref: '#/components/schemas/InventoryReportOptionsRequest'
+    InventoryReportRequestSectionsEnum:
+      enum:
+      - totals
+      - counts
+      - items
+      type: string
+      description: |-
+        * `totals` - totals
+        * `counts` - counts
+        * `items` - items
     IoDevice:
       type: object
       description: |-
@@ -175368,16 +175457,6 @@ components:
       description: |-
         * `local` - Local
         * `vault` - Vault
-    SectionsEnum:
-      enum:
-      - totals
-      - counts
-      - items
-      type: string
-      description: |-
-        * `totals` - totals
-        * `counts` - counts
-        * `items` - items
     SemanticGroupEnum:
       enum:
       - backlog
@@ -183595,6 +183674,35 @@ components:
       required:
       - device
       - why
+    UpgradeReportRequestRequest:
+      type: object
+      properties:
+        title:
+          type: string
+          maxLength: 200
+        sections:
+          type: array
+          items:
+            $ref: '#/components/schemas/UpgradeReportRequestSectionsEnum'
+          default:
+          - upgrade
+          - devices
+          - checks
+          - own
+        options:
+          $ref: '#/components/schemas/InventoryReportOptionsRequest'
+    UpgradeReportRequestSectionsEnum:
+      enum:
+      - upgrade
+      - devices
+      - checks
+      - own
+      type: string
+      description: |-
+        * `upgrade` - upgrade
+        * `devices` - devices
+        * `checks` - checks
+        * `own` - own
     UpgradeWentBack:
       type: object
       properties:

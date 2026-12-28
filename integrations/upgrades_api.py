@@ -25,6 +25,7 @@ from rest_framework.exceptions import NotFound, PermissionDenied, ValidationErro
 from rest_framework.response import Response
 
 from api.models import Device, Interface, IPAddress, Platform, SoftwareImage
+from api.reports.kinds import upgrade as upgrade_report
 from api.serializers import (
     NumIdModelSerializer,
     ObjectPermsSerializerMixin,
@@ -502,7 +503,8 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     serializer_class = UpgradeJobSerializer
     rbac_action_map = {"candidates": "view", "log": "view", "approve": "approve", "start": "run",
                        "ready": "run", "pause": "run", "cancel": "run", "retry": "run",
-                       "go_back": "run", "report": "view"}
+                       "go_back": "run", "report": "view",
+                       "report_file": "view"}
 
     def get_serializer_class(self):
         # The list and what is written carry no devices.
@@ -702,16 +704,28 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
                 why = "You can't see this script, so not its log either."
         return Response({"log": "" if why else upgrade_progress.text_of(run), "why_not": why})
 
-    @extend_schema(responses={(200, "application/pdf"): OpenApiTypes.BINARY})
-    @action(detail=True, methods=["get"])
+    @extend_schema(methods=["GET"], summary="What an upgrade report can hold", request=None,
+                   responses={200: OpenApiTypes.OBJECT})
+    @extend_schema(methods=["POST"], summary="Make the report of an upgrade (PDF)",
+                   request=upgrade_report.UpgradeReportRequestSerializer,
+                   responses={(200, "application/pdf"): OpenApiTypes.BINARY,
+                              200: OpenApiTypes.OBJECT})
+    @action(detail=True, methods=["get", "post"])
     def report(self, request, pk=None):
-        """The upgrade as a PDF: who approved it, the image and its checksum, and how
-        each device went. It holds the devices that the caller can see."""
-        from .upgrade_report import report_pdf
-
+        """The upgrade as a PDF, with what the caller sees of it. ``?estimate=1``
+        says what it would cost, ``?print=1`` keeps it for a print link."""
         job = self.get_object()
-        return report_pdf(request, job, UpgradeJobDetailSerializer(
+        if request.method == "GET":
+            return upgrade_report.describe()
+        return upgrade_report.make(request, job, UpgradeJobDetailSerializer(
             job, context=self.get_serializer_context()).data)
+
+    @extend_schema(summary="A kept upgrade report PDF",
+                   responses={(200, "application/pdf"): OpenApiTypes.BINARY})
+    @action(detail=True, methods=["get"], url_path=r"report/(?P<token>[^/.]+)",
+            url_name="report-file")
+    def report_file(self, request, pk=None, token=""):
+        return upgrade_report.kept(request, self.get_object(), token)
 
     @extend_schema(
         parameters=[

@@ -53,6 +53,7 @@ ASKS: frozenset[str] = frozenset({
     "FloorPlanViewSet.export_report", "FloorPlanViewSet.export_report_tables",
     "FloorPlanViewSet.cable_schedule_pdf",
     "DeviceViewSet.report", "PrefixViewSet.report", "IPAddressViewSet.report",
+    "UpgradeJobViewSet.report",
     "inventory_report_view", "topology_report_view", "topology_pdf_view", "topology_view",
     "io_export_view", "device_leds_view", "bulk_status_view", "sla_status_view",
 })

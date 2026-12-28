@@ -3,7 +3,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Check,
   ClipboardCheck,
-  FileText,
   Pause,
   Play,
   RotateCcw,
@@ -42,6 +41,7 @@ import { Section } from "@/components/ui/section"
 import { UpgradeGoBack } from "@/components/upgrade-go-back"
 import { UpgradeBar } from "@/components/upgrade-progress"
 import { UpgradeDeleteDialog } from "@/components/upgrade-delete-dialog"
+import { UpgradeReportButton } from "@/components/upgrade-report-dialog"
 
 export const Route = createFileRoute("/upgrades/$id")({
   component: UpgradePage,
@@ -414,13 +414,7 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
       presence={{ type: "upgradejob", id: j.id }}
       actions={
         <>
-          {(j.started_at || final) && (
-            <Button size="sm" variant="outline" asChild>
-              <a href={`/api/upgrades/${j.id}/report/`} download>
-                <FileText className="h-3.5 w-3.5" /> Report
-              </a>
-            </Button>
-          )}
+          {(j.started_at || final) && <UpgradeReportButton upgrade={j} />}
           {canRun && !final && !j.why_not_ready && (
             <Button
               writes="POST /api/upgrades/{}/ready/"

@@ -8,7 +8,7 @@ How [PDF reports](../features/reports.md), spec sheets and labels are made. For 
 
 ## One frame for all {#the-report-framework}
 
-`api/reports/` lays out the device, prefix, address, topology and inventory reports. The PDF is made by WeasyPrint on the server, so it looks the same everywhere and needs no browser.
+`api/reports/` lays out the device, prefix, address, topology, inventory and software upgrade reports. The PDF is made by WeasyPrint on the server, so it looks the same everywhere and needs no browser.
 
 | Module | |
 |---|---|

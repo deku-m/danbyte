@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from unittest import mock
 
+from django.test import override_settings
+
 from api.models import Platform
 from integrations import upgrade_own as O
 from integrations.models import UpgradeCheck, UpgradeJob
@@ -188,28 +190,63 @@ class Flow(_Own):
                          [(None, None, None), (4, None, None)])
 
 
+@override_settings(CACHES={"default": {
+    "BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "upgrade-report"}})
 class Report(_Own):
-    def test_the_pdf(self):
+    def html(self, job, **body):
+        """What the PDF is made of."""
+        html = {}
+        with mock.patch("api.reports.kinds.upgrade.run_with_deadline",
+                        side_effect=lambda f, s, timeout, **k: html.update(k) or b"%PDF-"):
+            r = self.client.post(f"{URL}{job.pk}/report/", body, format="json")
+        self.assertEqual((r.status_code, r["Content-Type"]), (200, "application/pdf"), r.content)
+        return html["html"]
+
+    def test_what_is_in_it(self):
         job, n = self.run_()
         self.says(n, "1 before ok", "1 after ok", "2 before ok 4 lines", "2 after bad <b>3</b>")
         self.finish(job)
-        html = {}
-        with mock.patch("integrations.upgrade_report._render",
-                        side_effect=lambda _s, html: html.encode()), \
-             mock.patch("api.drawing_pdf.run_with_deadline",
-                        side_effect=lambda f, s, timeout, **k: html.update(k) or b"%PDF-"):
-            r = self.client.get(f"{URL}{job.pk}/report/")
-        self.assertEqual((r.status_code, r["Content-Type"]), (200, "application/pdf"))
-        self.assertIn("upgrade", r["Content-Disposition"].lower() + job.name.lower() + "upgrade")
-        text = html["html"]
-        for part in ("sw0", "two.bin", "a" * 64, "by boss", "Your own checks", "&lt;b&gt;3"):
+        text = self.html(job)
+        for part in ("sw0", "two.bin", "a" * 64, "by boss", "Your own checks", "&lt;b&gt;3",
+                     "Checks after the install", "<b>Tenant</b>", "class='pill'"):
             self.assertIn(part, text)
+        self.assertNotIn("<b>3</b>", text)
+        self.assertNotIn("class='cover", text)
+
+    def test_what_the_reader_picks(self):
+        from api.models import SensitivityLabel
+
+        job, n = self.run_()
+        self.says(n, "1 before ok", "1 after ok", "2 before ok", "2 after ok")
+        self.finish(job)
+        label = SensitivityLabel.objects.filter(tenant=self.tenant).first() or \
+            SensitivityLabel.objects.create(tenant=self.tenant, name="Internal")
+        body = {"title": "Night <1>", "sections": ["devices"], "options": {
+            "cover": True, "orientation": "landscape", "sensitivity_label": str(label.pk)}}
+        # Only a label that the reader may view.
+        r = self.client.post(f"{URL}{job.pk}/report/", body, format="json")
+        self.assertEqual((r.status_code, list(r.json())), (400, ["options"]))
+        grant(self.maker, self.tenant, "sensitivitylabel", ["view"])
+        text = self.html(job, **body)
+        for part in ("Night &lt;1&gt;", "<h2>Devices</h2>", "Software upgrade of 1 device",
+                     f"<span class='marking-name'>{label.name}</span>", "size:297.000mm 210.000mm"):
+            self.assertIn(part, text)
+        self.assertNotIn("<h2>Your own checks</h2>", text)
+        r = self.client.post(f"{URL}{job.pk}/report/", {"sections": ["secrets"]}, format="json")
+        self.assertEqual(r.status_code, 400)
 
     def test_a_real_one_and_who_may(self):
         job = self.go([self.dev])
-        r = self.client.get(f"{URL}{job.pk}/report/")
-        self.assertEqual(r.status_code, 200, r.content[:300])
-        self.assertTrue(b"".join(r).startswith(b"%PDF") if r.streaming
-                        else r.content.startswith(b"%PDF"))
+        url = f"{URL}{job.pk}/report/"
+        self.assertEqual([s["key"] for s in self.client.get(url).json()["sections"]],
+                         ["upgrade", "devices", "checks", "own"])
+        cost = self.client.post(f"{url}?estimate=1", {}, format="json").json()
+        self.assertEqual(cost["mode"], "now")
+        link = self.client.post(f"{url}?print=1", {}, format="json").json()["url"]
+        r = self.client.get(link)
+        self.assertEqual(r.status_code, 200, link)
+        self.assertTrue(r.getvalue().startswith(b"%PDF"))
         self.as_(self.user("nobody"))
-        self.assertEqual(self.client.get(f"{URL}{job.pk}/report/").status_code, 403)
+        for call in (self.client.get(url), self.client.post(url, {}, format="json"),
+                     self.client.get(link)):
+            self.assertEqual(call.status_code, 403)
