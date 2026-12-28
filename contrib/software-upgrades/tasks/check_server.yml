@@ -1,0 +1,31 @@
+---
+# Tell Danbyte whether the image can be fetched. "answer" is what the device said to a ping of the server,
+# "" when the runner is the one that fetches the image.
+- name: Ask for the image from the runner
+  ansible.builtin.uri:
+    url: "{{ image.source_url }}"
+    method: HEAD
+    follow_redirects: none
+    timeout: 20
+  register: web
+  delegate_to: localhost
+  failed_when: false
+  vars:
+    ansible_connection: local
+
+- name: Tell Danbyte what the server said
+  ansible.builtin.debug:
+    msg: "danbyte-ready: {{ seen if code | int == 200 else gone if code | int in [404, 410] else unseen }}"
+  vars:
+    code: "{{ web.status | default(-1) | int }}"
+    seen: "ok The runner sees the image on its server"
+    gone: "bad The image is not on its server, file not found"
+    unseen: "{{ 'bad' if answer == '' else 'note' }} The runner can't fetch the image from its server"
+
+# Not a "bad": many servers don't answer a ping.
+- name: Tell Danbyte whether the device reaches the server
+  ansible.builtin.debug:
+    msg: "danbyte-ready: {{ 'ok The device reaches the image server' if reached else 'note The image server does not answer a ping from the device' }}"
+  vars:
+    reached: "{{ answer is search('Success rate is [1-9]') or answer is search(' [1-9][0-9]* (packets )?received') }}"
+  when: answer != ''

@@ -14743,6 +14743,13 @@ export interface UpgradeJob {
   copy_ahead: boolean
   /** Oxidized makes a new backup of each device before its install. */
   backup_config: boolean
+  /** Devices that back each other up are never upgraded at the same time. */
+  keep_pairs: boolean
+  /** How many days before a scheduled start the devices are checked for
+   * readiness; 0: only when a person asks. */
+  ready_days: number
+  /** The automation target looks too. */
+  ready_runner: boolean
   /** These hear what the people of the upgrade hear. */
   notify_channels: { id: string; name: string }[]
   status: UpgradeJobStatus
@@ -14810,6 +14817,13 @@ export interface UpgradeDevice {
   /** Its image, copied ahead of the maintenance. */
   copy_state: "" | "running" | "done" | "failed"
   copy_detail: string
+  /** The readiness check: `look` by Danbyte, `queued` and `sent` for the
+   * runner. Empty when nobody asked. */
+  ready_state: "" | "look" | "queued" | "sent" | "done"
+  ready: { key: string; ok: boolean | null; text: string }[]
+  ready_at: string | null
+  /** The devices that back it up, as far as the caller can see them. */
+  partners: { id: string; name: string }[]
   /** Another upgrade started to put it back on this version since. */
   went_back_to: string
   /** The file on the device with its config from before the upgrade, and the
@@ -14838,6 +14852,7 @@ export interface UpgradeJobDetail extends UpgradeJob {
   /** Why the caller can't approve or run it; "" when they can. */
   why_not_approve: string
   why_not_run: string
+  why_not_ready: string
   /** The upgrade whose devices this one puts back on their old version. */
   back_of: { id: string; name: string } | null
   /** The upgrades that put devices of this one back. */
@@ -14866,6 +14881,8 @@ export interface UpgradeCandidate {
   device_type: string
   software_version: string
   software_target: string
+  /** Names of the devices that back it up. */
+  partners: string[]
   why_not: string
   suggested: boolean
 }
@@ -14888,6 +14905,9 @@ export interface UpgradeJobWritePayload {
   settle_minutes: number
   copy_ahead?: boolean
   backup_config?: boolean
+  keep_pairs?: boolean
+  ready_days?: number
+  ready_runner?: boolean
   notify_channel_ids?: string[]
 }
 

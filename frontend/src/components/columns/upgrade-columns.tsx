@@ -18,6 +18,7 @@ import {
   upgradeStatusLabel,
 } from "@/components/cells/upgrade-status"
 import { UpgradeCheck, upgradeCheckLabel } from "@/components/upgrade-check"
+import { UpgradeReady, upgradeReadyLabel } from "@/components/upgrade-ready"
 import { UpgradeSteps, upgradeStepLabel } from "@/components/upgrade-progress"
 import { useDateFormat } from "@/lib/datetime"
 import { actionsColumn } from "@/components/columns/actions-column"
@@ -153,8 +154,39 @@ export function buildUpgradeColumns(
 /** The devices of one upgrade and how each went. */
 export function buildUpgradeDeviceColumns(
   version: string,
-  jobId = ""
+  jobId = "",
+  /** Only what there is something to show in. */
+  has: { ready?: boolean; partners?: boolean } = {}
 ): ColumnDef<UpgradeDevice, unknown>[] {
+  const ready: ColumnDef<UpgradeDevice, unknown> = {
+    id: "ready",
+    accessorFn: (r) => upgradeReadyLabel(r),
+    header: ({ column }) => <SortHeader column={column} label="Readiness" />,
+    cell: ({ row }) => <UpgradeReady device={row.original} jobId={jobId} />,
+  }
+  const partners: ColumnDef<UpgradeDevice, unknown> = {
+    id: "partners",
+    accessorFn: (r) => r.partners.map((p) => p.name).join(", "),
+    header: "Backed up by",
+    enableSorting: false,
+    cell: ({ row }) =>
+      row.original.partners.length ? (
+        <span className="flex min-w-24 flex-wrap gap-x-2">
+          {row.original.partners.map((p) => (
+            <Link
+              key={p.id}
+              to="/devices/$id"
+              params={{ id: p.id }}
+              className="link"
+            >
+              {p.name}
+            </Link>
+          ))}
+        </span>
+      ) : (
+        dash
+      ),
+  }
   return [
     {
       id: "device",
@@ -200,6 +232,7 @@ export function buildUpgradeDeviceColumns(
         },
       },
     },
+    ...(has.ready ? [ready] : []),
     {
       id: "progress",
       accessorFn: (r) => upgradeStepLabel(r.steps),
@@ -213,6 +246,7 @@ export function buildUpgradeDeviceColumns(
       header: ({ column }) => <SortHeader column={column} label="Check" />,
       cell: ({ row }) => <UpgradeCheck device={row.original} />,
     },
+    ...(has.partners ? [partners] : []),
     {
       id: "from",
       accessorKey: "from_version",

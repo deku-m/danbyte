@@ -82,6 +82,9 @@ export function UpgradeForm({
   const [startAt, setStartAt] = useState(job?.start_at ?? "")
   const [backup, setBackup] = useState(job?.backup_config ?? false)
   const [copyAhead, setCopyAhead] = useState(job?.copy_ahead ?? false)
+  const [pairs, setPairs] = useState(job?.keep_pairs ?? true)
+  const [readyDays, setReadyDays] = useState(String(job?.ready_days ?? 3))
+  const [readyRunner, setReadyRunner] = useState(job?.ready_runner ?? false)
   const [channels, setChannels] = useState<string[]>(
     job?.notify_channels.map((c) => c.id) ?? []
   )
@@ -153,6 +156,9 @@ export function UpgradeForm({
         settle_minutes: Number(settle),
         backup_config: backup,
         copy_ahead: copyAhead && (!!maintenanceId || !!startAt),
+        keep_pairs: pairs,
+        ready_days: maintenanceId || startAt ? Number(readyDays) : 0,
+        ready_runner: readyRunner,
         // Left as they are by somebody who can't see them.
         ...(seesChannels ? { notify_channel_ids: channels } : {}),
       }
@@ -333,6 +339,12 @@ export function UpgradeForm({
               onChange={setBatch}
               error={fieldErrors.batch_size}
             />
+            <FormCheckbox
+              label="Never two redundant devices at the same time"
+              checked={pairs}
+              onChange={setPairs}
+              hint="One waits until the device that backs it up is done, and isn't upgraded while that is down"
+            />
             <FormText
               label="Stop after failed devices"
               type="number"
@@ -387,11 +399,32 @@ export function UpgradeForm({
               />
             )}
           </FormSection>
+          <FormSection title="Readiness check" card>
+            {(maintenanceId || startAt) && (
+              <FormText
+                label="Days before it starts"
+                type="number"
+                inputMode="numeric"
+                min={0}
+                max={30}
+                value={readyDays}
+                onChange={setReadyDays}
+                info="Who works on it gets a message when a device isn't ready. With 0 it is only done when somebody presses Check readiness."
+                error={fieldErrors.ready_days}
+              />
+            )}
+            <FormCheckbox
+              label="Have the automation look too"
+              checked={readyRunner}
+              onChange={setReadyRunner}
+              hint="It signs in and looks at the free space and the image server. Your automation must know how to only look"
+            />
+          </FormSection>
           {seesChannels && (
             <FormSection title="Messages" card>
               <Field
                 label="Channels"
-                info="Told when it waits for approval, is approved, pauses by itself, or is done. Who works on it or can approve it hears that anyway."
+                info="Told when it waits for approval, is approved, isn't ready, pauses by itself, or is done. Who works on it or can approve it hears that anyway."
                 error={fieldErrors.notify_channel_ids}
               >
                 <CheckList

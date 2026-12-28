@@ -1,0 +1,19 @@
+---
+# Tell Danbyte whether the image fits. "listing" is what the device says of its disk, "times" how often
+# the image is needed.
+- name: Tell Danbyte about the space
+  ansible.builtin.debug:
+    msg: >-
+      danbyte-ready:
+      {{ there if is_there else unknown if free == '' or size | int == 0 else fits if free | int > needed | int else short }}
+  vars:
+    size: "{{ image.size_bytes | default(0, true) | int }}"
+    file: "{{ image.file_name | regex_escape }}"
+    needed: "{{ size | int * times | int }}"
+    free: "{{ listing | regex_findall('([0-9]+) bytes free') | first | default('') }}"
+    is_there: "{{ size | int > 0 and listing is search('(^|\\s)' ~ (size | string) ~ '\\s.*\\s' ~ file ~ '(\\s|$)', multiline=true) }}"
+    numbers: "{{ (free | int / 1000000000) | round(2) }} GB is free, {{ (needed | int / 1000000000) | round(2) }} GB is needed"
+    there: "ok The image is on it already"
+    unknown: "note Whether the image fits is not known: the device or the software image has no size for it"
+    fits: "ok {{ numbers }}"
+    short: "bad Too little space: {{ numbers }}"

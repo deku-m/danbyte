@@ -142,6 +142,7 @@ def go_back(job, user, which, config=True) -> tuple[list, list[dict]]:
             # What is wrong is put right for as many as possible.
             first_devices=0, pause_after_first=False, batch_size=job.batch_size,
             max_failures=len(pairs), timeout_minutes=job.timeout_minutes,
+            keep_pairs=job.keep_pairs, ready_runner=job.ready_runner,
             check_devices=job.check_devices, settle_minutes=job.settle_minutes,
             created_by=user, changed_by=user, status=S.READY if ok else S.WAITING)
         new.notify_channels.set(job.notify_channels.all())

@@ -89,6 +89,18 @@ export function UpgradeDevicePicker({
       text("site", "Site"),
       text("role", "Role"),
       text("device_type", "Type"),
+      ...(rows.some((r) => r.partners.length)
+        ? [
+            {
+              id: "partners",
+              accessorFn: (r: UpgradeCandidate) => r.partners.join(", "),
+              header: "Backed up by",
+              enableSorting: false,
+              cell: ({ row }: { row: { original: UpgradeCandidate } }) =>
+                row.original.partners.join(", ") || dash,
+            },
+          ]
+        : []),
       {
         id: "why_not",
         accessorKey: "why_not",
@@ -101,7 +113,7 @@ export function UpgradeDevicePicker({
         ),
       },
     ],
-    [value, onChange]
+    [value, onChange, rows]
   )
 
   if (q.isLoading) return <Loading />

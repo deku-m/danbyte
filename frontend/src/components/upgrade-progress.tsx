@@ -176,7 +176,7 @@ export function UpgradeSteps({
               </ol>
             )}
             <Checksum device={d} />
-            <Log device={d} jobId={jobId} />
+            <UpgradeLog device={d} jobId={jobId} />
           </div>
         </DialogContent>
       </Dialog>
@@ -213,13 +213,24 @@ function Checksum({ device: d }: { device: UpgradeDevice }) {
   )
 }
 
-function Log({ device: d, jobId }: { device: UpgradeDevice; jobId: string }) {
-  const busy = d.status === "running" || d.copy_state === "running"
+/** What the runner printed: of the upgrade, or `of` its readiness check. */
+export function UpgradeLog({
+  device: d,
+  jobId,
+  of,
+}: {
+  device: UpgradeDevice
+  jobId: string
+  of?: "ready"
+}) {
+  const busy = of
+    ? d.ready_state === "sent"
+    : d.status === "running" || d.copy_state === "running"
   const q = useQuery({
-    queryKey: ["upgrade-log", jobId, d.id, d.attempt, d.copy_state, busy],
+    queryKey: ["upgrade-log", jobId, d.id, d.attempt, d.copy_state, of, busy],
     queryFn: () =>
       api<{ log: string; why_not: string }>(
-        `/api/upgrades/${jobId}/log/?row=${d.id}`
+        `/api/upgrades/${jobId}/log/?row=${d.id}${of ? `&of=${of}` : ""}`
       ),
     refetchInterval: busy ? 5000 : false,
     placeholderData: (old) => old,

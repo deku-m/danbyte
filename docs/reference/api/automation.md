@@ -104,16 +104,17 @@ These answer 404 until **Software upgrades** is on under Settings → Integratio
 
 | Call | What it does |
 |---|---|
-| `/api/upgrades/` | Filters: `status`, `platform`, `search`. One of them has `devices`, and `why_not_approve` and `why_not_run` for you |
-| `GET /api/upgrades/candidates/?platform=<id>&version=<version>` | The devices you may change, with `why_not` and `suggested` |
+| `/api/upgrades/` | Filters: `status`, `platform`, `search`. One of them has `devices`, and `why_not_approve`, `why_not_run` and `why_not_ready` for you |
+| `GET /api/upgrades/candidates/?platform=<id>&version=<version>` | The devices you may change, with `why_not`, `suggested` and the `partners` that back them up |
 | `POST /api/upgrades/<id>/approve/` | Also by who made it, with the right to. Send the `revision` of the upgrade you looked at: a later change of it or its image is refused |
+| `POST /api/upgrades/<id>/ready/` | Looks whether its devices are ready. Installs nothing. The outcome is in `ready_state` and `ready` of each device |
 | `POST /api/upgrades/<id>/start/` | Also goes on with a paused one |
 | `POST /api/upgrades/<id>/pause/`, `…/cancel/` | Busy devices finish |
-| `GET /api/upgrades/<id>/log/?row=<id>` | What your job printed for one device. `row` is the `id` in `devices` |
+| `GET /api/upgrades/<id>/log/?row=<id>` | What your job printed for one device. `row` is the `id` in `devices`. With `of=ready`, of its readiness check |
 | `POST /api/upgrades/<id>/retry/` | The failed devices again |
 | `POST /api/upgrades/<id>/go-back/` | Puts devices back on their old version, in a new upgrade that starts right away. `which` is `failed` or `all`. `config` (default true) also puts the config from before the upgrade back. Answers with `upgrades`, one for each old version, and `skipped` with why |
 
-To make one, send `name`, `platform_id`, `version`, `target_id` and `device_ids`. `maintenance_id`, `first_devices`, `pause_after_first`, `batch_size`, `max_failures`, `timeout_minutes`, `check_devices`, `settle_minutes`, `start_at` (no device starts before it), `copy_ahead` (only with `start_at` or a maintenance), `backup_config`, `notify_channel_ids` and `description` can be left out. A change is refused once it was started. What the runner gets is on [Software upgrades](../../features/software-upgrades.md#payload).
+To make one, send `name`, `platform_id`, `version`, `target_id` and `device_ids`. `maintenance_id`, `first_devices`, `pause_after_first`, `batch_size`, `max_failures`, `timeout_minutes`, `check_devices`, `settle_minutes`, `start_at` (no device starts before it), `copy_ahead` (only with `start_at` or a maintenance), `backup_config`, `keep_pairs` (default true), `ready_days`, `ready_runner`, `notify_channel_ids` and `description` can be left out. A change is refused once it was started. What the runner gets is on [Software upgrades](../../features/software-upgrades.md#payload).
 
 ## Many at once {#bulk}
 

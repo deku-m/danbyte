@@ -470,6 +470,20 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
     copy_ahead = models.BooleanField(default=False, db_default=False)
     #: Have Oxidized make a new backup of each device before its install.
     backup_config = models.BooleanField(default=False, db_default=False)
+    #: Never upgrade devices that back each other up at the same time
+    #: (``integrations.upgrade_pairs``).
+    keep_pairs = models.BooleanField(default=True, db_default=True)
+    #: Look whether the devices are ready this many days before a scheduled job
+    #: starts (``integrations.upgrade_ready``). 0: only when a person asks.
+    ready_days = models.PositiveSmallIntegerField(default=0, db_default=0)
+    #: Have the runner look too.
+    ready_runner = models.BooleanField(default=False, db_default=False)
+    #: Who asked for the last look; null when it was done by itself.
+    ready_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    ready_asked_at = models.DateTimeField(null=True, blank=True)
+    ready_auto_at = models.DateTimeField(null=True, blank=True)
     #: These hear what the people hear, see ``integrations.upgrade_tell``.
     notify_channels = models.ManyToManyField(
         "monitoring.NotificationChannel", blank=True, related_name="upgrade_jobs"
@@ -563,6 +577,15 @@ class UpgradeDevice(TimestampedModel):
     copy_checksum = models.CharField(max_length=128, blank=True, default="", db_default="")
     copy_run = models.OneToOneField(
         DeployRun, on_delete=models.SET_NULL, null=True, related_name="upgrade_copy"
+    )
+    #: Whether it is ready (``upgrade_ready``): "", ``look``, ``queued``, ``sent``
+    #: or ``done``, and what was found: ``[{key, ok, text}]``.
+    ready_state = models.CharField(max_length=8, blank=True, default="", db_default="")
+    ready = models.JSONField(default=list, blank=True, db_default=models.Value(
+        [], models.JSONField()))
+    ready_at = models.DateTimeField(null=True, blank=True)
+    ready_run = models.OneToOneField(
+        DeployRun, on_delete=models.SET_NULL, null=True, related_name="upgrade_check"
     )
     attempt = models.PositiveSmallIntegerField(default=0)
     phase = models.CharField(

@@ -35,7 +35,15 @@ from auth_api import rbac
 from auth_api.people_scope import PersonName
 from monitoring.models import MaintenanceEvent, MaintenanceEventKind, NotificationChannel
 
-from . import upgrade_back, upgrade_backup, upgrade_progress, upgrade_tell, upgrades
+from . import (
+    upgrade_back,
+    upgrade_backup,
+    upgrade_pairs,
+    upgrade_progress,
+    upgrade_ready,
+    upgrade_tell,
+    upgrades,
+)
 from .models import AutomationTarget, UpgradeDevice, UpgradeJob
 from .toggles import IntegrationToggleMixin
 
@@ -81,6 +89,19 @@ def _uuid(params, name):
         raise ValidationError({name: "A valid UUID."}) from None
 
 
+def _partners(user, tenant, rows) -> dict:
+    """``{device id: [{id, name}]}`` of what backs the devices up, as far as
+    ``user`` can see it. ``rows``: devices, or devices of an upgrade."""
+    found = upgrade_pairs.partners_of(tenant.pk, [
+        pk for r in rows if (pk := r.device_id if isinstance(r, UpgradeDevice) else r.pk)])
+    if not found:
+        return {}
+    names = dict(_devices(user, tenant, "view").filter(
+        pk__in=set().union(*found.values())).values_list("pk", "name"))
+    return {pk: sorted(({"id": str(p), "name": names[p] or str(p)} for p in pair if p in names),
+                       key=lambda p: p["name"]) for pk, pair in found.items()}
+
+
 class UpgradeDeviceSerializer(serializers.ModelSerializer):
     status_display = serializers.CharField(source="get_status_display", read_only=True)
     #: What the device reports now: the proof, next to what the runner said.
@@ -89,6 +110,8 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
     phase_display = serializers.SerializerMethodField()
     findings = serializers.SerializerMethodField()
     steps = serializers.SerializerMethodField()
+    #: The devices that back it up, as far as the caller can see them.
+    partners = serializers.SerializerMethodField()
     #: Whether the runner has the right file; null when it didn't say.
     checksum_ok = serializers.SerializerMethodField()
 
@@ -98,6 +121,7 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
                   "status", "status_display", "phase", "phase_display", "detail", "findings",
                   "image_file", "image_checksum", "checksum_found", "checksum_ok", "steps",
                   "copy_state", "copy_detail", "went_back_to", "saved_config", "restore_config",
+                  "ready_state", "ready", "ready_at", "partners",
                   "attempt",
                   "started_at", "finished_at"]
         read_only_fields = fields
@@ -111,6 +135,10 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
         return upgrade_progress.steps(
             obj, self.context.get("checked", True), self.context.get("backup", False),
             back=self.context.get("back", False))
+
+    def get_partners(self, obj) -> list[dict]:
+        """``{id, name}`` each."""
+        return self.context.get("partners", {}).get(obj.device_id, [])
 
     def get_checksum_ok(self, obj) -> bool | None:
         return upgrade_progress.checksum_ok(obj)
@@ -148,6 +176,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
     timeout_minutes = serializers.IntegerField(
         min_value=5, max_value=MAX_TIMEOUT_MINUTES, default=60)
     settle_minutes = serializers.IntegerField(min_value=1, max_value=240, default=15)
+    ready_days = serializers.IntegerField(min_value=0, max_value=30, default=0)
     status_display = serializers.CharField(source="get_status_display", read_only=True)
     waits_for = serializers.SerializerMethodField()
     counts = serializers.SerializerMethodField()
@@ -162,7 +191,8 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             "target", "target_id", "maintenance", "maintenance_id", "in_window",
             "start_at",
             "notify_channels", "notify_channel_ids",
-            "copy_ahead", "backup_config", "device_ids", "first_devices", "pause_after_first", "batch_size",
+            "copy_ahead", "backup_config",
+            "keep_pairs", "ready_days", "ready_runner", "device_ids", "first_devices", "pause_after_first", "batch_size",
             "max_failures", "timeout_minutes", "check_devices", "settle_minutes", "status", "status_display", "detail",
             "waits_for", "counts", "created_by_name", "approved_by_name", "approved_at",
             "started_by_name", "started_at", "finished_at", "permissions",
@@ -301,6 +331,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
         # Any change needs a new look.
         data.update(status=UpgradeJob.Status.WAITING, approved_by=None, approved_at=None,
                     approved_images="", approved_back={}, late_told=False,
+                    ready_by=None, ready_asked_at=None, ready_auto_at=None,
                     changed_by=self.context["request"].user)
         return devices
 
@@ -344,6 +375,8 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
     needs_approval = serializers.SerializerMethodField()
     why_not_approve = serializers.SerializerMethodField()
     why_not_run = serializers.SerializerMethodField()
+    #: Why the caller can't have the devices checked for readiness now.
+    why_not_ready = serializers.SerializerMethodField()
     back_of = serializers.SerializerMethodField()
     went_back = serializers.SerializerMethodField()
     back_versions = serializers.SerializerMethodField()
@@ -352,6 +385,7 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
     class Meta(UpgradeJobSerializer.Meta):
         fields = [*UpgradeJobSerializer.Meta.fields, "devices", "hidden_devices",
                   "images", "revision", "needs_approval", "why_not_approve", "why_not_run",
+                  "why_not_ready",
                   "back_of", "went_back", "back_versions", "go_back"]
 
     def _rows(self, obj):
@@ -374,7 +408,8 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
         may = _nameable(user, obj.tenant, rows)
         return UpgradeDeviceSerializer(
             rows, many=True, context={
-                **self.context, "may_name": may, "checked": obj.check_devices, "back": bool(obj.back_of_id),
+                **self.context, "partners": _partners(user, obj.tenant, rows), "may_name": may,
+                "checked": obj.check_devices, "back": bool(obj.back_of_id),
                 "backup": obj.backup_config}).data
 
     def get_images(self, obj) -> list[dict]:
@@ -405,6 +440,8 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
     def get_why_not_run(self, obj) -> str:
         return upgrades.why_not_run(obj, self.context["request"].user)
 
+    def get_why_not_ready(self, obj) -> str:
+        return upgrade_ready.why_not(obj, self.context["request"].user)
 
     def get_back_of(self, obj) -> dict | None:
         """The upgrade whose devices this one puts back."""
@@ -435,6 +472,7 @@ _CANDIDATES = inline_serializer("UpgradeCandidate", {
     "device_type": serializers.CharField(),
     "software_version": serializers.CharField(allow_blank=True),
     "software_target": serializers.CharField(allow_blank=True),
+    "partners": serializers.ListField(child=serializers.CharField()),
     "why_not": serializers.CharField(allow_blank=True),
     "suggested": serializers.BooleanField(),
 }, many=True)
@@ -454,7 +492,7 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     )
     serializer_class = UpgradeJobSerializer
     rbac_action_map = {"candidates": "view", "log": "view", "approve": "approve", "start": "run",
-                       "pause": "run", "cancel": "run", "retry": "run",
+                       "ready": "run", "pause": "run", "cancel": "run", "retry": "run",
                        "go_back": "run"}
 
     def get_serializer_class(self):
@@ -535,6 +573,16 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
 
     @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
     @action(detail=True, methods=["post"])
+    def ready(self, request, pk=None):
+        """Look whether the devices that still wait are ready for their upgrade.
+        Nothing is installed, so it needs no approval. The outcome comes in
+        ``ready`` of each device."""
+        return self._act(
+            request, (*UpgradeJob.EDITABLE, *UpgradeJob.ACTIVE, UpgradeJob.Status.PAUSED),
+            upgrade_ready.why_not, lambda job: upgrade_ready.begin(job, request.user))
+
+    @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
+    @action(detail=True, methods=["post"])
     def start(self, request, pk=None):
         """Start it, or go on with a paused one. With a maintenance the devices
         wait until it is on."""
@@ -611,7 +659,9 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
 
     @extend_schema(
         parameters=[OpenApiParameter("row", OpenApiTypes.UUID, OpenApiParameter.QUERY,
-                                     required=True, description="The ``id`` in ``devices``.")],
+                                     required=True, description="The ``id`` in ``devices``."),
+                    OpenApiParameter("of", OpenApiTypes.STR, OpenApiParameter.QUERY,
+                                     description="``ready``: of its readiness check.")],
         responses=inline_serializer("UpgradeLog", {
             "log": serializers.CharField(allow_blank=True),
             "why_not": serializers.CharField(allow_blank=True)}))
@@ -622,12 +672,14 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         upgrades, and with a script for who may see that script."""
         job = self.get_object()
         row = (job.devices.select_related("device", "deploy_run__script_run__script__tenant",
+                                          "ready_run__script_run__script__tenant",
                                           "copy_run__script_run__script__tenant")
                .filter(pk=_uuid(request.query_params, "row")).first())
         if row is None or not _devices(request.user, job.tenant, "view").filter(
                 pk=row.device_id).exists():
             raise NotFound()
-        why, run = "", (row.copy_run if row.status == "pending" and row.copy_run_id
+        why, run = "", (row.ready_run if request.query_params.get("of") == "ready"
+                        else row.copy_run if row.status == "pending" and row.copy_run_id
                         else row.deploy_run)
         if not any(rbac.has_action(request.user, job.tenant, upgrades.SLUG, a)
                    for a in ("run", "approve")):
@@ -673,6 +725,7 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         busy = upgrades.busy_devices([d.pk for d in rows], but=job)
         stack = upgrades.stacked(rows)
         targets = Targets(tenant.pk)
+        partners = _partners(request.user, tenant, rows)
         out = []
         for d in rows:
             why = upgrades.why_not_device(d, platform_id, version, images, busy, stack)
@@ -681,6 +734,7 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
                 "id": str(d.pk), "name": d.name, "site": d.site.name if d.site else None,
                 "role": d.role.name if d.role else None, "device_type": d.device_type.name,
                 "software_version": d.software_version, "software_target": goal,
+                "partners": [p["name"] for p in partners.get(d.pk, [])],
                 "why_not": why, "suggested": not why and goal == version,
             })
         return Response(out)

@@ -5,9 +5,11 @@
   connection: local
   gather_facts: false
   vars:
-    # Danbyte sends "upgrade", or "upgrade_copy" when it is only to copy the image before the maintenance.
+    # Danbyte sends "upgrade", or "upgrade_copy" when it is only to copy the image before the maintenance,
+    # or "upgrade_check" when it is only to look whether the device is ready.
+    check_only: "{{ upgrade_check is defined }}"
     copy_only: "{{ upgrade_copy is defined }}"
-    todo: "{{ upgrade_copy if upgrade_copy is defined else upgrade }}"
+    todo: "{{ upgrade_check if upgrade_check is defined else upgrade_copy if upgrade_copy is defined else upgrade }}"
     files: "{{ todo.config | default({}, true) }}"
   tasks:
     - name: Refuse what is missing or could be something else on a command line
@@ -30,6 +32,7 @@
       ansible.builtin.set_fact:
         todo_now: "{{ todo }}"
         only_copy: "{{ copy_only }}"
+        only_check: "{{ check_only }}"
 
     - name: Take the device as the host to work on
       ansible.builtin.add_host:
@@ -78,5 +81,10 @@
     restart_least: 60
     restart_settles: 120
   tasks:
+    - name: Only look whether it is ready
+      ansible.builtin.include_tasks: "tasks/{{ system }}_check.yml"
+      when: hostvars['localhost'].only_check | bool
+
     - name: Do it the way of this system
       ansible.builtin.include_tasks: "tasks/{{ system }}.yml"
+      when: not hostvars['localhost'].only_check | bool

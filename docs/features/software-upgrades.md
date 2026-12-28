@@ -57,15 +57,65 @@ There are [example playbooks](#playbooks) to start from.
 | **Devices that go first** | They go alone. When one of them fails, the upgrade stops. With 0 there is no first batch |
 | **Wait for me after the first** | The rest starts when somebody presses **Continue** |
 | **Devices at the same time after that** | The next batch starts when all of the one before are done |
+| **Never two redundant devices at the same time** | See [Redundant devices](#pairs) |
 | **Stop after failed devices** | No more devices start once so many failed |
 | **Minutes per device** | Without a result by then, the device counts as failed |
 | **Back up the config before the install** | See [Back up the config](#backup). Only with Oxidized |
 | **Check each device before and after** | See [below](#checks) |
 | **Minutes to be as it was** | How long a device may take for that, once your job is done |
+| **Days before it starts**, **Have the automation look too** | See [Check readiness](#ready) |
 | **Channels** | Hear of it too, see [Messages](#messages) |
+
+Under **Backed up by** you see which devices back it up, once Danbyte knows of any.
 
 A device can be in one unfinished upgrade at a time. A stack is upgraded through its master, so its other members can't be
 ticked. An upgrade has at most 500 devices.
+
+## Redundant devices {#pairs}
+
+With **Never two redundant devices at the same time**, on by default, a device waits while one that backs it up is being
+upgraded, in this upgrade or in another one. It goes for every vendor, because Danbyte takes it from what you already keep. Two devices back
+each other up when:
+
+- they are in the same [VRRP, HSRP, GLBP or CARP group](../ipam/nat.md#fhrp-groups);
+- they are *peers* in the [dependencies](../dcim/dependencies.md), or something depends on both with the same redundancy
+  group;
+- they are in the same redundancy group of an [SLA](sla.md);
+- the ports of one LAG on another device are [cabled](../dcim/cabling.md) to both, such as with vPC or MLAG.
+
+A stack counts as one device. An anycast gateway makes no pair, because every leaf has it. If Danbyte knows none of
+these, it can't tell that two devices belong together: add them as *peers*.
+
+Nothing is installed on a device, and it counts as failed, when one that backs it up:
+
+- failed in the same upgrade and didn't go back. **Retry failed** does both again, one after the other;
+- doesn't answer, as far as Danbyte monitors it. One that was just upgraded gets **Minutes to be as it was** to answer again.
+
+[Going back](#go-back) only waits its turn. It isn't refused, because it is meant for when things are broken.
+
+## Check readiness {#ready}
+
+Press **Check readiness** on the page of an upgrade to hear days ahead what would go wrong. Nothing is installed, copied or
+changed, so it needs no approval. Look under **Readiness** for the result, and press the badge for what was found.
+
+| Danbyte looks whether | *Not ready* when |
+|---|---|
+| The device can go to the version | It has no usable image, or is in another upgrade |
+| It has a primary IP address | It has none |
+| It answers | All that monitors it says that it is down. Without monitoring this is only mentioned |
+| What [backs it up](#pairs) answers | One of those is down |
+| The image is on its server | The server says that there is no such file, or it has another size. When Danbyte can't reach the server that is only mentioned |
+| Oxidized has its config | It hasn't, and the upgrade makes a [backup](#backup) |
+| It can [go back](#go-back) | Never, this is only mentioned |
+
+Tick **Have the automation look too** to have your own job sign in and look at what Danbyte can't see, such as the free space. Do
+that only when it knows how to [only look](#payload). The example playbooks do.
+
+**Days before it starts** does all this by itself, that many days before the start time or the maintenance. The upgrade must be
+*Scheduled* by then. Who works on it gets a [message](#messages) when a device isn't ready. With 0 it is only done when
+somebody presses the button.
+
+The check never holds an upgrade up. What it found can be old by then, so the checks at the start are done all the same.
 
 ## Approve and start {#approve}
 
@@ -134,6 +184,7 @@ You don't have to keep the page open. Danbyte tells people with the bell and an 
 |---|---|
 | It waits for approval, also again after a change | Who can approve it. If nobody has that right, the superusers |
 | An image couldn't be [copied ahead](#copy-ahead) | Who made, changed or started it |
+| A device isn't [ready](#ready), when Danbyte looked by itself | The same |
 | Its start time passed and nobody started it | The same |
 | It is approved | Who made, changed or started it |
 | It pauses by itself: after the first devices, after a failure, or when something is no longer allowed | The same |
@@ -294,6 +345,18 @@ To only [copy the image ahead](#copy-ahead), `event` is `upgrade_copy` and the s
 `upgrade` then, so a job that doesn't know this can't install by mistake. It must copy the file, compare the checksum and
 stop. It is a success when the right file is on the device.
 
+To only [look whether the device is ready](#ready), `event` is `upgrade_check` and the same fields are in `upgrade_check`, without
+`config`. There is no `upgrade` or `upgrade_copy` then. It must change nothing on the device, and print one line for each thing it
+looked at. `ok` is good, `bad` makes the device *Not ready*, and `note` is only mentioned:
+
+```text
+danbyte-ready: ok 9.1 GB is free, 1.2 GB is needed
+danbyte-ready: bad It is not in install mode
+danbyte-ready: note The image server does not answer a ping from the device
+```
+
+Danbyte keeps the first 20 lines. A job that ends with an error makes the device *Not ready* too. It gets at most 15 minutes.
+
 ## Say how far it is {#steps}
 
 Print one line when a step begins. Whatever is around it doesn't matter, so `ansible.builtin.debug` will do:
@@ -319,7 +382,7 @@ copying, and measure it on the file itself: don't repeat the one Danbyte sent.
 The folder [`contrib/software-upgrades`](https://github.com/danbyte-net/danbyte/tree/main/contrib/software-upgrades) of
 Danbyte has Ansible playbooks that work with this, for Cisco IOS XE and NX-OS, Arista EOS and Juniper Junos. They check the free
 space and the checksum, save the config, install, wait for the restart and look at the version. Its README says how to add
-them to AWX. They can also go back to an older version with its config, as far as the device allows that.
+them to AWX. They can also only look whether a device is ready, and go back to an older version with its config, as far as the device allows that.
 
 They are a start, not a product. Read the one for your devices and change it to how you work.
 
@@ -330,7 +393,7 @@ They are a start, not a product. Read the one for your devices and change it to 
 | See upgrades | *view* on software upgrades. Devices you may not see are only counted |
 | Plan one | *add* or *change* on software upgrades, and *change* on every device in it |
 | Approve | *approve* on software upgrades, and *view* on every device in it |
-| Start, continue, retry, go back | *run* on software upgrades, *change* on every device still to do, and for a script the right to run it |
+| Start, continue, retry, go back, check readiness | *run* on software upgrades, *change* on every device still to do, and for a script the right to run it |
 | Read the log of a device | *run* or *approve* on software upgrades, and for a script the right to see it |
 | See the names of ports and checks in a result | *view* on every interface, or IP address, of that device |
 | Pause, cancel | *run* on software upgrades |

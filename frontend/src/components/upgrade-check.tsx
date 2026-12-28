@@ -38,7 +38,7 @@ const VARIANT = {
   "Not checked": "secondary",
 } as const
 
-function FindingBadge({ ok }: { ok: boolean | null }) {
+export function FindingBadge({ ok }: { ok: boolean | null }) {
   if (ok === null) return <Badge variant="secondary">Note</Badge>
   return ok ? (
     <Badge variant="success">Good</Badge>

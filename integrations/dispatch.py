@@ -26,7 +26,9 @@ UPGRADE = "upgrade"
 #: the image under another name: a job that doesn't know it finds no ``upgrade``
 #: and can't install by mistake.
 UPGRADE_COPY = "upgrade_copy"
-UPGRADES = (UPGRADE, UPGRADE_COPY)
+#: Only look whether the device is ready for it.
+UPGRADE_CHECK = "upgrade_check"
+UPGRADES = (UPGRADE, UPGRADE_COPY, UPGRADE_CHECK)
 
 
 def _device_payload(tenant, device_ids):
@@ -227,7 +229,7 @@ def dispatch_deploy(target_id, device_ids, event="manual", run_id=None,
         payload.update(pipeline)
     elif dry_run:
         payload["dry_run"] = True
-    if event in (DRIFT, UPGRADE_COPY):
+    if event in (DRIFT, UPGRADE_COPY, UPGRADE_CHECK):
         payload["event"] = event  # not the target's extra vars' to change
 
     # Select the provider by kind; an unknown kind degrades to the generic

@@ -38,9 +38,11 @@ from django.utils import timezone
 
 from . import upgrade_backup as backup
 from . import upgrade_checks as checks
+from . import upgrade_pairs as pairs
 from . import upgrade_progress as progress
+from . import upgrade_ready as ready
 from . import upgrade_tell as messages
-from .dispatch import UPGRADE, UPGRADE_COPY, UPGRADES
+from .dispatch import UPGRADE, UPGRADE_CHECK, UPGRADE_COPY, UPGRADES
 
 logger = logging.getLogger("danbyte.deploy")
 
@@ -254,10 +256,16 @@ def hidden_devices(job, user, action) -> int:
 
 def why_not_run(job, user) -> str:
     """Why ``user`` may not start this job or go on with it, or ""."""
-    from auth_api import rbac
-
     if needs_approval(job):
         return "This upgrade must be approved first."
+    return why_not_use(job, user)
+
+
+def why_not_use(job, user, script=True) -> str:
+    """Why ``user`` may not have the runner work on the devices of this job, or
+    "". ``script``: whether its script is run."""
+    from auth_api import rbac
+
     if not rbac.has_action(user, job.tenant, SLUG, "run"):
         return "You need the right to run software upgrades."
     if hidden_devices(job, user, "change"):
@@ -266,13 +274,12 @@ def why_not_run(job, user) -> str:
         return "The automation target was deleted."
     if why := why_not_target(job.target):
         return why
-    if job.target.kind == "script":
+    if script and job.target.kind == "script":
         from .script_targets import may_start
 
-        script = job.target.script
-        if script is None:
+        if job.target.script is None:
             return "No script is set on the target."
-        return may_start(user, script) or ""
+        return may_start(user, job.target.script) or ""
     return ""
 
 
@@ -539,7 +546,7 @@ def _step(job) -> list[tuple]:
     S = job.Status
     _collect(job)
     copied = _collect_copies(job)
-    starts: list[tuple] = []
+    starts: list[tuple] = ready.step(job)
     if job.status not in job.ACTIVE:
         _put_back(job)
         return starts
@@ -591,7 +598,16 @@ def _step(job) -> list[tuple]:
         if any(r.copy_state == "running" for r in pending if r.batch == pending[0].batch):
             return starts
         # Around again: rows that couldn't start have their outcome now.
-        starts += _start_batch(job, [r for r in pending if r.batch == pending[0].batch])
+        go, wait, not_now = pairs.sort_out(
+            job, [r for r in pending if r.batch == pending[0].batch])
+        for row in wait:
+            if row.detail != pairs.WAITS:
+                row.detail = pairs.WAITS
+                row.save(update_fields=["detail", "updated_at"])
+        # What they wait for is in another upgrade: the next tick looks again.
+        if not go:
+            return starts
+        starts += _start_batch(job, go, not_now)
 
 
 def _may_go(job) -> bool:
@@ -671,9 +687,10 @@ def _copy_ahead(job, pending, ended) -> list[tuple]:
     return starts
 
 
-def _start_batch(job, rows) -> list[tuple]:
+def _start_batch(job, rows, not_now=None) -> list[tuple]:
     """Start these rows: with their check before, or with the install once that
-    is in. What may be done is asked both times."""
+    is in. What may be done is asked both times. ``not_now``: why some may not,
+    by row id (:mod:`integrations.upgrade_pairs`)."""
     from api.models import Device
     from auth_api import rbac
 
@@ -716,6 +733,8 @@ def _start_batch(job, rows) -> list[tuple]:
             row.detail = "It already ran this version, so nothing was started."
             row.save()
             continue
+        elif not_now and row.pk in not_now:
+            why = not_now[row.pk]
         else:
             why = why_not_device(device, job.platform_id, job.version, images, busy, stack,
                                  version_unsure(job, row))
@@ -849,11 +868,14 @@ def _why_not_send(run) -> str:
 
     row = (UpgradeDevice.objects.select_related(
         "device", "job__tenant", "job__target", "job__maintenance__status", "job__started_by",
-        "job__platform").filter(Q(deploy_run=run) | Q(copy_run=run)).first())
+        "job__platform", "job__ready_by").filter(
+            Q(deploy_run=run) | Q(copy_run=run) | Q(ready_run=run)).first())
     if row is None or row.device is None:
         return "The device was deleted."
     if row.job.status == row.job.Status.CANCELLED:
         return "The upgrade was cancelled before this device was sent to the runner."
+    if run.event == UPGRADE_CHECK:
+        return ready.why_stop(row.job)
     may, never = window(row.job)
     if why := _why_stop(row.job) or never:
         return why
@@ -871,7 +893,7 @@ def _still_busy(run) -> str:
     # The last one that got to a runner: a try that was held back here has neither.
     old = (DeployRun.objects.select_related("target", "script_run").filter(
         ~Q(external_id="") | Q(script_run__isnull=False),
-        tenant_id=run.tenant_id, event__in=UPGRADES, device_ids__contains=run.device_ids)
+        tenant_id=run.tenant_id, event__in=(UPGRADE, UPGRADE_COPY), device_ids__contains=run.device_ids)
         .exclude(pk=run.pk).order_by("-created_at").first())
     if old is None or old.status != "failed":
         return ""
@@ -914,7 +936,8 @@ def on_runs_final(deploy_run_ids) -> None:
 
     for job_id, tenant_id in set(
         UpgradeDevice.objects.filter(Q(deploy_run_id__in=list(deploy_run_ids))
-                                     | Q(copy_run_id__in=list(deploy_run_ids)))
+                                     | Q(copy_run_id__in=list(deploy_run_ids))
+                                     | Q(ready_run_id__in=list(deploy_run_ids)))
         .values_list("job_id", "job__tenant_id")
     ):
         enqueue_advance(job_id, tenant_id)
@@ -1078,7 +1101,7 @@ def poll_awx() -> int:
             detail = f"AWX job {run.external_id}: {job['status']}."
             if why := str(job.get("job_explanation") or "").strip():
                 detail += f" {why}"
-            elif run.event == UPGRADE:
+            elif run.event in (UPGRADE, UPGRADE_CHECK):
                 detail += " The log of the device says why."
         else:
             if t.pk not in answered:
@@ -1119,7 +1142,7 @@ def tick(now=None) -> None:
     _late(now)
     due = UpgradeJob.objects.filter(
         Q(status__in=UpgradeJob.ACTIVE) | Q(devices__status="running")
-        | Q(devices__copy_state="running"))
+        | Q(devices__copy_state="running") | Q(devices__ready_state__in=ready.BUSY))
     for job_id in list(due.values_list("pk", flat=True).distinct()):
         try:
             advance(job_id)

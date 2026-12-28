@@ -101942,6 +101942,11 @@ paths:
         description: A UUID string identifying this upgrade job.
         required: true
       - in: query
+        name: of
+        schema:
+          type: string
+        description: '``ready``: of its readiness check.'
+      - in: query
         name: row
         schema:
           type: string
@@ -101964,6 +101969,33 @@ paths:
     post:
       operationId: upgrades_pause_create
       description: No more devices start. The ones that are busy finish.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeJobDetail'
+          description: ''
+  /api/upgrades/{id}/ready/:
+    post:
+      operationId: upgrades_ready_create
+      description: |-
+        Look whether the devices that still wait are ready for their upgrade.
+        Nothing is installed, so it needs no approval. The outcome comes in
+        ``ready`` of each device.
       parameters:
       - in: path
         name: id
@@ -163867,6 +163899,15 @@ components:
           type: boolean
         backup_config:
           type: boolean
+        keep_pairs:
+          type: boolean
+        ready_days:
+          type: integer
+          maximum: 30
+          minimum: 0
+          default: 0
+        ready_runner:
+          type: boolean
         device_ids:
           type: array
           items:
@@ -182293,6 +182334,10 @@ components:
           type: string
         software_target:
           type: string
+        partners:
+          type: array
+          items:
+            type: string
         why_not:
           type: string
         suggested:
@@ -182301,6 +182346,7 @@ components:
       - device_type
       - id
       - name
+      - partners
       - role
       - site
       - software_target
@@ -182395,6 +182441,15 @@ components:
         copy_ahead:
           type: boolean
         backup_config:
+          type: boolean
+        keep_pairs:
+          type: boolean
+        ready_days:
+          type: integer
+          maximum: 30
+          minimum: 0
+          default: 0
+        ready_runner:
           type: boolean
         first_devices:
           type: integer
@@ -182557,6 +182612,15 @@ components:
           type: boolean
         backup_config:
           type: boolean
+        keep_pairs:
+          type: boolean
+        ready_days:
+          type: integer
+          maximum: 30
+          minimum: 0
+          default: 0
+        ready_runner:
+          type: boolean
         first_devices:
           type: integer
           maximum: 50
@@ -182672,6 +182736,9 @@ components:
         why_not_run:
           type: string
           readOnly: true
+        why_not_ready:
+          type: string
+          readOnly: true
         back_of:
           type: object
           additionalProperties: {}
@@ -182736,6 +182803,7 @@ components:
       - waits_for
       - went_back
       - why_not_approve
+      - why_not_ready
       - why_not_run
     UpgradeJobRequest:
       type: object
@@ -182794,6 +182862,15 @@ components:
         copy_ahead:
           type: boolean
         backup_config:
+          type: boolean
+        keep_pairs:
+          type: boolean
+        ready_days:
+          type: integer
+          maximum: 30
+          minimum: 0
+          default: 0
+        ready_runner:
           type: boolean
         device_ids:
           type: array

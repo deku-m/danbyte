@@ -1,6 +1,13 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Check, Pause, Play, RotateCcw, Square } from "lucide-react"
+import {
+  Check,
+  ClipboardCheck,
+  Pause,
+  Play,
+  RotateCcw,
+  Square,
+} from "lucide-react"
 import { useCallback, useMemo, useState } from "react"
 
 import { api } from "@/lib/api"
@@ -39,7 +46,7 @@ export const Route = createFileRoute("/upgrades/$id")({
   component: UpgradePage,
 })
 
-type Act = "approve" | "start" | "pause" | "cancel" | "retry"
+type Act = "approve" | "start" | "pause" | "cancel" | "retry" | "ready"
 
 function UpgradePage() {
   const { id } = Route.useParams()
@@ -50,7 +57,7 @@ function UpgradePage() {
     refetchInterval: (s) =>
       !s.state.data
         ? false
-        : isUpgradeActive(s.state.data)
+        : isUpgradeActive(s.state.data) || isChecking(s.state.data)
           ? 5000
           : isUpgradeOver(s.state.data)
             ? false
@@ -66,6 +73,10 @@ function UpgradePage() {
   if (!q.data) return null
   return <Body job={q.data} />
 }
+
+/** Whether its devices are being checked for readiness now. */
+const isChecking = (j: UpgradeJobDetail) =>
+  j.devices.some((d) => d.ready_state && d.ready_state !== "done")
 
 /** Whether its start time is still to come. */
 const isPlanned = (j: UpgradeJobDetail) =>
@@ -164,9 +175,15 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
   const mayStart = canRun && !j.why_not_run
   const active = j.status === "running" || j.status === "scheduled"
   const message = note(j, formatDateTime)
+  const hasReady = j.devices.some((d) => d.ready_state)
+  const hasPartners = j.devices.some((d) => d.partners.length)
   const columns = useMemo(
-    () => buildUpgradeDeviceColumns(j.version, j.id),
-    [j.version, j.id]
+    () =>
+      buildUpgradeDeviceColumns(j.version, j.id, {
+        ready: hasReady,
+        partners: hasPartners,
+      }),
+    [j.version, j.id, hasReady, hasPartners]
   )
   const text = confirmText(asking ?? "start", j, formatDateTime)
 
@@ -264,6 +281,21 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
           ]
             .filter(Boolean)
             .join(", ")}
+        </span>
+      ),
+    },
+    {
+      label: "Redundant devices",
+      value: j.keep_pairs ? "Never at the same time" : "Not looked at",
+    },
+    {
+      label: "Readiness check",
+      value: (
+        <span className="whitespace-normal">
+          {(j.ready_days
+            ? `${j.ready_days === 1 ? "1 day" : `${j.ready_days} days`} before it starts`
+            : "When a person asks") +
+            (j.ready_runner ? ", with the automation" : ", by Danbyte only")}
         </span>
       ),
     },
@@ -381,6 +413,17 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
       presence={{ type: "upgradejob", id: j.id }}
       actions={
         <>
+          {canRun && !final && !j.why_not_ready && (
+            <Button
+              writes="POST /api/upgrades/{}/ready/"
+              size="sm"
+              variant="outline"
+              onClick={() => act.mutate("ready")}
+              disabled={act.isPending}
+            >
+              <ClipboardCheck className="h-3.5 w-3.5" /> Check readiness
+            </Button>
+          )}
           {canRun && active && (
             <Button
               writes="POST /api/upgrades/{}/pause/"

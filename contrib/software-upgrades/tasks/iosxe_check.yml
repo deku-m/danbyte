@@ -1,0 +1,38 @@
+---
+# Look whether a Cisco IOS XE device is ready. This changes nothing.
+- name: Read the version
+  cisco.ios.ios_facts:
+    gather_subset: [min]
+
+- name: Tell Danbyte that it could sign in
+  ansible.builtin.debug:
+    msg: "danbyte-ready: ok The runner can sign in, it runs {{ ansible_net_version }}"
+
+- name: Tell Danbyte whether it is in install mode
+  ansible.builtin.debug:
+    msg: "danbyte-ready: {{ 'ok It is' if started is search('packages.conf') else 'bad It is not' }} in install mode"
+  vars:
+    started: "{{ ansible_net_image | default('') }}"
+
+- name: Read the disk
+  cisco.ios.ios_command:
+    commands: "dir {{ disk }}"
+  register: disk_says
+  failed_when: false
+
+- name: Tell Danbyte whether the image fits
+  ansible.builtin.include_tasks: check_space.yml
+  vars:
+    listing: "{{ disk_says.stdout | default([''], true) | first | string }}"
+    times: 2
+
+- name: Ping the image server
+  cisco.ios.ios_command:
+    commands: "ping {{ image.source_url | urlsplit('hostname') }}"
+  register: ping_says
+  failed_when: false
+
+- name: Tell Danbyte about the image server
+  ansible.builtin.include_tasks: check_server.yml
+  vars:
+    answer: "{{ ping_says.stdout | default(['no'], true) | first | string | default('no', true) }}"

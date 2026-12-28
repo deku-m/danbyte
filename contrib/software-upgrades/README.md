@@ -30,6 +30,10 @@ The file from step 5 has the whole config, with its secrets, and stays on the de
 When Danbyte sends `upgrade_copy` in place of `upgrade`, they stop after step 4: the image is copied before the maintenance.
 Not for Junos, where the image goes to the device with the install.
 
+When Danbyte sends `upgrade_check`, they only look and change nothing: whether they can sign in, whether the image fits, and
+whether its server has it. On IOS XE also whether the device is in install mode. They print a line such as
+`danbyte-ready: ok The image is on it already` for each.
+
 They print a line such as `danbyte-step: install` at each step, which Danbyte shows as the progress of the device.
 
 Danbyte then looks at it from the outside: monitoring, ports and neighbours.

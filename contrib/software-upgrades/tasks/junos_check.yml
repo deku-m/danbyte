@@ -1,0 +1,31 @@
+---
+# Look whether a Juniper Junos device is ready. This changes nothing.
+- name: Read the version
+  juniper.device.facts:
+  register: before
+
+- name: Tell Danbyte that it could sign in
+  ansible.builtin.debug:
+    msg: "danbyte-ready: ok The runner can sign in, it runs {{ before.facts.version }}"
+
+# In blocks of 1024 bytes. The image goes to /var/tmp.
+- name: Read the disk
+  juniper.device.command:
+    commands: show system storage detail
+    formats: text
+  register: disk_says
+  failed_when: false
+
+- name: Tell Danbyte whether the image fits
+  ansible.builtin.include_tasks: check_space.yml
+  vars:
+    said_of_disk: "{{ disk_says.stdout | default('', true) | string }}"
+    blocks: "{{ said_of_disk | regex_findall('(?m)^\\S+ +[0-9]+ +[0-9]+ +([0-9]+) +[0-9]+% +(?:/\\.mount)?/var *$') | first | default('') }}"
+    listing: "{{ '' if blocks == '' or '1024-blocks' not in said_of_disk and '1K-blocks' not in said_of_disk else (blocks | int * 1024) ~ ' bytes free' }}"
+    times: 1
+
+# The runner fetches the image, not the device.
+- name: Tell Danbyte about the image server
+  ansible.builtin.include_tasks: check_server.yml
+  vars:
+    answer: ""
