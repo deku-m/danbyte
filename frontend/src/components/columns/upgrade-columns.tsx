@@ -19,9 +19,19 @@ import {
 } from "@/components/cells/upgrade-status"
 import { UpgradeCheck, upgradeCheckLabel } from "@/components/upgrade-check"
 import { UpgradeSteps, upgradeStepLabel } from "@/components/upgrade-progress"
+import { useDateFormat } from "@/lib/datetime"
 import { actionsColumn } from "@/components/columns/actions-column"
 import type { ActionsColumnOpts } from "@/components/columns/actions-column"
 import { Badge } from "@/components/ui/badge"
+
+/** The moment itself: it is often still to come, so "ago" doesn't fit. */
+function StartAt({ iso }: { iso: string | null }) {
+  const { formatDateTime } = useDateFormat()
+  if (!iso) return dash
+  return (
+    <span className="text-xs whitespace-nowrap">{formatDateTime(iso)}</span>
+  )
+}
 
 /** "5 of 12", with the failed ones apart. */
 export function UpgradeProgress({ counts }: { counts: UpgradeJob["counts"] }) {
@@ -93,6 +103,13 @@ export function buildUpgradeColumns(
         <SortHeader column={column} label="Devices done" />
       ),
       cell: ({ row }) => <UpgradeProgress counts={row.original.counts} />,
+    },
+    {
+      id: "start_at",
+      accessorFn: (r) => r.start_at ?? "",
+      header: "Start at",
+      enableSorting: false,
+      cell: ({ row }) => <StartAt iso={row.original.start_at} />,
     },
     {
       id: "maintenance",

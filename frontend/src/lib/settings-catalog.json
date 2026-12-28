@@ -2488,6 +2488,7 @@
         "assigned",
         "my team's queue",
         "changes at sites",
+        "software upgrade",
         "report a problem"
       ],
       "fields": [
@@ -2498,6 +2499,7 @@
         "Deliveries",
         "New work for my team",
         "Problems",
+        "Software upgrades",
         "Daily list of my tasks",
         "Site changes"
       ],

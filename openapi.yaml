@@ -101524,11 +101524,51 @@ paths:
               schema:
                 $ref: '#/components/schemas/UpgradeJobDetail'
           description: ''
+  /api/upgrades/{id}/go-back/:
+    post:
+      operationId: upgrades_go_back_create
+      description: |-
+        Put devices back on the version they came from, in a new upgrade that
+        starts right away. ``which``: the ``failed`` ones, or ``all`` that got the
+        new version. It waits for approval when the image of the old version was
+        changed after this one was approved.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpgradeGoBackRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/UpgradeGoBackRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UpgradeGoBackRequest'
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeWentBack'
+          description: ''
   /api/upgrades/{id}/log/:
     get:
       operationId: upgrades_log_retrieve
       description: |-
-        What the runner printed for one device. For who may run or approve
+        What the runner printed for one device, before it starts for copying its
+        image ahead. For who may run or approve
         upgrades, and with a script for who may see that script.
       parameters:
       - in: path
@@ -163313,6 +163353,21 @@ components:
           format: uuid
           writeOnly: true
           nullable: true
+        start_at:
+          type: string
+          format: date-time
+          nullable: true
+        notify_channel_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+            writeOnly: true
+          writeOnly: true
+        copy_ahead:
+          type: boolean
+        backup_config:
+          type: boolean
         device_ids:
           type: array
           items:
@@ -181693,6 +181748,20 @@ components:
           minLength: 1
       required:
       - revision
+    UpgradeBack:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        status:
+          type: string
+      required:
+      - id
+      - name
+      - status
     UpgradeCandidate:
       type: object
       properties:
@@ -181727,6 +181796,24 @@ components:
       - software_version
       - suggested
       - why_not
+    UpgradeChannel:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+      required:
+      - id
+      - name
+    UpgradeGoBackRequest:
+      type: object
+      properties:
+        which:
+          allOf:
+          - $ref: '#/components/schemas/WhichEnum'
+          default: failed
     UpgradeJob:
       type: object
       description: |-
@@ -181782,6 +181869,19 @@ components:
         in_window:
           type: boolean
           readOnly: true
+        start_at:
+          type: string
+          format: date-time
+          nullable: true
+        notify_channels:
+          type: array
+          items:
+            $ref: '#/components/schemas/UpgradeChannel'
+          readOnly: true
+        copy_ahead:
+          type: boolean
+        backup_config:
+          type: boolean
         first_devices:
           type: integer
           maximum: 50
@@ -181879,6 +181979,7 @@ components:
       - in_window
       - maintenance
       - name
+      - notify_channels
       - numid
       - permissions
       - platform
@@ -181929,6 +182030,19 @@ components:
         in_window:
           type: boolean
           readOnly: true
+        start_at:
+          type: string
+          format: date-time
+          nullable: true
+        notify_channels:
+          type: array
+          items:
+            $ref: '#/components/schemas/UpgradeChannel'
+          readOnly: true
+        copy_ahead:
+          type: boolean
+        backup_config:
+          type: boolean
         first_devices:
           type: integer
           maximum: 50
@@ -182044,15 +182158,47 @@ components:
         why_not_run:
           type: string
           readOnly: true
+        back_of:
+          type: object
+          additionalProperties: {}
+          nullable: true
+          description: The upgrade whose devices this one puts back.
+          readOnly: true
+        went_back:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+          description: The upgrades that put devices of this one back.
+          readOnly: true
+        back_versions:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+          description: |-
+            ``{version, possible}`` of the versions its devices came from: whether
+            there is a software image to go back to.
+          readOnly: true
+        go_back:
+          type: object
+          additionalProperties: {}
+          description: |-
+            ``{failed, all, needs_approval, why_not}``: how many devices the caller
+            can put back now, the failed ones and with those that succeeded.
+          readOnly: true
       required:
       - approved_at
       - approved_by_name
+      - back_of
+      - back_versions
       - counts
       - created_at
       - created_by_name
       - detail
       - devices
       - finished_at
+      - go_back
       - hidden_devices
       - id
       - images
@@ -182060,6 +182206,7 @@ components:
       - maintenance
       - name
       - needs_approval
+      - notify_channels
       - numid
       - permissions
       - platform
@@ -182072,6 +182219,7 @@ components:
       - updated_at
       - version
       - waits_for
+      - went_back
       - why_not_approve
       - why_not_run
     UpgradeJobRequest:
@@ -182117,6 +182265,21 @@ components:
           format: uuid
           writeOnly: true
           nullable: true
+        start_at:
+          type: string
+          format: date-time
+          nullable: true
+        notify_channel_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+            writeOnly: true
+          writeOnly: true
+        copy_ahead:
+          type: boolean
+        backup_config:
+          type: boolean
         device_ids:
           type: array
           items:
@@ -182169,6 +182332,30 @@ components:
       required:
       - log
       - why_not
+    UpgradeNotBack:
+      type: object
+      properties:
+        device:
+          type: string
+        why:
+          type: string
+      required:
+      - device
+      - why
+    UpgradeWentBack:
+      type: object
+      properties:
+        upgrades:
+          type: array
+          items:
+            $ref: '#/components/schemas/UpgradeBack'
+        skipped:
+          type: array
+          items:
+            $ref: '#/components/schemas/UpgradeNotBack'
+      required:
+      - skipped
+      - upgrades
     User:
       type: object
       properties:
@@ -185490,6 +185677,14 @@ components:
         * `roles` - It touches a device with role
         * `risk` - The risk is at least
         * `deletes` - It deletes something
+    WhichEnum:
+      enum:
+      - failed
+      - all
+      type: string
+      description: |-
+        * `failed` - failed
+        * `all` - all
     WidthEnum:
       enum:
       - 10

@@ -77,9 +77,9 @@ function confirmText(
     : ""
   const planned = isPlanned(j)
   const when = planned
-    ? `They start from ${at(j.start_at)}${during}.`
+    ? `Starts at ${at(j.start_at)}${during}.`
     : during
-      ? `They start${during}.`
+      ? `Starts${during}.`
       : "This starts right away."
   if (act === "cancel")
     return {
@@ -99,7 +99,7 @@ function confirmText(
   const verb = planned ? "Schedule" : "Start"
   return {
     title: go ? `Continue ${j.name}?` : `${verb} ${j.name}?`,
-    description: `${plural(left)} go to ${j.version} with ${j.target.name}. ${when} A device may restart.${j.copy_ahead ? " Until then, the image is copied to them." : ""}`,
+    description: `${plural(left)} go${left === 1 ? "es" : ""} to ${j.version} with ${j.target.name}. ${when} A device may restart.${j.copy_ahead ? " Until then, the image is copied ahead." : ""}`,
     label: go ? "Continue" : verb,
     pending: planned ? "Scheduling…" : "Starting…",
   }
@@ -238,8 +238,8 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
     ...(j.maintenance || j.start_at
       ? [
           {
-            label: "Image",
-            value: j.copy_ahead ? "Copied ahead" : "Copied during the upgrade",
+            label: "Image copy",
+            value: j.copy_ahead ? "Ahead of the upgrade" : "During the upgrade",
           },
         ]
       : []),

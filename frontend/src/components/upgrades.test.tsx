@@ -61,6 +61,11 @@ describe("software upgrades", () => {
     expect(upgradeStepLabel(steps("done", "unknown", "done"))).toBe("3 of 3")
   })
 
+  it("shows when it starts, in the list", () => {
+    const col = buildUpgradeColumns().find((c) => c.id === "start_at")
+    expect(col?.header).toBe("Start at")
+  })
+
   it("has every column once", () => {
     for (const cols of [
       buildUpgradeColumns(),
