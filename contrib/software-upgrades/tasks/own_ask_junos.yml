@@ -1,7 +1,13 @@
 ---
+# NETCONF takes no "| match" and the like, so the runner does those: match, except, count and no-more.
+- name: Refuse a filter that it doesn't know
+  ansible.builtin.assert:
+    that: check.command is match('^[^|]*([|] *((match|except) +("[^"|]+"|[^"| ]+)|count|no-more) *)*$(?!\\n)')
+    fail_msg: "For Junos only match, except, count and no-more can follow a |, once per |: {{ check.command }}"
+
 - name: Send the command over NETCONF
   juniper.device.command:
-    commands: "{{ check.command }}"
+    commands: "{{ check.command.split('|') | first | trim }}"
     formats: text
   register: own_answer
   until: own_good

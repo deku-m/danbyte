@@ -257,6 +257,7 @@ on each device right before the install and again after it:
 A command must begin with `show`, `display`, `get`, `dir` or `info`, and after `|` only a filter can come, such as `include`,
 `match` or `count`. A platform has at most 20 checks. They are part of **Check each device before and after**, so an upgrade
 without that doesn't do them. Untick **Use it in upgrades** to skip one for now.
+For Junos the example playbooks know `match`, `except`, `count` and `no-more`.
 
 A [readiness check](#ready) by your automation tries them too, days ahead.
 
@@ -324,7 +325,7 @@ maintenance, so think of your alerts. After it, the device is compared with how 
   says whether it is, so look at that before you start.
 - It needs no new approval: who approved the upgrade approved the way back with it. When the image of the old version was
   changed or added after that, it must be approved first.
-- A device on which Danbyte still reads the old version is left out. So is one that went back already, or that a later upgrade had: go back
+- A device on which Danbyte still reads the old version is left out, unless a person typed that version: Danbyte never changes a typed one, so it can be from before the upgrade. Left out too is one that went back already, or one that a later upgrade had: go back
   from that one.
 - You can't delete the first upgrade while devices still go back from it.
 
@@ -375,6 +376,7 @@ The usual [fields of a deploy](../reference/api/automation.md#deploy), with `eve
 
 `config` has names of files on the device. Save the config as `save_as` before the install. When `restore` isn't empty, the
 device goes back: replace its config by that file once the old version runs. Do that too when it runs the old version already.
+AWX hands an empty text on as `null`, so write `restore | default('', true)` in a playbook of your own.
 
 `source_url` is where the image is kept. When the [file is attached](software-images.md#file) and that field is empty, it is a link to Danbyte
 that works without signing in, until some time after **Minutes per device**.

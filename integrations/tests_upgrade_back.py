@@ -1,6 +1,8 @@
 """Putting devices back on the version they came from (#395)."""
 from __future__ import annotations
 
+from django.utils import timezone
+
 from api.models import Device, SoftwareImage
 from integrations import upgrade_progress as P
 from integrations import upgrades as U
@@ -123,6 +125,16 @@ class GoBack(_Old, _Base):
         grant(far, self.other, "upgradejob", ["view", "run"])
         self.as_(far, self.other)
         self.assertEqual(self.client.post(f"{URL}{job.pk}/go-back/").status_code, 404)
+
+    def test_a_version_typed_by_a_person_can_be_old(self):
+        job = self.done("failed", devices=1)
+        job.devices.update(before={"snmp": True})
+        me = Device.objects.filter(pk=self.devs[0].pk)
+        me.update(software_version_source="snmp", software_version_seen_at=timezone.now())
+        self.assertIn("nothing to go back from", str(self.back(job, code=400)))
+        me.update(software_version_source="manual", software_version_seen_at=None)
+        new = self.new(self.back(job))
+        self.assertEqual((new.status, self.rows(new)), ("running", "r"))
 
     def test_not_from_before_a_later_upgrade(self):
         job = self.done("successful", "failed")
@@ -301,4 +313,6 @@ class WithChecks(_Old, _Seen):
     def test_still_on_the_old_version(self):
         job, _row = self.one()
         self.end(job, "failed")  # nothing was installed
+        Device.objects.filter(pk=self.dev.pk).update(
+            software_version_source="snmp", software_version_seen_at=timezone.now())
         self.assertIn("nothing to go back from", str(self.back(job, code=400)))

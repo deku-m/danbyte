@@ -117,7 +117,7 @@
 - name: Check the version
   ansible.builtin.assert:
     that: runs == wanted
-    fail_msg: "It runs {{ ansible_net_version }}, not {{ version }}."
+    fail_msg: "It runs {{ ansible_facts.net_version }}, not {{ version }}."
 
 - name: Put the config back
   ansible.builtin.include_tasks: eos_restore.yml

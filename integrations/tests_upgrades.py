@@ -42,6 +42,7 @@ URL = "/api/upgrades/"
 class _Resp:
     def __init__(self, code=200, body=None):
         self.status_code, self._body, self.text = code, body or {}, ""
+        self.headers = {}
 
     def json(self):
         return self._body
@@ -495,6 +496,28 @@ class Results(_Base):
         self.awx["1"] = "successful"
         self.tick(job)
         self.assertEqual(self.rows(job), "sppppp")
+
+    def test_waits_for_the_last_lines_of_awx(self):
+        """AWX calls a job successful before it stored all of its output."""
+        job = self.go(self.devs[:1])
+        get = self._get
+
+        def ended(seconds, done=False):
+            def ask(url, **kw):
+                r = get(url, **kw)
+                if "/stdout/" not in url:
+                    r._body = {"status": "successful", "event_processing_finished": done,
+                               "finished": "2026-01-01T12:00:00.123456Z"}
+                    r.headers = {"Date": f"Thu, 01 Jan 2026 12:00:{seconds:02} GMT"}
+                return r
+            return mock.patch("core.ssrf.safe_get", ask)
+
+        for seconds, done, rows in ((5, False, "r"), (31, False, "s"), (5, True, "s")):
+            with self.subTest(seconds=seconds, done=done), ended(seconds, done):
+                DeployRun.objects.update(status="launched")
+                job.devices.update(status="running", phase="install")
+                self.tick(job)
+                self.assertEqual(self.rows(job), rows)
 
     def test_awx_down_is_said_at_the_device(self):
         job = self.go()

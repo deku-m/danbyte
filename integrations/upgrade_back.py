@@ -59,6 +59,7 @@ def _rows(job, which) -> list:
 def _sort(job, user, which, config=False) -> tuple[dict, list[dict]]:
     """``({old version: [(row, device)]}, [{device, why}])``."""
     from api.models import Device
+    from api.software_versions import owned_by_person
     from auth_api import rbac
 
     rows = _rows(job, which)
@@ -80,7 +81,9 @@ def _sort(job, user, which, config=False) -> tuple[dict, list[dict]]:
         version, device = row.from_version, mine.get(row.device_id)
         if row.device_id not in seen:
             continue
-        unsure = not row.before.get("snmp")
+        # Danbyte never changes a version that a person typed, so that one can
+        # still be from before the upgrade.
+        unsure = not row.before.get("snmp") or bool(device and owned_by_person(device))
         if device is None:
             why = "You may not change this device."
         elif device.pk in since:

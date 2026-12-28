@@ -6,7 +6,7 @@
 
 - name: Tell Danbyte that it could sign in
   ansible.builtin.debug:
-    msg: "danbyte-ready: ok The runner can sign in, it runs {{ ansible_net_version }}"
+    msg: "danbyte-ready: ok The runner can sign in, it runs {{ ansible_facts.net_version }}"
 
 - name: Read the disk
   arista.eos.eos_command:

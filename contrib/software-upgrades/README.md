@@ -16,7 +16,7 @@ own way of working, and try it on a test device first.
 ## What they do
 
 1. Refuse a device, file name, address or checksum that isn't what it should be.
-2. Stop when the device already runs the version, or has too little space.
+2. Stop when the device already runs the version, or has too little space. For Junos the install itself looks at the space.
 3. Have the device fetch the image from its **Source URL**, unless it is there already. For Junos the runner fetches it.
 4. Compare the checksum. A wrong one stops here, before anything is installed.
 5. Save the config in a file on the device, with the name Danbyte sends. When that fails, nothing is installed.

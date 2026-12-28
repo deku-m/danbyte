@@ -6,13 +6,13 @@
 
 - name: Tell Danbyte that it could sign in
   ansible.builtin.debug:
-    msg: "danbyte-ready: ok The runner can sign in, it runs {{ ansible_net_version }}"
+    msg: "danbyte-ready: ok The runner can sign in, it runs {{ ansible_facts.net_version }}"
 
 - name: Tell Danbyte whether it is in install mode
   ansible.builtin.debug:
     msg: "danbyte-ready: {{ 'ok It is' if started is search('packages.conf') else 'bad It is not' }} in install mode"
   vars:
-    started: "{{ ansible_net_image | default('') }}"
+    started: "{{ ansible_facts.net_image | default('') }}"
 
 - name: Read the disk
   cisco.ios.ios_command:

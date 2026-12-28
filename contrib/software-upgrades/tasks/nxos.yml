@@ -32,6 +32,18 @@
       ansible.builtin.debug:
         msg: "danbyte-step: copy"
 
+    - name: Read the free space
+      cisco.nxos.nxos_command:
+        commands: "dir bootflash:"
+      register: listing
+
+    - name: Check the space
+      ansible.builtin.assert:
+        that: free == '' or free | int > image.size_bytes | default(0, true)
+        fail_msg: There is too little space on bootflash.
+      vars:
+        free: "{{ listing.stdout[0] | regex_findall('([0-9]+) bytes free') | first | default('') }}"
+
     # Another VRF: set upgrade_vrf in the extra variables of the target.
     - name: Copy it to the device
       cisco.nxos.nxos_command:
@@ -77,6 +89,9 @@
         commands:
           - terminal dont-ask
           - "copy running-config bootflash:{{ save_as }}"
+      register: saved
+      # A full disk is not an error for the module.
+      failed_when: saved is unreachable or 'copy complete' not in saved.stdout | default([''], true) | last | string | lower
 
     - name: Tell Danbyte where it is
       ansible.builtin.debug:
@@ -107,7 +122,7 @@
 - name: Check the version
   ansible.builtin.assert:
     that: runs == wanted
-    fail_msg: "It runs {{ ansible_net_version }}, not {{ version }}."
+    fail_msg: "It runs {{ ansible_facts.net_version }}, not {{ version }}."
 
 - name: Put the config back
   ansible.builtin.include_tasks: nxos_restore.yml

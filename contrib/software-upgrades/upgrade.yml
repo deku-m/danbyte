@@ -22,8 +22,8 @@
           - todo.image.checksum is match('^[0-9a-fA-F]+$(?!\n)')
           - todo.image.checksum_type in ['md5', 'sha512']
           - todo.image.source_url is match('^https?://[0-9A-Za-z._~:/%+-]+$(?!\n)')
-          - files.save_as | default('') is match('^[0-9A-Za-z._-]*$(?!\n)')
-          - files.restore | default('') is match('^[0-9A-Za-z._-]*$(?!\n)')
+          - files.save_as | default('', true) is match('^[0-9A-Za-z._-]*$(?!\n)')
+          - files.restore | default('', true) is match('^[0-9A-Za-z._-]*$(?!\n)')
         fail_msg: >-
           Danbyte must send a device with a primary address, and an image with a file name, an MD5 or SHA-512
           checksum and a source URL.
@@ -51,7 +51,7 @@
     zeros: '(?<![0-9])0+(?=[0-9])'
     version: "{{ hostvars['localhost'].todo_now.version }}"
     wanted: "{{ version | regex_replace(zeros, '') }}"
-    runs: "{{ ansible_net_version | default('') | regex_replace(zeros, '') }}"
+    runs: "{{ ansible_facts.net_version | default('') | regex_replace(zeros, '') }}"
     # What the device said about the file, after the copy if there was one, and the checksum in it.
     seen: "{{ there if copied is skipped else copied }}"
     said: "{{ seen.stdout | default([seen.msg | default('')], true) | first | string }}"
@@ -59,7 +59,22 @@
     # Your own checks (tasks/own.yml): what the device answered, and what that means.
     own: "{{ hostvars['localhost'].todo_now.checks | default({}, true) }}"
     own_by: "{{ 'junos' if system == 'junos' else 'cli' }}"
-    own_said: "{{ own_answer.stdout | default(none) }}"
+    own_said: "{{ own_filtered if system == 'junos' and '|' in check.command and own_raw is not none else own_raw }}"
+    own_raw: "{{ own_answer.stdout | default(none) }}"
+    line_end: "\n"
+    own_filtered: >-
+      {%- set left = namespace(lines=(own_raw | string).splitlines()) -%}
+      {%- for pipe in check.command.split('|')[1:] -%}
+      {%- set word = pipe.split(maxsplit=1)[1] | default('') | trim | regex_replace('^"|"$', '') -%}
+      {%- if pipe.split()[0] == 'match' -%}
+      {%- set left.lines = left.lines | select('search', word, ignorecase=true) | list -%}
+      {%- elif pipe.split()[0] == 'except' -%}
+      {%- set left.lines = left.lines | reject('search', word, ignorecase=true) | list -%}
+      {%- elif pipe.split()[0] == 'count' -%}
+      {%- set left.lines = ['Count: ' ~ left.lines | length ~ ' lines'] -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ left.lines | join(line_end) }}
     own_lines: "{{ (own_said | default('', true) | string).splitlines() | map('trim') | select | list | length }}"
     own_had: "{{ own_counts[check.id] | default(check.lines, true) if own_counts is defined else check.lines }}"
     own_state: >-
@@ -76,10 +91,11 @@
       else 'The text is in the answer' if check.text in own_said | string else 'The text is not in the answer' }}
     # Every 20 seconds, until the time that they have together is over.
     own_tries: "{{ [((own_until | float - now(utc=true).timestamp()) / 20) | int, 1] | max }}"
+    # AWX hands an empty text on as nothing at all, hence the "true" of default.
     # Files on the device: where its config goes before the install, and the one to put back when it
     # goes back to its old version.
-    save_as: "{{ hostvars['localhost'].todo_now.config.save_as | default('') }}"
-    restore: "{{ hostvars['localhost'].todo_now.config.restore | default('') }}"
+    save_as: "{{ hostvars['localhost'].todo_now.config.save_as | default('', true) }}"
+    restore: "{{ hostvars['localhost'].todo_now.config.restore | default('', true) }}"
     system: "{{ hostvars['localhost'].upgrade_with }}"
     # Where the image goes on IOS XE: bootflash: on most routers.
     disk: "{{ hostvars['localhost'].upgrade_disk | default('flash:') }}"
@@ -87,7 +103,8 @@
       iosxe: ansible.netcommon.network_cli
       nxos: ansible.netcommon.network_cli
       eos: ansible.netcommon.network_cli
-      junos: ansible.builtin.local
+      # Not "ansible.builtin.local": the Juniper modules only know it by its short name.
+      junos: local
     systems: {iosxe: cisco.ios.ios, nxos: cisco.nxos.nxos, eos: arista.eos.eos, junos: ""}
     ansible_connection: "{{ connections[system] }}"
     ansible_network_os: "{{ systems[system] }}"

@@ -30,7 +30,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 
 from django.db import transaction
 from django.db.models import Q
@@ -53,6 +54,8 @@ SLUG = "upgradejob"
 KINDS = ("awx", "webhook", "script")
 AWX_OK = "successful"
 AWX_BAD = ("failed", "error", "canceled")
+#: How long AWX gets to store the last lines of a job that ended.
+AWX_LOG_WAIT = timedelta(seconds=30)
 #: AWX jobs asked about in one tick.
 POLL_LIMIT = 200
 #: One that couldn't start within this after its start time, because Danbyte was
@@ -162,11 +165,15 @@ def stacked(devices) -> dict:
 def version_unsure(job, row) -> bool:
     """Whether a device has something to do even when Danbyte has the version for
     it already. One that goes back: that can be from before its upgrade, because
-    Danbyte doesn't read that device, or its configuration wasn't put back yet.
+    Danbyte doesn't read that device or a person typed the version, or its
+    configuration wasn't put back yet.
     Any: an own check didn't pass after the install, and only the runner can
     look again."""
+    from api.software_versions import owned_by_person
+
     return own.wrong_after(row) or bool(job.back_of_id) and (
-        not row.before.get("snmp") or bool(row.restore_config))
+        not row.before.get("snmp") or bool(row.restore_config)
+        or bool(row.device and owned_by_person(row.device)))
 
 
 def why_not_device(device, platform_id, version, images, busy, stack, unsure=False) -> str:
@@ -1051,7 +1058,23 @@ def _awx_job(target, number) -> tuple[int, dict | None]:
         headers={"Authorization": f"Bearer {target.token or ''}"}, timeout=10,
         verify=target.ssl_verify)
     job = resp.json() if resp.status_code == 200 else None
-    return resp.status_code, job if isinstance(job, dict) else None
+    if not isinstance(job, dict):
+        return resp.status_code, None
+    job["log_done"] = _awx_log_done(job, resp.headers.get("Date"))
+    return resp.status_code, job
+
+
+def _awx_log_done(job, date) -> bool:
+    """False while AWX still stores the last lines of a job that just ended: its
+    output isn't complete yet. By the clock of AWX (``date``), and not for ever:
+    AWX keeps saying so when it lost a line."""
+    if job.get("event_processing_finished") is not False:
+        return True
+    try:
+        now = parsedate_to_datetime(date) if date else timezone.now()
+        return now - datetime.fromisoformat(job["finished"]) > AWX_LOG_WAIT
+    except (KeyError, TypeError, ValueError):
+        return True
 
 
 def _awx_output(run) -> None:
@@ -1111,6 +1134,8 @@ def poll_awx() -> int:
         if job and run.event in UPGRADES and job.get("status") in (
                 "running", AWX_OK, *AWX_BAD):
             _awx_output(run)
+            if job["status"] != "running" and not job["log_done"]:
+                continue  # The last lines say how it went: next time.
         if code == 404:
             outcome, detail = "failed", f"AWX no longer has job {run.external_id}."
         elif job is None:

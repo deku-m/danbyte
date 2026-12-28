@@ -35,9 +35,9 @@
 
     - name: Check the space, the image is needed twice
       ansible.builtin.assert:
-        that: ansible_net_filesystems_info[disk].spacefree_kb * 1024 > 2 * (image.size_bytes | default(0, true))
+        that: ansible_facts.net_filesystems_info[disk].spacefree_kb * 1024 > 2 * (image.size_bytes | default(0, true))
         fail_msg: There is too little space on {{ disk }} Try "install remove inactive".
-      when: ansible_net_filesystems_info[disk] is defined
+      when: ansible_facts.net_filesystems_info[disk] is defined
 
     - name: Remove a broken copy
       cisco.ios.ios_command:
@@ -123,7 +123,7 @@
 - name: Check the version
   ansible.builtin.assert:
     that: runs == wanted
-    fail_msg: "It runs {{ ansible_net_version }}, not {{ version }}."
+    fail_msg: "It runs {{ ansible_facts.net_version }}, not {{ version }}."
 
 - name: Put the config back
   ansible.builtin.include_tasks: iosxe_restore.yml
