@@ -87,7 +87,17 @@ monitoring and without SNMP isn't held back.
 | *Monitoring* | A check that was up isn't |
 | *Cabled ports* | A port with a [cable](../dcim/cabling.md) in Danbyte had a link and hasn't |
 | *Neighbours* | A switch or access point that it saw over LLDP or CDP is gone |
+| *BGP neighbours* | One that was established isn't |
+| *OSPF neighbours* | One that was full or two-way is neither |
 | *Other ports* | Never. Ports without a cable in Danbyte that lost their link are only mentioned |
+
+Danbyte reads the BGP and OSPF neighbours over SNMP, only for an upgrade. Routing often needs some minutes more than the
+device, so give a router more **Minutes to be as it was**. Not checked are:
+
+- neighbours in another VRF than the default one, and OSPF or BGP that the device doesn't have in its SNMP;
+- BGP over IPv6, other than on Cisco;
+- devices that an [Outpost](../monitoring/outposts.md) reads;
+- a device whose neighbours couldn't be read before the upgrade.
 
 Press the badge under **Check** to see what was found. *Not checked* means that Danbyte could tell nothing of this device. That
 doesn't make it fail.

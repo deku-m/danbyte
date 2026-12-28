@@ -17,6 +17,8 @@ const ABOUT: Record<UpgradeFinding["key"], string> = {
   ports: "Cabled ports",
   loose: "Other ports",
   neighbors: "Neighbours",
+  bgp: "BGP neighbours",
+  ospf: "OSPF neighbours",
 }
 
 type Device = Pick<UpgradeDevice, "status" | "findings">

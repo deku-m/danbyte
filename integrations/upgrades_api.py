@@ -37,7 +37,7 @@ MAX_DEVICES = 500
 MAX_TIMEOUT_MINUTES = 24 * 60
 #: What a person must be able to see to get the names in a finding.
 NAMED = {"checks": "ipaddress", "ports": "interface", "loose": "interface",
-         "neighbors": "interface"}
+         "neighbors": "interface", "bgp": "ipaddress", "ospf": "ipaddress"}
 
 
 def _devices(user, tenant, verb):

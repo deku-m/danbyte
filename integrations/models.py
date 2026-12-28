@@ -538,6 +538,9 @@ class UpgradeDevice(TimestampedModel):
         [], models.JSONField()))
     #: Whether a reading over SNMP can be expected; null: not asked yet.
     snmp = models.BooleanField(null=True, blank=True)
+    #: The routing neighbours that were up at the last look: ``{at, bgp, ospf}``.
+    routing = models.JSONField(default=dict, blank=True, db_default=models.Value(
+        {}, models.JSONField()))
     probed_at = models.DateTimeField(null=True, blank=True)
     #: When the runner said it was done.
     installed_at = models.DateTimeField(null=True, blank=True)

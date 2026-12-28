@@ -10,6 +10,7 @@ modules are in `monitoring/`, unless another is named.
 | Module | What it does |
 |---|---|
 | `danbyte_checks/snmp_facts.py` | All reading over the wire. Shared with Outposts |
+| `danbyte_checks/snmp_routing.py` | The BGP and OSPF neighbours that are up. Only read for a [software upgrade](../features/software-upgrades.md) |
 | `snmp_resolve.py`, `snmp_target.py` | Which profile, and what is read |
 | `snmp_poll.py`, `snmp_schedule.py`, `snmp_bulk.py` | One, regularly, many |
 | `snmp_drift.py`, `vc_stack.py` | Compares, accepts, and splits a stack |

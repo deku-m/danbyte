@@ -8,8 +8,8 @@ read, and asks both for a new reading (:func:`probe`):
   switches and access points it sees;
 * **after** the runner said it is done: :func:`compare` wants a reading from
   after that moment, in which the device runs the version and all of that is
-  back. A port that isn't cabled in Danbyte and is down is only mentioned: a
-  laptop may have gone home.
+  back, the BGP and OSPF neighbours too. A port that isn't cabled in Danbyte and
+  is down is only mentioned: a laptop may have gone home.
 
 What Danbyte can't know (no monitoring, no SNMP, a version it can't read) is
 said, and never counts as a failure.
@@ -93,8 +93,10 @@ def probe(row_id) -> None:
         # As Check now: not one that is running, and not a parked one.
         CheckState.objects.filter(pk__in=ids, in_flight=False, next_run__isnull=False).update(
             next_run=timezone.now())
-    snmp = _read_snmp(device)
-    UpgradeDevice.objects.filter(pk=row.pk).update(snmp=snmp)
+    new = {"snmp": _read_snmp(device)}
+    if new["snmp"] and (found := _read_routing(device)) is not None:
+        new["routing"] = {**found, "at": timezone.now().isoformat()}
+    UpgradeDevice.objects.filter(pk=row.pk).update(**new)
     enqueue_advance(row.job_id, row.job.tenant_id)
 
 
@@ -114,6 +116,39 @@ def _read_snmp(device) -> bool:
     except Exception:  # noqa: BLE001 - the upgrade goes on with what is known
         logger.exception("reading %s for its upgrade failed", device.pk)
         return True
+
+
+def _read_routing(device) -> dict | None:
+    """The BGP and OSPF neighbours that are up; None when they can't be read. An
+    Outpost doesn't read them, so a device behind one is checked without."""
+    from danbyte_checks.snmp_routing import fetch_routing_sync
+    from monitoring.engines import engine_for_target
+    from monitoring.models import MonitoringEngine
+    from monitoring.snmp_poll import snmp_params
+    from monitoring.snmp_target import SnmpTarget
+
+    state = snmp_state(device)
+    if state is None or not state.reachable:
+        return None
+    try:
+        target = SnmpTarget.of(device).owner()
+        engine = engine_for_target(target)
+        if engine.kind == MonitoringEngine.REMOTE and engine.enabled:
+            return None
+        profile, address = target.resolve_profile(device.tenant)[0], target.address()
+        if profile is None or not address:
+            return None
+        return fetch_routing_sync(address, profile.version, snmp_params(profile),
+                                  profile.secret_params, profile.timeout_ms)
+    except Exception:  # noqa: BLE001 - the upgrade goes on with what is known
+        logger.exception("reading the routing neighbours of %s failed", device.pk)
+        return None
+
+
+def _routing(row, since) -> dict | None:
+    """The last reading of the routing neighbours, if it is from after ``since``."""
+    at = (row.routing or {}).get("at")
+    return row.routing if at and datetime.fromisoformat(at) >= since else None
 
 
 # ── before ───────────────────────────────────────────────────────────────────
@@ -145,7 +180,7 @@ def snapshot(row) -> tuple[dict, str]:
     if (states or row.snmp) and not up and not reads:
         return {}, "The device didn't answer before the upgrade, so nothing was installed."
     before = {"checks": [str(s.pk) for s in up], "snmp": reads, "ports": [], "loose": [],
-              "neighbors": []}
+              "neighbors": [], "bgp": [], "ospf": []}
     if reads:
         cabled = set(_links(snmp, True).filter(interface__terminations__isnull=False)
                      .values_list("interface_id", flat=True))
@@ -153,6 +188,8 @@ def snapshot(row) -> tuple[dict, str]:
             before["ports" if pk in cabled else "loose"].append(str(pk))
         before["neighbors"] = [str(pk) for pk in _neighbors(snmp).filter(gone_at__isnull=True)
                                .values_list("pk", flat=True)]
+        if found := _routing(row, since):
+            before |= {"bgp": found["bgp"], "ospf": found["ospf"]}
     return before, ""
 
 
@@ -225,6 +262,7 @@ def compare(row, version) -> list[dict]:
 
     if expects and reads:
         out += _ports(snmp, before) + _seen(snmp, before, since)
+        out += _routed(row, before, since)
     return out
 
 
@@ -264,6 +302,24 @@ def _seen(snmp, before, since) -> list[dict]:
         f"{_n(len(gone), 'neighbour is', 'neighbours are')} not seen again." if gone
         else f"{_n(len(ids), 'neighbour is', 'neighbours are')} seen again.",
         [f"On {port}" for port in gone])]
+
+
+def _routed(row, before, since) -> list[dict]:
+    """The BGP and OSPF neighbours. They come back some time after the device."""
+    out, now = [], _routing(row, since)
+    for key, name in (("bgp", "BGP"), ("ospf", "OSPF")):
+        if not (had := before.get(key)):
+            continue
+        if now is None:
+            out.append(_finding(key, False, f"Its {name} neighbours aren't read again yet."))
+            continue
+        gone = set(had) - set(now[key])
+        one, many = f"{name} neighbour is", f"{name} neighbours are"
+        out.append(_finding(
+            key, not gone,
+            f"{_n(len(gone), one, many)} not up again." if gone
+            else f"{_n(len(had), one, many)} up again.", gone))
+    return out
 
 
 def verdict(findings) -> bool | None:

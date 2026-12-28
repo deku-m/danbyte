@@ -39,9 +39,11 @@ class _Seen(_Base):
         self.up1, self.up2 = (Interface.objects.create(device=self.dev, name=n)
                               for n in ("Gi1/0/1", "Gi1/0/2"))
         self.now = {"status": "up", "reachable": True, "descr": "1", "down": (), "gone": False}
-        p = mock.patch.object(C, "_read_snmp", side_effect=self.read)
-        p.start()
-        self.addCleanup(p.stop)
+        for name, what in (("_read_snmp", self.read),
+                           ("_read_routing", lambda device: self.now.get("routing"))):
+            p = mock.patch.object(C, name, side_effect=what)
+            p.start()
+            self.addCleanup(p.stop)
 
     def read(self, device):
         at, n = timezone.now(), self.now
@@ -197,6 +199,40 @@ class After(_Seen):
                 self.assertIn(text, row.detail)
                 self.assertTrue(row.detail.startswith("Installed, but"))
                 job.delete()
+
+    def test_routing_neighbours(self):
+        had = {"bgp": ["10.0.0.9", "2001:db8::9"], "ospf": ["10.0.0.8"]}
+        self.now["routing"] = had
+        job, row = self.one()
+        self.assertEqual((row.before["bgp"], row.before["ospf"]), (had["bgp"], had["ospf"]))
+        # Up again later than the device itself.
+        self.now |= {"descr": "2", "routing": {"bgp": ["10.0.0.9"], "ospf": []}}
+        self.end(job)
+        row = job.devices.get()
+        self.assertEqual(row.status, "running")
+        found = {f["key"]: f for f in row.findings}
+        self.assertEqual(found["bgp"]["names"], ["2001:db8::9"])
+        self.assertIn("1 OSPF neighbour is not up again", found["ospf"]["text"])
+        # A reading that failed is not the last one, nor a good one.
+        self.now["routing"] = None
+        UpgradeDevice.objects.update(routing={})
+        row = self.again(job)
+        self.assertIn("aren't read again yet",
+                      {f["key"]: f for f in row.findings}["bgp"]["text"])
+        # More than before is fine.
+        self.now["routing"] = {"bgp": [*had["bgp"], "10.0.0.7"], "ospf": had["ospf"]}
+        row = self.again(job)
+        self.assertEqual(row.status, "succeeded", row.detail)
+        self.assertIn("2 BGP neighbours are up again.", row.detail)
+
+    def test_routing_neighbours_stay_away(self):
+        self.now["routing"] = {"bgp": ["10.0.0.9"], "ospf": []}
+        job, _ = self.one()
+        self.now |= {"descr": "2", "routing": {"bgp": [], "ospf": []}}
+        self.end(job)
+        row = self.late(job)
+        self.assertEqual(row.status, "failed")
+        self.assertIn("1 BGP neighbour is not up again", row.detail)
 
     def test_a_loose_port_is_only_said(self):
         self.cable(self.up1)

@@ -14750,7 +14750,7 @@ export interface UpgradeJob {
 
 /** One thing Danbyte looked at after an upgrade. */
 export interface UpgradeFinding {
-  key: "version" | "checks" | "ports" | "loose" | "neighbors"
+  key: "version" | "checks" | "ports" | "loose" | "neighbors" | "bgp" | "ospf"
   /** Null: Danbyte can't tell, or it is only mentioned. */
   ok: boolean | null
   text: string
