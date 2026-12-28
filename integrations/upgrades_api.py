@@ -12,7 +12,12 @@ import uuid
 from django.db import transaction
 from django.db.models import Count, Q
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    extend_schema_field,
+    inline_serializer,
+)
 from rest_framework import serializers
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
@@ -27,9 +32,9 @@ from api.serializers import (
 from api.viewsets import TenantScopedViewSet
 from auth_api import rbac
 from auth_api.people_scope import PersonName
-from monitoring.models import MaintenanceEvent, MaintenanceEventKind
+from monitoring.models import MaintenanceEvent, MaintenanceEventKind, NotificationChannel
 
-from . import upgrade_progress, upgrades
+from . import upgrade_progress, upgrade_tell, upgrades
 from .models import AutomationTarget, UpgradeDevice, UpgradeJob
 from .toggles import IntegrationToggleMixin
 
@@ -129,6 +134,10 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
     device_ids = serializers.ListField(
         child=serializers.UUIDField(), write_only=True, allow_empty=False,
         max_length=MAX_DEVICES)
+    notify_channels = serializers.SerializerMethodField()
+    notify_channel_ids = TenantScopedPrimaryKeyRelatedField(
+        source="notify_channels", queryset=NotificationChannel.objects.all(),
+        write_only=True, required=False, many=True)
     first_devices = serializers.IntegerField(min_value=0, max_value=50, default=1)
     batch_size = serializers.IntegerField(min_value=1, max_value=100, default=5)
     max_failures = serializers.IntegerField(min_value=1, max_value=MAX_DEVICES, default=1)
@@ -147,6 +156,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
         fields = [
             "id", "name", "description", "platform", "platform_id", "version",
             "target", "target_id", "maintenance", "maintenance_id", "in_window",
+            "notify_channels", "notify_channel_ids",
             "device_ids", "first_devices", "pause_after_first", "batch_size",
             "max_failures", "timeout_minutes", "check_devices", "settle_minutes", "status", "status_display", "detail",
             "waits_for", "counts", "created_by_name", "approved_by_name", "approved_at",
@@ -174,6 +184,12 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             return {"id": None, "name": "Deleted maintenance"} if obj.in_window else None
         found = event.window_at() if event.is_open else None
         return {**self._ref(event), "starts_at": found and found[0], "ends_at": found and found[1]}
+
+    @extend_schema_field(inline_serializer("UpgradeChannel", {
+        "id": serializers.UUIDField(), "name": serializers.CharField(),
+    }, many=True))
+    def get_notify_channels(self, obj):
+        return [{"id": str(c.pk), "name": c.name} for c in obj.notify_channels.all()]
 
     def get_waits_for(self, obj) -> str:
         return upgrades.waits_for(obj)
@@ -270,7 +286,12 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             data["status"] = UpgradeJob.Status.READY
         job = super().create({**data, "created_by": self.context["request"].user})
         upgrades.lay_out(job, devices)
+        self._ask(job)
         return job
+
+    def _ask(self, job):
+        if upgrades.needs_approval(job):
+            upgrade_tell.tell(job, upgrade_tell.ASK, actor=self.context["request"].user)
 
     @transaction.atomic
     def update(self, job, data):
@@ -283,6 +304,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             data["status"] = UpgradeJob.Status.READY
         job = super().update(job, data)
         upgrades.lay_out(job, devices)
+        self._ask(job)
         return job
 
 
@@ -371,6 +393,7 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         UpgradeJob.objects.select_related(
             "tenant", "platform", "target__script", "maintenance__status", "created_by",
             "approved_by", "started_by")
+        .prefetch_related("notify_channels")
         .annotate(n_total=Count("devices"), **{
             f"n_{s}": Count("devices", filter=Q(devices__status=s))
             for s in UpgradeDevice.Status.values})
@@ -463,14 +486,16 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     @action(detail=True, methods=["post"])
     def pause(self, request, pk=None):
         """No more devices start. The ones that are busy finish."""
-        return self._act(request, UpgradeJob.ACTIVE, None, upgrades.pause)
+        return self._act(request, UpgradeJob.ACTIVE, None,
+                         lambda job: upgrades.pause(job, request.user))
 
     @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
         """End it for good. The devices that are busy finish."""
         when = [s for s in UpgradeJob.Status if s not in UpgradeJob.FINAL]
-        return self._act(request, when, None, upgrades.cancel)
+        return self._act(request, when, None,
+                         lambda job: upgrades.cancel(job, request.user))
 
     @extend_schema(request=None, responses=UpgradeJobDetailSerializer)
     @action(detail=True, methods=["post"])

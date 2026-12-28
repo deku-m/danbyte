@@ -1683,6 +1683,7 @@ Which emails you get about tasks.
 | **Site changes** | Sites you look after, all sites you can change, or never. | Sites you look after |
 | **Deliveries** | To or from a site you look after, also when late. | On |
 | **Problems** | The team answers your report, or a note mentions you. | On |
+| **Software upgrades** | One waits for your approval, or yours is approved, paused or done. | On |
 
 More: [Personal emails, the bell & @mentions](../features/planning/boards.md#personal-emails-the-bell-mentions).
 

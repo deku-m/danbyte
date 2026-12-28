@@ -112,6 +112,7 @@ DEFAULTS: dict[str, Any] = {
                                    # after, not for who looks after all of them.
     "notify_deliveries":    True,  # Deliveries to your sites, and the ones you sent.
     "notify_problems":      True,  # What became of a problem you reported.
+    "notify_upgrades":      True,  # A software upgrade waits for you, stopped or is done.
 
     # ─── IPAM defaults (set by admin, used as initial values on create) ──
     "default_ip_status_id": None,   # Status.id or None - picks tenant's is_default

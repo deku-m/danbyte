@@ -240,6 +240,16 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
       ),
     },
     {
+      label: "Messages to",
+      value: (
+        <span className="whitespace-normal">
+          {["Who works on it", ...j.notify_channels.map((c) => c.name)].join(
+            ", "
+          )}
+        </span>
+      ),
+    },
+    {
       label: "Description",
       value: j.description ? (
         <span className="whitespace-normal">{j.description}</span>

@@ -501,6 +501,12 @@ function TaskEmailsCard() {
         checked={on("notify_problems")}
         onChange={(v) => d.set("notify_problems", v)}
       />
+      <FormCheckbox
+        label="Software upgrades"
+        hint="One waits for your approval, or yours is approved, paused or done"
+        checked={on("notify_upgrades")}
+        onChange={(v) => d.set("notify_upgrades", v)}
+      />
     </SettingsCard>
   )
 }

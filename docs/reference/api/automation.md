@@ -109,7 +109,7 @@ These answer 404 until **Software upgrades** is on under Settings → Integratio
 | `GET /api/upgrades/<id>/log/?row=<id>` | What your job printed for one device. `row` is the `id` in `devices` |
 | `POST /api/upgrades/<id>/retry/` | The failed devices again |
 
-To make one, send `name`, `platform_id`, `version`, `target_id` and `device_ids`. `maintenance_id`, `first_devices`, `pause_after_first`, `batch_size`, `max_failures`, `timeout_minutes`, `check_devices`, `settle_minutes` and `description` can be left out. A change is refused once it was started. What the runner gets is on [Software upgrades](../../features/software-upgrades.md#payload).
+To make one, send `name`, `platform_id`, `version`, `target_id` and `device_ids`. `maintenance_id`, `first_devices`, `pause_after_first`, `batch_size`, `max_failures`, `timeout_minutes`, `check_devices`, `settle_minutes`, `notify_channel_ids` and `description` can be left out. A change is refused once it was started. What the runner gets is on [Software upgrades](../../features/software-upgrades.md#payload).
 
 ## Many at once {#bulk}
 

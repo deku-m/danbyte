@@ -58,6 +58,7 @@ There are [example playbooks](#playbooks) to start from.
 | **Minutes per device** | Without a result by then, the device counts as failed |
 | **Check each device before and after** | See [below](#checks) |
 | **Minutes to be as it was** | How long a device may take for that, once your job is done |
+| **Channels** | Hear of it too, see [Messages](#messages) |
 
 A device can be in one unfinished upgrade at a time. A stack is upgraded through its master, so its other members can't be
 ticked. An upgrade has at most 500 devices.
@@ -70,6 +71,23 @@ that already started pauses then. To do without, turn on **Upgrades without appr
 
 Then press **Start**. Before each batch, Danbyte checks again that the integration, the target and the person who pressed
 Start are still allowed to do this, that the image isn't blocked, and that the device doesn't run the version already.
+
+## Messages {#messages}
+
+You don't have to keep the page open. Danbyte tells people with the bell and an email:
+
+| When | Who |
+|---|---|
+| It waits for approval, also again after a change | Who can approve it. If nobody has that right, the superusers |
+| It is approved | Who made, changed or started it |
+| It pauses by itself: after the first devices, after a failure, or when something is no longer allowed | The same |
+| All devices are done | The same |
+
+Nobody hears of what they did themselves, or that somebody paused or cancelled it. Turn off the emails under
+[**Preferences → Profile → Task emails**](../reference/app-settings.md#prefs-task-emails).
+
+Under **Channels** you choose [notification channels](../monitoring/notifications.md) that hear all of this too, such as Slack or Teams.
+PagerDuty only hears that it paused, failed or succeeded.
 
 ## Checks before and after {#checks}
 

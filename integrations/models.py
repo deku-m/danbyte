@@ -453,6 +453,10 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
         related_name="upgrade_jobs",
     )
     in_window = models.BooleanField(default=False)
+    #: These hear what the people hear, see ``integrations.upgrade_tell``.
+    notify_channels = models.ManyToManyField(
+        "monitoring.NotificationChannel", blank=True, related_name="upgrade_jobs"
+    )
 
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.WAITING)
     #: Why it paused or failed, in a sentence.

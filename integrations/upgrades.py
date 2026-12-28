@@ -38,6 +38,7 @@ from django.utils import timezone
 
 from . import upgrade_checks as checks
 from . import upgrade_progress as progress
+from . import upgrade_tell as messages
 from .dispatch import UPGRADE
 
 logger = logging.getLogger("danbyte.deploy")
@@ -281,12 +282,19 @@ def _locked(job_id):
             .filter(pk=job_id).first())
 
 
-def _set(job, status, detail="", *, final=False) -> None:
+def _set(job, status, detail="", *, final=False, by=None) -> None:
+    """``by``: a person did this, so nobody has to hear of it."""
+    was = job.status
     job.status = status
     job.detail = detail[:2000]
     if final:
         job.finished_at = timezone.now()
     job.save(update_fields=["status", "detail", "finished_at", "updated_at"])
+    if by is None and status != was and status in (
+            job.Status.PAUSED, job.Status.SUCCEEDED, job.Status.FAILED):
+        messages.tell(job, status, job.detail)
+        if status == job.Status.PAUSED and needs_approval(job):
+            messages.tell(job, messages.ASK, "The software image was changed after the approval.")
 
 
 def _collect(job) -> None:
@@ -738,6 +746,7 @@ def approve(job, user) -> None:
         job.status = job.Status.READY
     job.save(update_fields=["approved_by", "approved_at", "approved_images", "status", "detail",
                             "updated_at"])
+    messages.tell(job, messages.APPROVED, actor=user)
 
 
 def start(job, user) -> None:
@@ -781,16 +790,16 @@ def retry(job, user) -> int:
     return len(failed)
 
 
-def pause(job) -> None:
+def pause(job, user) -> None:
     _put_back(job)
-    _set(job, job.Status.PAUSED, "Paused by a person. Devices that were busy finish.")
+    _set(job, job.Status.PAUSED, "Paused by a person. Devices that were busy finish.", by=user)
 
 
-def cancel(job) -> None:
+def cancel(job, user) -> None:
     _put_back(job)
     job.devices.filter(status="pending").update(
         status="skipped", detail="The upgrade was cancelled.", finished_at=timezone.now())
-    _set(job, job.Status.CANCELLED, "Devices that were busy finish.", final=True)
+    _set(job, job.Status.CANCELLED, "Devices that were busy finish.", final=True, by=user)
 
 
 # ── every minute ─────────────────────────────────────────────────────────────

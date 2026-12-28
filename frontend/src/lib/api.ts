@@ -14730,6 +14730,8 @@ export interface UpgradeJob {
   /** Danbyte looks at each device before and after. */
   check_devices: boolean
   settle_minutes: number
+  /** These hear what the people of the upgrade hear. */
+  notify_channels: { id: string; name: string }[]
   status: UpgradeJobStatus
   status_display: string
   /** Why it paused or failed. */
@@ -14843,6 +14845,7 @@ export interface UpgradeJobWritePayload {
   timeout_minutes: number
   check_devices: boolean
   settle_minutes: number
+  notify_channel_ids?: string[]
 }
 
 export interface SoftwareImageWritePayload {

@@ -6,6 +6,7 @@ import { toast } from "sonner"
 import type {
   AutomationTarget,
   MaintenanceEvent,
+  NotificationChannel,
   Platform,
   SoftwareImage,
   UpgradeJob,
@@ -17,6 +18,8 @@ import { useSaveObject } from "@/lib/save-object"
 import { useMe } from "@/lib/use-me"
 import { softwareImageStatusLabel } from "@/components/cells/software-image-status"
 import {
+  CheckList,
+  Field,
   FormCheckbox,
   FormColumn,
   FormColumns,
@@ -74,6 +77,10 @@ export function UpgradeForm({
   const [check, setCheck] = useState(job?.check_devices ?? true)
   const [settle, setSettle] = useState(String(job?.settle_minutes ?? 15))
 
+  const [channels, setChannels] = useState<string[]>(
+    job?.notify_channels.map((c) => c.id) ?? []
+  )
+
   const platforms = useQuery({
     queryKey: ["platforms-picker"],
     queryFn: () =>
@@ -97,6 +104,14 @@ export function UpgradeForm({
         "/api/monitoring/maintenance-events/?open=1&kind=maintenance"
       ),
     enabled: canDo("maintenanceevent", "view"),
+  })
+
+  const seesChannels = canDo("notificationchannel", "view")
+  const channelList = useQuery({
+    queryKey: ["monitoring-channels"],
+    queryFn: () =>
+      apiAll<NotificationChannel>("/api/monitoring/notification-channels/"),
+    enabled: seesChannels,
   })
 
   // One row per version: an image per device type is one choice here.
@@ -125,6 +140,8 @@ export function UpgradeForm({
         timeout_minutes: Number(timeout),
         check_devices: check,
         settle_minutes: Number(settle),
+        // Left as they are by somebody who can't see them.
+        ...(seesChannels ? { notify_channel_ids: channels } : {}),
       }
       return saveObject<UpgradeJob>({
         objectType: "integrations.upgradejob",
@@ -324,6 +341,27 @@ export function UpgradeForm({
               />
             )}
           </FormSection>
+          {seesChannels && (
+            <FormSection title="Messages" card>
+              <Field
+                label="Channels"
+                info="Told when it waits for approval, is approved, pauses by itself, or is done. Who works on it or can approve it hears that anyway."
+                error={fieldErrors.notify_channel_ids}
+              >
+                <CheckList
+                  options={(channelList.data?.results ?? []).map((c) => ({
+                    value: c.id,
+                    label: c.name,
+                    hint: c.kind,
+                  }))}
+                  value={channels}
+                  onChange={setChannels}
+                  className="max-h-32"
+                  empty="No notification channels yet."
+                />
+              </Field>
+            </FormSection>
+          )}
         </FormColumn>
       </FormColumns>
       <FormSection title="Devices" card>
