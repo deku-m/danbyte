@@ -479,6 +479,14 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
     #: What the images were then (``upgrades.images_key``): one changed later
     #: needs a new approval.
     approved_images = models.CharField(max_length=64, blank=True, default="", db_default="")
+    #: The same of the versions the devices came from: ``{version: key}``. Going
+    #: back to one of those needs no new approval (``upgrade_back``).
+    approved_back = models.JSONField(default=dict, blank=True, db_default=models.Value(
+        {}, models.JSONField()))
+    #: The upgrade whose devices this one puts back on their old version.
+    back_of = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="went_back"
+    )
     #: Who pressed Start (or went on with it) last. It runs with their rights.
     started_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
@@ -549,6 +557,8 @@ class UpgradeDevice(TimestampedModel):
     #: How it was before (``upgrade_checks.snapshot``): ids, for the comparison.
     before = models.JSONField(default=dict, blank=True, db_default=models.Value(
         {}, models.JSONField()))
+    #: It was put back on this version since, so a retry installs again.
+    went_back_to = models.CharField(max_length=128, blank=True, default="", db_default="")
     #: What the last look after found (``upgrade_checks.compare``).
     findings = models.JSONField(default=list, blank=True, db_default=models.Value(
         [], models.JSONField()))

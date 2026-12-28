@@ -14801,6 +14801,8 @@ export interface UpgradeDevice {
   /** Its image, copied ahead of the maintenance. */
   copy_state: "" | "running" | "done" | "failed"
   copy_detail: string
+  /** It was put back on this version since. */
+  went_back_to: string
   attempt: number
   started_at: string | null
   finished_at: string | null
@@ -14823,6 +14825,21 @@ export interface UpgradeJobDetail extends UpgradeJob {
   /** Why the caller can't approve or run it; "" when they can. */
   why_not_approve: string
   why_not_run: string
+  /** The upgrade whose devices this one puts back on their old version. */
+  back_of: { id: string; name: string } | null
+  /** The upgrades that put devices of this one back. */
+  went_back: { id: string; name: string }[]
+  /** Where its devices came from, and whether there is an image to go back. */
+  back_versions: { version: string; possible: boolean }[]
+  /** How many devices the caller can put back now: the failed ones, and with
+   * those that succeeded. */
+  go_back: {
+    failed: number
+    all: number
+    versions: string[]
+    needs_approval: boolean
+    why_not: string
+  }
 }
 
 export interface UpgradeCandidate {

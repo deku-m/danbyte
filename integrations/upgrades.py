@@ -93,9 +93,18 @@ def images_key(platform_id, version) -> str:
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
+def back_keys(job) -> dict:
+    """``{version: images_key}`` of the versions its devices came from, as far as
+    they have an image to go back to."""
+    versions = set(job.devices.order_by().values_list("from_version", flat=True).distinct())
+    return {v: images_key(job.platform_id, v) for v in sorted(versions - {"", job.version})
+            if images_of(job.platform_id, v)}
+
+
 def revision(job) -> str:
     """What somebody who approves has looked at. Another one: it was changed."""
-    seen = f"{job.updated_at.isoformat()} {images_key(job.platform_id, job.version)}"
+    back = json.dumps(back_keys(job), sort_keys=True)
+    seen = f"{job.updated_at.isoformat()} {images_key(job.platform_id, job.version)} {back}"
     return hashlib.sha256(seen.encode()).hexdigest()
 
 
@@ -128,14 +137,21 @@ def stacked(devices) -> dict:
             for vc, members in stacks(ids, tenant_id).items() for m in members[1:]}
 
 
-def why_not_device(device, platform_id, version, images, busy, stack) -> str:
+def version_unsure(job, row) -> bool:
+    """Whether what Danbyte has as the version of a device that goes back can be
+    from before its upgrade, because Danbyte doesn't read that device."""
+    return bool(job.back_of_id) and not row.before.get("snmp")
+
+
+def why_not_device(device, platform_id, version, images, busy, stack, unsure=False) -> str:
     """Why ``device`` can't go to ``version``, or "". ``device`` with its
-    device type; ``busy`` from :func:`busy_devices`, ``stack`` from :func:`stacked`."""
+    device type; ``busy`` from :func:`busy_devices`, ``stack`` from :func:`stacked`,
+    ``unsure`` from :func:`version_unsure`."""
     from api.software_target import image_for
 
     if (device.platform_id or device.device_type.platform_id) != platform_id:
         return "It is on another platform."
-    if device.software_version == version:
+    if device.software_version == version and not unsure:
         return "It already runs this version."
     if device.pk in busy:
         return f"It is in the upgrade {busy[device.pk].name}."
@@ -650,13 +666,14 @@ def _start_batch(job, rows) -> list[tuple]:
             _ask(job, row)
             row.save()
             continue
-        elif device.software_version == job.version:
+        elif device.software_version == job.version and not version_unsure(job, row):
             row.status, row.finished_at = "succeeded", now
             row.detail = "It already ran this version, so nothing was started."
             row.save()
             continue
         else:
-            why = why_not_device(device, job.platform_id, job.version, images, busy, stack)
+            why = why_not_device(device, job.platform_id, job.version, images, busy, stack,
+                                 version_unsure(job, row))
             if not why and looked:
                 row.device = device
                 if job.backup_config:
@@ -667,7 +684,9 @@ def _start_batch(job, rows) -> list[tuple]:
             row.status, row.detail, row.finished_at = "failed", why, now
             row.save()
             continue
-        if (job.check_devices or job.backup_config) and not looked:
+        # Going back is measured against how it was before the first upgrade.
+        known = job.back_of_id and row.before
+        if (job.check_devices or job.backup_config) and not looked and not known:
             row.status, row.phase, row.detail, row.snmp = "running", "before", "", None
             row.before, row.findings = {}, []
             row.steps, row.checksum_found = {}, ""
@@ -857,11 +876,13 @@ def on_runs_final(deploy_run_ids) -> None:
 def approve(job, user) -> None:
     job.approved_by, job.approved_at = user, timezone.now()
     job.approved_images = images_key(job.platform_id, job.version)
+    job.approved_back = back_keys(job)
     if job.status == job.Status.PAUSED:
         job.detail = "It is approved again. Continue to go on."
     else:
         job.status = job.Status.READY
-    job.save(update_fields=["approved_by", "approved_at", "approved_images", "status", "detail",
+    job.save(update_fields=["approved_by", "approved_at", "approved_images", "approved_back",
+                            "status", "detail",
                             "updated_at"])
     messages.tell(job, messages.APPROVED, actor=user)
 
@@ -897,12 +918,12 @@ def retry(job, user) -> int:
             row.batch = max(last, 0) + 1 + n // max(job.batch_size, 1)
             n += 1
         # Installed, and not on the wrong version: only its check is done again.
-        installed = row.phase == "after" and not any(
+        installed = row.phase == "after" and not row.went_back_to and not any(
             f["key"] == "version" and f["ok"] is False for f in row.findings)
         row.phase = "after" if installed else ""
         row.status, row.detail, row.finished_at = "pending", "", None
-        row.findings = []
-        row.save(update_fields=["batch", "status", "phase", "findings", "detail", "finished_at",
+        row.findings, row.went_back_to = [], ""
+        row.save(update_fields=["batch", "status", "went_back_to", "phase", "findings", "detail", "finished_at",
                                 "updated_at"])
     job.status = job.Status.PAUSED
     start(job, user)

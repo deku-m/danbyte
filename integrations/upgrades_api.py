@@ -34,7 +34,7 @@ from auth_api import rbac
 from auth_api.people_scope import PersonName
 from monitoring.models import MaintenanceEvent, MaintenanceEventKind, NotificationChannel
 
-from . import upgrade_backup, upgrade_progress, upgrade_tell, upgrades
+from . import upgrade_back, upgrade_backup, upgrade_progress, upgrade_tell, upgrades
 from .models import AutomationTarget, UpgradeDevice, UpgradeJob
 from .toggles import IntegrationToggleMixin
 
@@ -96,7 +96,7 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
         fields = ["id", "device", "device_name", "batch", "from_version", "current_version",
                   "status", "status_display", "phase", "phase_display", "detail", "findings",
                   "image_file", "image_checksum", "checksum_found", "checksum_ok", "steps",
-                  "copy_state", "copy_detail",
+                  "copy_state", "copy_detail", "went_back_to",
                   "attempt",
                   "started_at", "finished_at"]
         read_only_fields = fields
@@ -108,7 +108,8 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
     def get_steps(self, obj) -> list[dict]:
         """``{key, label, state, at}`` of each step."""
         return upgrade_progress.steps(
-            obj, self.context.get("checked", True), self.context.get("backup", False))
+            obj, self.context.get("checked", True), self.context.get("backup", False),
+            back=self.context.get("back", False))
 
     def get_checksum_ok(self, obj) -> bool | None:
         return upgrade_progress.checksum_ok(obj)
@@ -286,7 +287,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             data["in_window"] = data["maintenance"] is not None
         # Any change needs a new look.
         data.update(status=UpgradeJob.Status.WAITING, approved_by=None, approved_at=None,
-                    approved_images="", changed_by=self.context["request"].user)
+                    approved_images="", approved_back={}, changed_by=self.context["request"].user)
         return devices
 
     @transaction.atomic
@@ -329,10 +330,15 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
     needs_approval = serializers.SerializerMethodField()
     why_not_approve = serializers.SerializerMethodField()
     why_not_run = serializers.SerializerMethodField()
+    back_of = serializers.SerializerMethodField()
+    went_back = serializers.SerializerMethodField()
+    back_versions = serializers.SerializerMethodField()
+    go_back = serializers.SerializerMethodField()
 
     class Meta(UpgradeJobSerializer.Meta):
         fields = [*UpgradeJobSerializer.Meta.fields, "devices", "hidden_devices",
-                  "images", "revision", "needs_approval", "why_not_approve", "why_not_run"]
+                  "images", "revision", "needs_approval", "why_not_approve", "why_not_run",
+                  "back_of", "went_back", "back_versions", "go_back"]
 
     def _rows(self, obj):
         rows = getattr(obj, "_rows_seen", None)
@@ -354,7 +360,7 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
         may = _nameable(user, obj.tenant, rows)
         return UpgradeDeviceSerializer(
             rows, many=True, context={
-                **self.context, "may_name": may, "checked": obj.check_devices,
+                **self.context, "may_name": may, "checked": obj.check_devices, "back": bool(obj.back_of_id),
                 "backup": obj.backup_config}).data
 
     def get_images(self, obj) -> list[dict]:
@@ -386,6 +392,27 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
         return upgrades.why_not_run(obj, self.context["request"].user)
 
 
+    def get_back_of(self, obj) -> dict | None:
+        """The upgrade whose devices this one puts back."""
+        return self._ref(obj.back_of)
+
+    def get_went_back(self, obj) -> list[dict]:
+        """The upgrades that put devices of this one back."""
+        return [self._ref(j) for j in obj.went_back.order_by("created_at")]
+
+    def get_back_versions(self, obj) -> list[dict]:
+        """``{version, possible}`` of the versions its devices came from: whether
+        there is a software image to go back to."""
+        have = upgrades.back_keys(obj)
+        return [{"version": v, "possible": v in have}
+                for v in sorted({r.from_version for r in self._rows(obj)[0]} - {"", obj.version})]
+
+    def get_go_back(self, obj) -> dict:
+        """``{failed, all, needs_approval, why_not}``: how many devices the caller
+        can put back now, the failed ones and with those that succeeded."""
+        return upgrade_back.offer(obj, self.context["request"].user)
+
+
 _CANDIDATES = inline_serializer("UpgradeCandidate", {
     "id": serializers.UUIDField(), "name": serializers.CharField(),
     "site": serializers.CharField(allow_null=True),
@@ -403,7 +430,7 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     queryset = (
         UpgradeJob.objects.select_related(
             "tenant", "platform", "target__script", "maintenance__status", "created_by",
-            "approved_by", "started_by")
+            "approved_by", "started_by", "back_of")
         .prefetch_related("notify_channels")
         .annotate(n_total=Count("devices"), **{
             f"n_{s}": Count("devices", filter=Q(devices__status=s))
@@ -412,7 +439,8 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     )
     serializer_class = UpgradeJobSerializer
     rbac_action_map = {"candidates": "view", "log": "view", "approve": "approve", "start": "run",
-                       "pause": "run", "cancel": "run", "retry": "run"}
+                       "pause": "run", "cancel": "run", "retry": "run",
+                       "go_back": "run"}
 
     def get_serializer_class(self):
         # The list and what is written carry no devices.
@@ -522,6 +550,39 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
 
         return self._act(request, (UpgradeJob.Status.PAUSED, UpgradeJob.Status.FAILED),
                          upgrades.why_not_run, do)
+
+    @extend_schema(
+        request=inline_serializer("UpgradeGoBack", {
+            "which": serializers.ChoiceField(["failed", "all"], default="failed")}),
+        responses=inline_serializer("UpgradeWentBack", {
+            "upgrades": inline_serializer("UpgradeBack", {
+                "id": serializers.UUIDField(), "name": serializers.CharField(),
+                "status": serializers.CharField()}, many=True),
+            "skipped": inline_serializer("UpgradeNotBack", {
+                "device": serializers.CharField(), "why": serializers.CharField()}, many=True)}))
+    @action(detail=True, methods=["post"], url_path="go-back")
+    def go_back(self, request, pk=None):
+        """Put devices back on the version they came from, in a new upgrade that
+        starts right away. ``which``: the ``failed`` ones, or ``all`` that got the
+        new version. It waits for approval when the image of the old version was
+        changed after this one was approved."""
+        which = request.data.get("which", "failed")
+        if which not in ("failed", "all"):
+            raise ValidationError({"which": "One of failed, all."})
+        made, skipped = [], []
+
+        def do(job):
+            nonlocal made, skipped
+            made, skipped = upgrade_back.go_back(job, request.user, which)
+            if not made:
+                raise ValidationError({"detail": " ".join(
+                    [f"{s['device']}: {s['why']}" for s in skipped[:10]])
+                    or "There is no device to put back."})
+
+        self._act(request, upgrade_back.WHEN, upgrade_back.why_not, do)
+        return Response({"upgrades": [
+            {"id": str(j.pk), "name": j.name, "status": j.status} for j in made],
+            "skipped": skipped}, status=201)
 
     @extend_schema(
         parameters=[OpenApiParameter("row", OpenApiTypes.UUID, OpenApiParameter.QUERY,

@@ -208,6 +208,24 @@ job didn't say it, or measured another kind, such as MD5 where the image has SHA
     A device that took too long is *Failed* here, but its job may still be going. **Retry failed** doesn't start a second one
     while AWX or the script is still busy with the last. After a webhook Danbyte can't know that, so look before you retry.
 
+## Go back to the old version {#go-back}
+
+When a device isn't well after its upgrade, press **Go back**. The button is there once no device is busy and the upgrade is
+paused or over. You choose only the failed devices, or also the ones that succeeded.
+
+Danbyte makes a new upgrade to the version each device came from, and starts it right away. It doesn't wait for a
+maintenance, so think of your alerts. After it, the device is compared with how it was *before the first upgrade*.
+
+- The old version must be a [software image](software-images.md#images) too, with a checksum. **Can go back to** on the page
+  says whether it is, so look at that before you start.
+- It needs no new approval: who approved the upgrade approved the way back with it. When the image of the old version was
+  changed or added after that, somebody else must approve first.
+- A device on which Danbyte still reads the old version is left out.
+
+!!! warning
+    The configuration isn't put back. An older version can refuse or drop settings that the newer one wrote. Take the
+    [backup](#backup) from before the upgrade if you need it, and try going back on a test device.
+
 ## What your job gets {#payload}
 
 The usual [fields of a deploy](../reference/api/automation.md#deploy), with `event` set to `upgrade`, one device, and:
@@ -254,7 +272,7 @@ copying, and measure it on the file itself: don't repeat the one Danbyte sent.
 The folder [`contrib/software-upgrades`](https://github.com/danbyte-net/danbyte/tree/main/contrib/software-upgrades) of
 Danbyte has Ansible playbooks that work with this, for Cisco IOS XE and NX-OS, Arista EOS and Juniper Junos. They check the free
 space and the checksum, save the config, install, wait for the restart and look at the version. Its README says how to add
-them to AWX.
+them to AWX. They can also go back to an older version, as far as the device allows that.
 
 They are a start, not a product. Read the one for your devices and change it to how you work.
 
@@ -265,7 +283,7 @@ They are a start, not a product. Read the one for your devices and change it to 
 | See upgrades | *view* on software upgrades. Devices you may not see are only counted |
 | Plan one | *add* or *change* on software upgrades, and *change* on every device in it |
 | Approve | *approve* on software upgrades, and *view* on every device in it |
-| Start, continue, retry | *run* on software upgrades, *change* on every device still to do, and for a script the right to run it |
+| Start, continue, retry, go back | *run* on software upgrades, *change* on every device still to do, and for a script the right to run it |
 | Read the log of a device | *run* or *approve* on software upgrades, and for a script the right to see it |
 | See the names of ports and checks in a result | *view* on every interface, or IP address, of that device |
 | Pause, cancel | *run* on software upgrades |

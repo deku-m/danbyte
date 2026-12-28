@@ -235,6 +235,8 @@ export function buildUpgradeDeviceColumns(
           {row.original.detail ||
             (row.original.status === "pending" && row.original.copy_detail) ||
             "-"}
+          {row.original.went_back_to &&
+            ` Put back on ${row.original.went_back_to}.`}
         </span>
       ),
     },

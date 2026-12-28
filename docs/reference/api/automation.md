@@ -108,6 +108,7 @@ These answer 404 until **Software upgrades** is on under Settings → Integratio
 | `POST /api/upgrades/<id>/pause/`, `…/cancel/` | Busy devices finish |
 | `GET /api/upgrades/<id>/log/?row=<id>` | What your job printed for one device. `row` is the `id` in `devices` |
 | `POST /api/upgrades/<id>/retry/` | The failed devices again |
+| `POST /api/upgrades/<id>/go-back/` | Puts devices back on their old version, in a new upgrade that starts right away. `which` is `failed` or `all`. Answers with `upgrades`, one for each old version, and `skipped` with why |
 
 To make one, send `name`, `platform_id`, `version`, `target_id` and `device_ids`. `maintenance_id`, `first_devices`, `pause_after_first`, `batch_size`, `max_failures`, `timeout_minutes`, `check_devices`, `settle_minutes`, `copy_ahead` (only with a maintenance), `backup_config`, `notify_channel_ids` and `description` can be left out. A change is refused once it was started. What the runner gets is on [Software upgrades](../../features/software-upgrades.md#payload).
 

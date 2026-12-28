@@ -88,10 +88,10 @@ def wrong_file(row) -> str:
             "the software image.")
 
 
-def steps(row, checked: bool, backup: bool = False) -> list[dict]:
+def steps(row, checked: bool, backup: bool = False, back: bool = False) -> list[dict]:
     """``{key, label, state, at}`` per step, for a page. ``checked``: Danbyte
     looks at the devices before and after. ``backup``: it has their configuration
-    backed up first. The states: ``done``, ``busy``,
+    backed up first. ``back``: it goes back to its old version. The states: ``done``, ``busy``,
     ``failed``, ``waiting``, ``skipped`` (the file was there already) and
     ``unknown`` (the runner didn't say)."""
     S = row.Status
@@ -107,7 +107,8 @@ def steps(row, checked: bool, backup: bool = False) -> list[dict]:
     backed = not backup or row.backup.get("state") == "done"
     if backup:
         add("backup", "done" if backed else end, row.backup.get("at") or row.started_at)
-    if checked:
+    # One that goes back is only looked at after it.
+    if checked and not (back and row.before and phase != "before"):
         add("before", "done" if phase != "before" else end if backed else "waiting",
             row.started_at if backed else None)
     said = [i for i, key in enumerate(RUNNER) if key in row.steps]

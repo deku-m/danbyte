@@ -29,6 +29,7 @@ import { Loading } from "@/components/loading"
 import { QueryError } from "@/components/query-error"
 import { Button } from "@/components/ui/button"
 import { Section } from "@/components/ui/section"
+import { UpgradeGoBack } from "@/components/upgrade-go-back"
 import { UpgradeBar } from "@/components/upgrade-progress"
 import { UpgradeDeleteDialog } from "@/components/upgrade-delete-dialog"
 
@@ -237,6 +238,60 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
         </span>
       ),
     },
+    ...(j.back_of?.id
+      ? [
+          {
+            label: "Goes back from",
+            value: (
+              <Link
+                to="/upgrades/$id"
+                params={{ id: j.back_of.id }}
+                className="link"
+              >
+                {j.back_of.name}
+              </Link>
+            ),
+          },
+        ]
+      : []),
+    ...(j.back_versions.length
+      ? [
+          {
+            label: "Can go back to",
+            value: (
+              <span className="grid gap-1 whitespace-normal">
+                {j.back_versions.map((v) => (
+                  <span key={v.version}>
+                    <span className="font-mono text-[13px]">{v.version}</span>
+                    {!v.possible && ", but it has no software image"}
+                  </span>
+                ))}
+              </span>
+            ),
+          },
+        ]
+      : []),
+    ...(j.went_back.length
+      ? [
+          {
+            label: "Went back in",
+            value: (
+              <span className="grid gap-1 whitespace-normal">
+                {j.went_back.map((b) => (
+                  <Link
+                    key={b.id}
+                    to="/upgrades/$id"
+                    params={{ id: b.id }}
+                    className="link"
+                  >
+                    {b.name}
+                  </Link>
+                ))}
+              </span>
+            ),
+          },
+        ]
+      : []),
     { label: "Stops after", value: `${plural(j.max_failures)} failed` },
     { label: "Time per device", value: `${j.timeout_minutes} minutes` },
     {
@@ -331,6 +386,7 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
                 <RotateCcw className="h-3.5 w-3.5" /> Retry failed
               </Button>
             )}
+          {canRun && j.go_back.all > 0 && <UpgradeGoBack job={j} />}
           {j.needs_approval && !j.why_not_approve && (
             <Button
               writes="POST /api/upgrades/{}/approve/"
