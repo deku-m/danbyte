@@ -4,6 +4,11 @@
   cisco.ios.ios_facts:
     gather_subset: [min]
 
+- name: Look whether it is the right device
+  ansible.builtin.include_tasks: serial.yml
+  vars:
+    its_serials: "{{ [ansible_facts.net_serialnum | default('', true)] | select | list + ansible_facts.net_stacked_serialnums | default([], true) + ansible_facts.net_virtual_switch_serialnums | default([], true) }}"
+
 - name: Tell Danbyte that it could sign in
   ansible.builtin.debug:
     msg: "danbyte-ready: ok The runner can sign in, it runs {{ ansible_facts.net_version }}"

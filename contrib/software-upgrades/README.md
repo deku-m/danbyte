@@ -27,9 +27,9 @@ own way of working, and try it on a test device first.
 9. Only when it goes back to its old version: replace the config by the file from step 6 of the first upgrade, with the
    device's own command for that. What was changed after the upgrade is lost. NX-OS can do this from 7.0(3)I5(1).
 
-The file from step 5 has the whole config, with its secrets, and stays on the device. Remove old ones yourself.
+The file from step 6 has the whole config, with its secrets, and stays on the device. Remove old ones yourself.
 
-When Danbyte sends `upgrade_copy` in place of `upgrade`, they stop after step 4: the image is copied before the maintenance.
+When Danbyte sends `upgrade_copy` in place of `upgrade`, they stop after step 5: the image is copied before the maintenance.
 Not for Junos, where the image goes to the device with the install.
 
 When Danbyte sends `upgrade_check`, they only look and change nothing: whether they can sign in, whether the image fits, and
@@ -53,7 +53,8 @@ Danbyte then looks at it from the outside: monitoring, ports and neighbours.
 4. In Danbyte, add an automation target for it, tick **Use for software upgrades**, and set the extra variables to
    `{"upgrade_with": "iosxe"}`. Use one target per kind of device.
 
-Two more extra variables: `upgrade_disk` is `bootflash:` on most IOS XE routers, and `upgrade_vrf` is the VRF in which a
+Three more extra variables: `upgrade_any_serial`, with any value, skips the serial number, for example for a Juniper Virtual
+Chassis that reports the one of another member. `upgrade_disk` is `bootflash:` on most IOS XE routers, and `upgrade_vrf` is the VRF in which a
 Nexus fetches the image, `management` by default.
 
 Give the image a **File name**, a **Checksum** (MD5 or SHA-512) and a **Source URL** without a password in it, or attach the file in

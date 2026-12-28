@@ -380,7 +380,7 @@ The usual [fields of a deploy](../reference/api/automation.md#deploy), with `eve
 {"upgrade": {
   "job_id": "<id>", "job": "Access switches to 17.9.5",
   "device": {"id": "<id>", "name": "sw-ams-01", "primary_ip": "10.0.0.11",
-             "platform": "ios-xe", "device_type": "C9300-48P", "site": "Amsterdam"},
+             "serial_number": "FOC0000A0AA", "platform": "ios-xe", "device_type": "C9300-48P", "site": "Amsterdam"},
   "from_version": "17.9.4a", "version": "17.9.5",
   "image": {"id": "<id>", "file_name": "cat9k_iosxe.17.09.05.SPA.bin",
             "size_bytes": 1234567890, "checksum": "…", "checksum_type": "sha512",
@@ -388,6 +388,13 @@ The usual [fields of a deploy](../reference/api/automation.md#deploy), with `eve
   "config": {"save_as": "danbyte-0123456789ab-1.cfg", "restore": ""},
   "start_before": 1798434000}}
 ```
+
+Compare `device.serial_number` with what the device says before you do anything: an address in Danbyte can be old, and belong to
+another device by now. It is empty when Danbyte has none.
+
+`start_before` is a time in seconds since 1970 (Unix time). Do nothing after it, and look at it again just before the install. It is the end of the maintenance, or the end of
+**Minutes per device** when that comes first. An AWX job that still waits in AWX at that time is cancelled by Danbyte, when the
+token may do that.
 
 `config` has names of files on the device. Save the config as `save_as` before the install. When `restore` isn't empty, the
 device goes back: replace its config by that file once the old version runs. Do that too when it runs the old version already.
@@ -466,7 +473,7 @@ For `lines`, begin what you saw with the number: Danbyte keeps it for a retry. S
 ## Example playbooks {#playbooks}
 
 The folder [`contrib/software-upgrades`](https://github.com/danbyte-net/danbyte/tree/main/contrib/software-upgrades) of
-Danbyte has Ansible playbooks that work with this, for Cisco IOS XE and NX-OS, Arista EOS and Juniper Junos. They check the free
+Danbyte has Ansible playbooks that work with this, for Cisco IOS XE and NX-OS, Arista EOS and Juniper Junos. They check the serial number, the time, the free
 space and the checksum, save the config, install, wait for the restart and look at the version. Its README says how to add
 them to AWX. They can also only look whether a device is ready, and go back to an older version with its config, as far as the device allows that.
 

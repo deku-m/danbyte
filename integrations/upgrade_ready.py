@@ -166,6 +166,10 @@ def _findings(job, rows) -> dict:
         if device.primary_ip is None:
             said.append(finding("address", False, "It has no primary IP address, so your "
                                                   "automation can't reach it."))
+        if not device.serial_number.strip():
+            said.append(finding("serial", None, "It has no serial number in Danbyte, so your "
+                                                "automation can't tell whether it is the right "
+                                                "device."))
         if seems_down(device):
             said.append(finding("answers", False, "It doesn't answer."))
         else:

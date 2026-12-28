@@ -5,6 +5,11 @@
   arista.eos.eos_facts:
     gather_subset: [min]
 
+- name: Look whether it is the right device
+  ansible.builtin.include_tasks: serial.yml
+  vars:
+    its_serials: "{{ [ansible_facts.net_serialnum | default('', true)] | select | list }}"
+
 # After an earlier try that got the version back, but not the config.
 - name: Put only the config back
   ansible.builtin.include_tasks: eos_restore.yml

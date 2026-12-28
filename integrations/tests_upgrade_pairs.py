@@ -210,7 +210,7 @@ class Ready(_Pairs):
         self.down(self.dev, True)
         job = self.check()
         self.assertEqual(self.found(job), {
-            "device": True, "answers": True, "image": True, "back": None})
+            "device": True, "serial": None, "answers": True, "image": True, "back": None})
         row = job.devices.get()
         self.assertEqual((row.ready_state, row.status, job.status), ("done", "pending", "waiting"))
         self.assertEqual((self.launch, DeployRun.objects.count()), ([], 0))
@@ -222,7 +222,8 @@ class Ready(_Pairs):
         self.head.status_code = 404
         job = self.check()
         self.assertEqual(self.found(job), {
-            "device": True, "address": False, "answers": False, "pair": False, "image": False,
+            "device": True, "address": False, "serial": None,
+            "answers": False, "pair": False, "image": False,
             "back": None})
 
     def test_another_size_on_the_server(self):

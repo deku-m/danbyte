@@ -878,6 +878,7 @@ def payload(job, device, image) -> dict:
         "job": job.name,
         "device": {
             "id": str(device.pk), "name": device.name,
+            "serial_number": device.serial_number.strip(),
             "primary_ip": str(ip.ip_address).split("/")[0] if ip else None,
             "platform": job.platform.slug, "device_type": device.device_type.name,
             "site": device.site.name if device.site else None,

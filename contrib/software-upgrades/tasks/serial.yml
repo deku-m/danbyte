@@ -1,0 +1,11 @@
+---
+# An address in Danbyte can be old, and be another device by now. "its_serials" has the serial numbers it says it has.
+- name: Stop here when it is another device
+  ansible.builtin.assert:
+    that: serial == '' or serial in its_serials | map('string') | map('upper') | list
+    fail_msg: >-
+      This is another device than Danbyte means. In Danbyte {{ hostvars['localhost'].todo_now.device.name }} has serial number
+      {{ serial }}, and this one says {{ its_serials | unique | join(', ') | default('nothing', true) }}. Nothing was done.
+  vars:
+    serial: "{{ hostvars['localhost'].todo_now.device.serial_number | default('', true) | string | trim | upper }}"
+  when: upgrade_any_serial is not defined

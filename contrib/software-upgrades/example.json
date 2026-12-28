@@ -1,7 +1,7 @@
 {
   "upgrade": {
     "job": "Access switches to 17.9.5",
-    "device": {"name": "sw-ams-01", "primary_ip": "192.0.2.11", "platform": "ios-xe", "device_type": "C9300-48P", "site": "Amsterdam"},
+    "device": {"name": "sw-ams-01", "primary_ip": "192.0.2.11", "serial_number": "", "platform": "ios-xe", "device_type": "C9300-48P", "site": "Amsterdam"},
     "from_version": "17.9.4a",
     "version": "17.9.5",
     "image": {
