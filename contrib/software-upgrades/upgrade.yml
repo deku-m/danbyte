@@ -4,36 +4,46 @@
   hosts: localhost
   connection: local
   gather_facts: false
+  vars:
+    # Danbyte sends "upgrade", or "upgrade_copy" when it is only to copy the image before the maintenance.
+    copy_only: "{{ upgrade_copy is defined }}"
+    todo: "{{ upgrade_copy if upgrade_copy is defined else upgrade }}"
   tasks:
     - name: Refuse what is missing or could be something else on a command line
       ansible.builtin.assert:
         that:
           - upgrade_with in ['iosxe', 'nxos', 'eos', 'junos']
-          - upgrade.device.primary_ip is truthy
-          - upgrade.version is match('^[0-9A-Za-z][0-9A-Za-z.()_-]*$(?!\n)')
-          - upgrade.image.file_name is match('^[0-9A-Za-z][0-9A-Za-z._+-]*$(?!\n)')
-          - upgrade.image.checksum is match('^[0-9a-fA-F]+$(?!\n)')
-          - upgrade.image.checksum_type in ['md5', 'sha512']
-          - upgrade.image.source_url is match('^https?://[0-9A-Za-z._~:/%+-]+$(?!\n)')
+          - todo.device.primary_ip is truthy
+          - todo.version is match('^[0-9A-Za-z][0-9A-Za-z.()_-]*$(?!\n)')
+          - todo.image.file_name is match('^[0-9A-Za-z][0-9A-Za-z._+-]*$(?!\n)')
+          - todo.image.checksum is match('^[0-9a-fA-F]+$(?!\n)')
+          - todo.image.checksum_type in ['md5', 'sha512']
+          - todo.image.source_url is match('^https?://[0-9A-Za-z._~:/%+-]+$(?!\n)')
         fail_msg: >-
           Danbyte must send a device with a primary address, and an image with a file name, an MD5 or SHA-512
           checksum and a source URL.
 
+    - name: Keep it for the device
+      ansible.builtin.set_fact:
+        todo_now: "{{ todo }}"
+        only_copy: "{{ copy_only }}"
+
     - name: Take the device as the host to work on
       ansible.builtin.add_host:
         # Without what would mean something in the name of a host, such as a port.
-        name: "{{ upgrade.device.name | regex_replace('[^0-9A-Za-z._-]+', '-') }}"
+        name: "{{ todo.device.name | regex_replace('[^0-9A-Za-z._-]+', '-') }}"
         groups: device
-        ansible_host: "{{ upgrade.device.primary_ip }}"
+        ansible_host: "{{ todo.device.primary_ip }}"
 
 - name: Upgrade the device
   hosts: device
   gather_facts: false
   vars:
-    image: "{{ hostvars['localhost'].upgrade.image }}"
+    copy_only: "{{ hostvars['localhost'].only_copy | bool }}"
+    image: "{{ hostvars['localhost'].todo_now.image }}"
     # 17.09.05 and 17.9.5 are the same version, and systems write both.
     zeros: '(?<![0-9])0+(?=[0-9])'
-    version: "{{ hostvars['localhost'].upgrade.version }}"
+    version: "{{ hostvars['localhost'].todo_now.version }}"
     wanted: "{{ version | regex_replace(zeros, '') }}"
     runs: "{{ ansible_net_version | default('') | regex_replace(zeros, '') }}"
     # What the device said about the file, after the copy if there was one, and the checksum in it.

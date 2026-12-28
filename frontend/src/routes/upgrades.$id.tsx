@@ -82,7 +82,7 @@ function confirmText(act: Act, j: UpgradeJobDetail) {
   const go = j.status === "paused"
   return {
     title: go ? `Continue ${j.name}?` : `Start ${j.name}?`,
-    description: `${plural(left)} go to ${j.version} with ${j.target.name}. ${when} A device may restart.`,
+    description: `${plural(left)} go to ${j.version} with ${j.target.name}. ${when} A device may restart.${j.copy_ahead ? " Until then, the image is copied to them." : ""}`,
     label: go ? "Continue" : "Start",
     pending: "Starting…",
   }
@@ -211,6 +211,16 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
         (j.maintenance?.name ?? "None")
       ),
     },
+    ...(j.maintenance
+      ? [
+          {
+            label: "Image",
+            value: j.copy_ahead
+              ? "Copied before the maintenance"
+              : "Copied during the maintenance",
+          },
+        ]
+      : []),
     {
       label: "Order",
       value: (

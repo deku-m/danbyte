@@ -86,6 +86,12 @@ export function UpgradeBar({ counts }: { counts: UpgradeJob["counts"] }) {
   )
 }
 
+const COPIED = {
+  running: { label: "Copying the image", variant: "info" },
+  done: { label: "Image copied", variant: "success" },
+  failed: { label: "Not copied yet", variant: "warning" },
+} as const
+
 /** The steps of one device as a small bar; the steps and the log are behind it. */
 export function UpgradeSteps({
   device: d,
@@ -95,57 +101,80 @@ export function UpgradeSteps({
   jobId: string
 }) {
   const [open, setOpen] = useState(false)
-  if (!d.steps.length) return dash
+  // Before it starts there is only its image, when that is copied ahead.
+  const copied =
+    d.copy_state && !d.steps.length && d.status === "pending"
+      ? COPIED[d.copy_state]
+      : null
+  if (!d.steps.length && !copied) return dash
   const label = upgradeStepLabel(d.steps)
   return (
     <>
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        aria-label={`Step ${label}: the progress of ${d.device_name}`}
-        className="flex cursor-pointer items-center gap-2 rounded-md py-1 text-xs hover:underline"
-      >
-        <span className="flex w-20 gap-0.5" aria-hidden>
-          {d.steps.map((s) => (
-            <span
-              key={s.key}
-              className={cn("h-1.5 flex-1 rounded-xs", STATE[s.state].bar)}
-            />
-          ))}
-        </span>
-        <span className="num whitespace-nowrap">{label}</span>
-      </button>
+      {copied ? (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          aria-label={`${copied.label}: the log of ${d.device_name}`}
+          className="cursor-pointer rounded-md"
+        >
+          <Badge variant={copied.variant}>{copied.label}</Badge>
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          aria-label={`Step ${label}: the progress of ${d.device_name}`}
+          className="flex cursor-pointer items-center gap-2 rounded-md py-1 text-xs hover:underline"
+        >
+          <span className="flex w-20 gap-0.5" aria-hidden>
+            {d.steps.map((s) => (
+              <span
+                key={s.key}
+                className={cn("h-1.5 flex-1 rounded-xs", STATE[s.state].bar)}
+              />
+            ))}
+          </span>
+          <span className="num whitespace-nowrap">{label}</span>
+        </button>
+      )}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent size="3xl">
           <DialogHeader>
             <DialogTitle>{d.device_name}</DialogTitle>
             <DialogDescription>
-              {d.detail || d.phase_display || d.status_display}
+              {(copied && d.copy_detail) ||
+                d.detail ||
+                d.phase_display ||
+                d.status_display}
             </DialogDescription>
           </DialogHeader>
           <div className="grid min-w-0 gap-5">
-            <ol className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
-              {d.steps.map((s, i) => (
-                <li
-                  key={s.key}
-                  aria-current={s.state === "busy" ? "step" : undefined}
-                  className="flex min-h-6 items-center gap-2"
-                >
-                  <span className="num w-4 text-muted-foreground">{i + 1}</span>
-                  <span className="mr-auto">{s.label}</span>
-                  {s.at && (
-                    <span className="text-xs text-muted-foreground">
-                      <TimeCell iso={s.at} />
+            {!copied && (
+              <ol className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+                {d.steps.map((s, i) => (
+                  <li
+                    key={s.key}
+                    aria-current={s.state === "busy" ? "step" : undefined}
+                    className="flex min-h-6 items-center gap-2"
+                  >
+                    <span className="num w-4 text-muted-foreground">
+                      {i + 1}
                     </span>
-                  )}
-                  <Badge variant={STATE[s.state].variant}>
-                    {s.state === "waiting" && d.status !== "running"
-                      ? "Not done"
-                      : STATE[s.state].label}
-                  </Badge>
-                </li>
-              ))}
-            </ol>
+                    <span className="mr-auto">{s.label}</span>
+                    {s.at && (
+                      <span className="text-xs text-muted-foreground">
+                        <TimeCell iso={s.at} />
+                      </span>
+                    )}
+                    <Badge variant={STATE[s.state].variant}>
+                      {s.state === "waiting" && d.status !== "running"
+                        ? "Not done"
+                        : STATE[s.state].label}
+                    </Badge>
+                  </li>
+                ))}
+              </ol>
+            )}
             <Checksum device={d} />
             <Log device={d} jobId={jobId} />
           </div>
@@ -185,9 +214,9 @@ function Checksum({ device: d }: { device: UpgradeDevice }) {
 }
 
 function Log({ device: d, jobId }: { device: UpgradeDevice; jobId: string }) {
-  const busy = d.status === "running"
+  const busy = d.status === "running" || d.copy_state === "running"
   const q = useQuery({
-    queryKey: ["upgrade-log", jobId, d.id, d.attempt, busy],
+    queryKey: ["upgrade-log", jobId, d.id, d.attempt, d.copy_state, busy],
     queryFn: () =>
       api<{ log: string; why_not: string }>(
         `/api/upgrades/${jobId}/log/?row=${d.id}`

@@ -77,6 +77,7 @@ export function UpgradeForm({
   const [check, setCheck] = useState(job?.check_devices ?? true)
   const [settle, setSettle] = useState(String(job?.settle_minutes ?? 15))
 
+  const [copyAhead, setCopyAhead] = useState(job?.copy_ahead ?? false)
   const [channels, setChannels] = useState<string[]>(
     job?.notify_channels.map((c) => c.id) ?? []
   )
@@ -140,6 +141,7 @@ export function UpgradeForm({
         timeout_minutes: Number(timeout),
         check_devices: check,
         settle_minutes: Number(settle),
+        copy_ahead: copyAhead && !!maintenanceId,
         // Left as they are by somebody who can't see them.
         ...(seesChannels ? { notify_channel_ids: channels } : {}),
       }
@@ -273,6 +275,14 @@ export function UpgradeForm({
               info="Devices start only while it is on. A device that is busy when it ends still finishes."
               error={fieldErrors.maintenance_id}
             />
+            {maintenanceId && (
+              <FormCheckbox
+                label="Copy the image before the maintenance"
+                checked={copyAhead}
+                onChange={setCopyAhead}
+                hint="Begins when you press Start. Your automation must know how to only copy"
+              />
+            )}
             <FormText
               label="Devices that go first"
               type="number"

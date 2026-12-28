@@ -1,5 +1,10 @@
 ---
 # Juniper Junos, over NETCONF. The runner fetches the image and gives it to the device.
+- name: Refuse to only copy it
+  ansible.builtin.assert:
+    that: not copy_only
+    fail_msg: For Junos the image goes to the device with the install, so it can't be copied ahead.
+
 - name: Read the version
   juniper.device.facts:
   register: before

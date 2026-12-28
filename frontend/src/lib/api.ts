@@ -14730,6 +14730,8 @@ export interface UpgradeJob {
   /** Danbyte looks at each device before and after. */
   check_devices: boolean
   settle_minutes: number
+  /** The images are copied while it waits for its maintenance. */
+  copy_ahead: boolean
   /** These hear what the people of the upgrade hear. */
   notify_channels: { id: string; name: string }[]
   status: UpgradeJobStatus
@@ -14794,6 +14796,9 @@ export interface UpgradeDevice {
   checksum_ok: boolean | null
   /** Empty before it starts. */
   steps: UpgradeDeviceStep[]
+  /** Its image, copied ahead of the maintenance. */
+  copy_state: "" | "running" | "done" | "failed"
+  copy_detail: string
   attempt: number
   started_at: string | null
   finished_at: string | null
@@ -14845,6 +14850,7 @@ export interface UpgradeJobWritePayload {
   timeout_minutes: number
   check_devices: boolean
   settle_minutes: number
+  copy_ahead?: boolean
   notify_channel_ids?: string[]
 }
 

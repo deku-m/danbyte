@@ -1,5 +1,5 @@
 """Who hears of a software upgrade, and when (#395): it waits for approval, it is
-approved, it paused by itself, or it is over. What a person does to it (pause,
+approved, an image could not be copied ahead, it paused by itself, or it is over. What a person does to it (pause,
 cancel) tells nobody.
 
 * The people: a line in the bell, and a mail unless they turned that off
@@ -21,6 +21,7 @@ logger = logging.getLogger("danbyte.deploy")
 
 PREF = "notify_upgrades"
 ASK, APPROVED, PAUSED, SUCCEEDED, FAILED = "ask", "approved", "paused", "succeeded", "failed"
+NOT_COPIED = "not_copied"
 #: No second mail to the same person that asks for the same approval within this.
 ASKED_AGAIN = 10 * 60
 
@@ -28,10 +29,12 @@ _TITLE = {
     ASK: "Approve the software upgrade: {}",
     APPROVED: "Software upgrade approved: {}",
     PAUSED: "Software upgrade paused: {}",
+    NOT_COPIED: "Image not copied yet: {}",
     SUCCEEDED: "Software upgrade succeeded: {}",
     FAILED: "Software upgrade failed: {}",
 }
-_SEVERITY = {ASK: "info", APPROVED: "info", PAUSED: "warning", SUCCEEDED: "info",
+_SEVERITY = {ASK: "info", APPROVED: "info", PAUSED: "warning", NOT_COPIED: "warning",
+             SUCCEEDED: "info",
              FAILED: "critical"}
 
 
@@ -146,7 +149,7 @@ def _channels(job, what, title, body) -> None:
 
     for channel in job.notify_channels.filter(enabled=True, tenant_id=job.tenant_id):
         # An incident is for what went wrong; that it is all done closes it.
-        if channel.kind == "pagerduty" and what in (ASK, APPROVED):
+        if channel.kind == "pagerduty" and what in (ASK, APPROVED, NOT_COPIED):
             continue
         notify_plain(channel, title, body, {
             "kind": "software_upgrade", "kicker": "Software upgrades", "upgrade": str(job.pk),

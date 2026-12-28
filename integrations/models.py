@@ -453,6 +453,8 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
         related_name="upgrade_jobs",
     )
     in_window = models.BooleanField(default=False)
+    #: Have the images copied while the job waits for its maintenance.
+    copy_ahead = models.BooleanField(default=False, db_default=False)
     #: These hear what the people hear, see ``integrations.upgrade_tell``.
     notify_channels = models.ManyToManyField(
         "monitoring.NotificationChannel", blank=True, related_name="upgrade_jobs"
@@ -530,6 +532,14 @@ class UpgradeDevice(TimestampedModel):
         {}, models.JSONField()))
     deploy_run = models.OneToOneField(
         DeployRun, on_delete=models.SET_NULL, null=True, related_name="upgrade_device"
+    )
+    #: Its image copied ahead of the maintenance (``upgrades.copy_ahead``):
+    #: "", ``running``, ``done`` or ``failed``, and the checksum it was about.
+    copy_state = models.CharField(max_length=8, blank=True, default="", db_default="")
+    copy_detail = models.TextField(blank=True, default="", db_default="")
+    copy_checksum = models.CharField(max_length=128, blank=True, default="", db_default="")
+    copy_run = models.OneToOneField(
+        DeployRun, on_delete=models.SET_NULL, null=True, related_name="upgrade_copy"
     )
     attempt = models.PositiveSmallIntegerField(default=0)
     phase = models.CharField(

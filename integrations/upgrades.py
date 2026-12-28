@@ -39,7 +39,7 @@ from django.utils import timezone
 from . import upgrade_checks as checks
 from . import upgrade_progress as progress
 from . import upgrade_tell as messages
-from .dispatch import UPGRADE
+from .dispatch import UPGRADE, UPGRADE_COPY, UPGRADES
 
 logger = logging.getLogger("danbyte.deploy")
 
@@ -104,7 +104,7 @@ def busy_devices(device_ids, but=None, running=False) -> dict:
     from .models import UpgradeDevice, UpgradeJob
 
     S = UpgradeDevice.Status
-    q = Q(status=S.RUNNING)
+    q = Q(status=S.RUNNING) | Q(copy_state="running")
     if not running:
         q |= Q(status=S.PENDING) & ~Q(job__status__in=UpgradeJob.FINAL)
     rows = UpgradeDevice.objects.filter(q, device_id__in=device_ids).select_related("job")
@@ -330,6 +330,33 @@ def _collect(job) -> None:
         row.save()
 
 
+def _collect_copies(job) -> bool:
+    """Take over how the copies ahead went. True when one ended."""
+    ended = False
+    for row in job.devices.filter(copy_state="running").select_related("copy_run__script_run"):
+        run = row.copy_run
+        if wrong := _wrong_copy(row):
+            _wrong_file(run, wrong)
+            row.copy_state, row.copy_detail = "failed", wrong
+        elif run is not None and run.status not in run.FINAL_STATUSES:
+            continue
+        elif run is not None and run.status == "succeeded":
+            row.copy_state, row.copy_detail = "done", "The image is copied."
+        else:
+            row.copy_state = "failed"
+            row.copy_detail = run.detail if run is not None else "Its deploy run was deleted."
+        row.save(update_fields=["copy_state", "copy_detail", "updated_at"])
+        ended = True
+    return ended
+
+
+def _wrong_copy(row) -> str:
+    found = progress.checksum_in(progress.text_of(row.copy_run))
+    if not found or len(found) != len(row.copy_checksum) or found == row.copy_checksum:
+        return ""
+    return "The checksum of the copied file is wrong, so it is not the file of the software image."
+
+
 def _wrong_file(run, why) -> None:
     from .script_targets import finalise
 
@@ -342,6 +369,13 @@ def on_progress(run_id) -> str:
     ``failed`` when it has the wrong file: a runner that listens stops there."""
     from .models import UpgradeDevice
 
+    row = (UpgradeDevice.objects.select_related("job", "copy_run__script_run")
+           .filter(copy_run_id=run_id).first())
+    if row is not None:
+        if wrong := _wrong_copy(row):
+            _wrong_file(row.copy_run, wrong)
+            enqueue_advance(row.job_id, row.job.tenant_id)
+        return "failed" if wrong else "launched"
     row = (UpgradeDevice.objects.select_related("job", "deploy_run__script_run")
            .filter(deploy_run_id=run_id).first())
     if row is None:
@@ -451,6 +485,7 @@ def advance(job_id) -> str | None:
 def _step(job) -> list[tuple]:
     S = job.Status
     _collect(job)
+    copied = _collect_copies(job)
     starts: list[tuple] = []
     if job.status not in job.ACTIVE:
         _put_back(job)
@@ -487,9 +522,14 @@ def _step(job) -> list[tuple]:
             _set(job, S.PAUSED, "The first devices are done. Look at them, then continue.")
             return starts
         if not _may_go(job):
+            if job.status == S.SCHEDULED and job.copy_ahead:
+                starts += _copy_ahead(job, pending, copied)
             return starts
         if job.status != S.RUNNING:
             _set(job, S.RUNNING)
+        # Its image is still being copied: two jobs at once can break a device.
+        if any(r.copy_state == "running" for r in pending if r.batch == pending[0].batch):
+            return starts
         # Around again: rows that couldn't start have their outcome now.
         starts += _start_batch(job, [r for r in pending if r.batch == pending[0].batch])
 
@@ -503,6 +543,66 @@ def _may_go(job) -> bool:
     if not may and job.status != job.Status.SCHEDULED:
         _set(job, job.Status.SCHEDULED)
     return may
+
+
+def _copy_ahead(job, pending, ended) -> list[tuple]:
+    """Start copying the images of the devices that wait for the maintenance, as
+    many at the same time as in a batch. One that fails holds nothing up: the
+    upgrade itself copies it then. ``ended``: one just did, so perhaps the last."""
+    from api.models import Device
+    from api.software_target import image_for
+    from auth_api import rbac
+
+    from .models import DeployRun
+
+    room = job.batch_size - sum(r.copy_state == "running" for r in pending)
+    ids = [r.device_id for r in pending if r.device_id]
+    devices = {d.pk: d for d in rbac.restrict_queryset(
+        Device.objects.filter(tenant_id=job.tenant_id, pk__in=ids),
+        job.started_by, job.tenant, "device", "change").select_related(
+        "device_type", "platform", "primary_ip", "site", "tenant")}
+    images = images_of(job.platform_id, job.version)
+    busy = busy_devices(ids, but=job.pk, running=True)
+    stack = stacked(devices.values())
+    starts, left = [], 0
+    for row in pending:
+        device = devices.get(row.device_id)
+        if row.copy_state == "running":
+            left += 1
+            continue
+        if device is None or device.software_version == job.version:
+            continue
+        image, _why = image_for(images, device.device_type)
+        if row.copy_state and (image is None or row.copy_checksum == image.checksum):
+            continue
+        if room <= 0 or device.pk in busy:
+            left += 1
+            continue
+        why = why_not_device(device, job.platform_id, job.version, images, busy, stack)
+        context = {} if why else payload(job, device, image)
+        if not why and (found := _code(context)):
+            why = f"{found} has {{{{ or {{% in it, which Ansible would run as code."
+        row.copy_checksum = image.checksum if image is not None else ""
+        row.copy_run, row.copy_detail = None, why
+        if why:
+            row.copy_state, ended = "failed", True
+        else:
+            row.copy_state, room, left = "running", room - 1, left + 1
+            row.copy_run = DeployRun.objects.create(
+                tenant=job.tenant, target=job.target, target_name=job.target.name,
+                event=UPGRADE_COPY, device_ids=[str(device.pk)], status="queued",
+                wait_for_result=True,
+                result_deadline=timezone.now() + timedelta(minutes=job.timeout_minutes))
+            starts.append((str(row.copy_run.pk), str(job.target_id), str(device.pk),
+                           {UPGRADE_COPY: context}, str(job.started_by_id)))
+        row.save(update_fields=["copy_state", "copy_detail", "copy_checksum", "copy_run",
+                                "updated_at"])
+    failed = sum(r.copy_state == "failed" for r in pending)
+    if ended and not left and failed:
+        messages.tell(job, messages.NOT_COPIED, (
+            f"The image could not be copied to {'1 device' if failed == 1 else f'{failed} devices'} "
+            "ahead of the maintenance. The upgrade tries it again."))
+    return starts
 
 
 def _start_batch(job, rows) -> list[tuple]:
@@ -656,7 +756,7 @@ def send(run_id, target_id, device_id, context, user_id) -> None:
         finalise(run.pk, "failed", why)
         on_runs_final([run.pk])
         return
-    result = dispatch_deploy(target_id, [device_id], event=EVENT, run_id=run_id,
+    result = dispatch_deploy(target_id, [device_id], event=run.event, run_id=run_id,
                              user_id=user_id, pipeline=context)
     if not result["ok"]:
         on_runs_final([run_id])
@@ -667,7 +767,7 @@ def _why_not_send(run) -> str:
 
     row = (UpgradeDevice.objects.select_related(
         "device", "job__tenant", "job__target", "job__maintenance__status", "job__started_by",
-        "job__platform").filter(deploy_run=run).first())
+        "job__platform").filter(Q(deploy_run=run) | Q(copy_run=run)).first())
     if row is None or row.device is None:
         return "The device was deleted."
     if row.job.status == row.job.Status.CANCELLED:
@@ -675,6 +775,9 @@ def _why_not_send(run) -> str:
     may, never = window(row.job)
     if why := _why_stop(row.job) or never:
         return why
+    if run.event == UPGRADE_COPY:
+        return "" if row.job.status == row.job.Status.SCHEDULED else (
+            "The upgrade went on before the image was copied ahead.")
     return "" if may else "The maintenance ended before this device was sent to the runner."
 
 
@@ -686,7 +789,7 @@ def _still_busy(run) -> str:
     # The last one that got to a runner: a try that was held back here has neither.
     old = (DeployRun.objects.select_related("target", "script_run").filter(
         ~Q(external_id="") | Q(script_run__isnull=False),
-        tenant_id=run.tenant_id, event=EVENT, device_ids__contains=run.device_ids)
+        tenant_id=run.tenant_id, event__in=UPGRADES, device_ids__contains=run.device_ids)
         .exclude(pk=run.pk).order_by("-created_at").first())
     if old is None or old.status != "failed":
         return ""
@@ -728,7 +831,8 @@ def on_runs_final(deploy_run_ids) -> None:
     from .models import UpgradeDevice
 
     for job_id, tenant_id in set(
-        UpgradeDevice.objects.filter(deploy_run_id__in=list(deploy_run_ids))
+        UpgradeDevice.objects.filter(Q(deploy_run_id__in=list(deploy_run_ids))
+                                     | Q(copy_run_id__in=list(deploy_run_ids)))
         .values_list("job_id", "job__tenant_id")
     ):
         enqueue_advance(job_id, tenant_id)
@@ -755,6 +859,8 @@ def start(job, user) -> None:
         job.accepted_failures = job.devices.filter(status="failed").count()
         job.first_checked = not job.devices.filter(status__in=("pending", "running"),
                                                    batch=0).exists()
+    # Another try for the images that could not be copied.
+    job.devices.filter(copy_state="failed").update(copy_state="", copy_detail="")
     job.started_by = user
     job.started_at = job.started_at or timezone.now()
     may, _never = window(job)
@@ -871,7 +977,7 @@ def poll_awx() -> int:
             down.add(t.pk)
             _say(t.pk, "AWX doesn't answer. Danbyte asks again every minute.")
             continue
-        if job and run.event == EVENT and job.get("status") in (
+        if job and run.event in UPGRADES and job.get("status") in (
                 "running", AWX_OK, *AWX_BAD):
             _awx_output(run)
         if code == 404:
@@ -911,11 +1017,12 @@ def tick(now=None) -> None:
     except Exception:  # noqa: BLE001
         logger.exception("asking AWX about upgrades failed")
     for pk in DeployRun.objects.filter(
-        event=EVENT, status="queued", result_deadline__lt=now
+        event__in=UPGRADES, status="queued", result_deadline__lt=now
     ).values_list("pk", flat=True):
         finalise(pk, "failed", "It was never sent to the runner. Is a worker running?")
     due = UpgradeJob.objects.filter(
-        Q(status__in=UpgradeJob.ACTIVE) | Q(devices__status="running"))
+        Q(status__in=UpgradeJob.ACTIVE) | Q(devices__status="running")
+        | Q(devices__copy_state="running"))
     for job_id in list(due.values_list("pk", flat=True).distinct()):
         try:
             advance(job_id)

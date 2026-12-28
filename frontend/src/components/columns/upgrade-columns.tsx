@@ -232,7 +232,9 @@ export function buildUpgradeDeviceColumns(
       enableSorting: false,
       cell: ({ row }) => (
         <span className="line-clamp-3 min-w-48 text-xs whitespace-normal text-muted-foreground">
-          {row.original.detail || "-"}
+          {row.original.detail ||
+            (row.original.status === "pending" && row.original.copy_detail) ||
+            "-"}
         </span>
       ),
     },

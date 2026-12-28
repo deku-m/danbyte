@@ -327,14 +327,14 @@ class DeployRunSerializer(serializers.ModelSerializer):
     )
 
     def get_can_retry(self, obj) -> bool:
-        from .dispatch import UPGRADE
+        from .dispatch import UPGRADES
 
         # A failed run can be re-fired only while its target still exists + is on.
         # A device of an upgrade is retried in the upgrade.
         return bool(
             obj.status == "failed" and obj.target_id and obj.target
             and obj.target.enabled and obj.pipeline_run_id is None
-            and obj.event != UPGRADE
+            and obj.event not in UPGRADES
         )
 
     def get_duration_ms(self, obj):
@@ -399,7 +399,7 @@ class DeployRunViewSet(TenantScopedViewSet):
         # automation target's `change` permission instead.
         from auth_api import rbac
 
-        from .dispatch import UPGRADE
+        from .dispatch import UPGRADES
 
         if not (
             request.user.is_superuser
@@ -415,7 +415,7 @@ class DeployRunViewSet(TenantScopedViewSet):
             return Response(
                 {"detail": "Only failed runs can be retried."}, status=400
             )
-        if run.event == UPGRADE:
+        if run.event in UPGRADES:
             return Response(
                 {"detail": "This is part of a software upgrade. Retry it there."}, status=400
             )

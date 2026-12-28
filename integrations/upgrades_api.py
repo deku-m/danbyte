@@ -96,6 +96,7 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
         fields = ["id", "device", "device_name", "batch", "from_version", "current_version",
                   "status", "status_display", "phase", "phase_display", "detail", "findings",
                   "image_file", "image_checksum", "checksum_found", "checksum_ok", "steps",
+                  "copy_state", "copy_detail",
                   "attempt",
                   "started_at", "finished_at"]
         read_only_fields = fields
@@ -157,7 +158,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             "id", "name", "description", "platform", "platform_id", "version",
             "target", "target_id", "maintenance", "maintenance_id", "in_window",
             "notify_channels", "notify_channel_ids",
-            "device_ids", "first_devices", "pause_after_first", "batch_size",
+            "copy_ahead", "device_ids", "first_devices", "pause_after_first", "batch_size",
             "max_failures", "timeout_minutes", "check_devices", "settle_minutes", "status", "status_display", "detail",
             "waits_for", "counts", "created_by_name", "approved_by_name", "approved_at",
             "started_by_name", "started_at", "finished_at", "permissions",
@@ -257,6 +258,10 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
                     {"maintenance_id": "Choose a maintenance, not an outage."})
             if why := upgrades.window(UpgradeJob(in_window=True, maintenance=event))[1]:
                 raise serializers.ValidationError({"maintenance_id": why})
+        window = attrs["maintenance"] if "maintenance" in attrs else getattr(now, "maintenance", None)
+        if attrs.get("copy_ahead", getattr(now, "copy_ahead", False)) and window is None:
+            raise serializers.ValidationError(
+                {"copy_ahead": "Choose a maintenance: the image is copied while it waits for that."})
         busy = upgrades.busy_devices([d.pk for d in devices], but=now and now.pk)
         stack = upgrades.stacked(devices)
         wrong = [f"{d.name}: {why}" for d in devices if (why := upgrades.why_not_device(
@@ -438,7 +443,8 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         # Locked, so that it doesn't start in between.
         instance = upgrades._locked(instance.pk) or instance
         if (instance.status in UpgradeJob.ACTIVE
-                or instance.devices.filter(status="running").exists()):
+                or instance.devices.filter(
+                    Q(status="running") | Q(copy_state="running")).exists()):
             raise ValidationError({"detail": "This upgrade is still going. Cancel it first."})
         super().perform_destroy(instance)
 
@@ -519,15 +525,18 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
             "why_not": serializers.CharField(allow_blank=True)}))
     @action(detail=True, methods=["get"])
     def log(self, request, pk=None):
-        """What the runner printed for one device. For who may run or approve
+        """What the runner printed for one device, before it starts for copying its
+        image ahead. For who may run or approve
         upgrades, and with a script for who may see that script."""
         job = self.get_object()
-        row = (job.devices.select_related("device", "deploy_run__script_run__script__tenant")
+        row = (job.devices.select_related("device", "deploy_run__script_run__script__tenant",
+                                          "copy_run__script_run__script__tenant")
                .filter(pk=_uuid(request.query_params, "row")).first())
         if row is None or not _devices(request.user, job.tenant, "view").filter(
                 pk=row.device_id).exists():
             raise NotFound()
-        why, run = "", row.deploy_run
+        why, run = "", (row.copy_run if row.status == "pending" and row.copy_run_id
+                        else row.deploy_run)
         if not any(rbac.has_action(request.user, job.tenant, upgrades.SLUG, a)
                    for a in ("run", "approve")):
             why = "Only who may run or approve software upgrades can see the log."

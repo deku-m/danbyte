@@ -288,6 +288,108 @@ class Flow(_Base):
         self.assertEqual((job.status, self.rows(job)), ("paused", "fp"))
 
 
+class CopyAhead(_Base):
+    def setUp(self):
+        super().setUp()
+        self.night = MaintenanceEvent.objects.create(
+            tenant=self.tenant, name="Night", kind="maintenance",
+            status=self.sure(), starts_at=timezone.now() + timedelta(hours=1),
+            ends_at=timezone.now() + timedelta(hours=5))
+
+    def sure(self):
+        return Status.objects.create(
+            tenant=self.tenant, name="Sure", slug="sure", available_to=["maintenanceevent"],
+            suppresses_alerts=True)
+
+    def ahead(self, devices=None, **kw):
+        return self.go(devices or self.devs[:3], maintenance_id=str(self.night.pk),
+                       copy_ahead=True, **kw)
+
+    def open(self, job):
+        MaintenanceEvent.objects.update(starts_at=timezone.now() - timedelta(minutes=1))
+        self.tick(job)
+
+    def copies(self, job):
+        return [r.copy_state for r in job.devices.order_by("position")]
+
+    def test_copies_then_installs(self):
+        job = self.ahead()
+        self.assertEqual((job.status, self.rows(job)), ("scheduled", "ppp"))
+        self.assertEqual(self.copies(job), ["running", "running", ""])
+        sent = self.launch[0]["extra_vars"]
+        # The target has its own "upgrade": the event still says what this is.
+        self.assertEqual(sent["event"], "upgrade_copy")
+        self.assertEqual(sent["upgrade_copy"]["image"]["file_name"], "two.bin")
+        self.end(job)
+        self.assertEqual(self.copies(job), ["done", "done", "running"])
+        self.end(job)
+        self.tick(job)
+        self.assertEqual((job.status, self.copies(job)), ("scheduled", ["done"] * 3))
+        self.assertEqual(len(self.launch), 3)
+        self.open(job)
+        self.assertEqual((job.status, self.rows(job)), ("running", "rpp"))
+        self.assertEqual(self.launch[3]["extra_vars"]["event"], "upgrade")
+
+    def test_no_install_while_it_copies(self):
+        job = self.ahead(self.devs[:1])
+        self.open(job)
+        self.assertEqual((job.status, self.rows(job), len(self.launch)), ("running", "p", 1))
+        self.end(job)
+        self.assertEqual((self.rows(job), len(self.launch)), ("r", 2))
+
+    def test_a_failed_copy_holds_nothing_up(self):
+        job = self.ahead(self.devs[:1])
+        self.end(job, "failed")
+        self.assertEqual((job.status, self.copies(job)), ("scheduled", ["failed"]))
+        self.tick(job)
+        self.assertEqual(len(self.launch), 1)
+        self.act(job, "pause")
+        self.act(job, "start")  # tries it again
+        self.assertEqual((self.copies(job), len(self.launch)), (["running"], 2))
+        self.end(job, "failed")
+        self.open(job)
+        self.assertEqual((self.rows(job), len(self.launch)), ("r", 3))
+
+    def test_the_wrong_file(self):
+        job = self.ahead(self.devs[:1])
+        self.printed["1"] = "danbyte-step: checksum " + "b" * 64
+        self.end(job)
+        self.assertEqual(self.copies(job), ["failed"])
+        self.assertIn("checksum", job.devices.get().copy_detail)
+
+    def test_another_image_is_copied_again(self):
+        job = self.ahead(self.devs[:1])
+        self.end(job)
+        self.image.checksum = "b" * 64
+        self.image.save()
+        self.tick(job)
+        self.assertEqual((job.status, len(self.launch)), ("paused", 1))
+        self.act(job, "approve", self.boss)
+        self.act(job, "start")
+        self.assertEqual((self.copies(job), len(self.launch)), (["running"], 2))
+
+    def test_cancelled_while_it_copies(self):
+        job = self.ahead(self.devs[:1])
+        self.act(job, "cancel")
+        r = self.client.delete(f"{URL}{job.pk}/")
+        self.assertEqual(r.status_code, 400)
+        self.end(job)
+        self.assertEqual((job.status, self.copies(job), len(self.launch)), ("cancelled", ["done"], 1))
+        self.assertEqual(self.client.delete(f"{URL}{job.pk}/").status_code, 204)
+
+    def test_only_with_a_maintenance(self):
+        self.as_(self.maker)
+        r = self.client.post(URL, self.body(copy_ahead=True), format="json")
+        self.assertEqual((r.status_code, list(r.json())), (400, ["copy_ahead"]))
+
+    def test_the_log_is_the_one_of_the_copy(self):
+        job = self.ahead(self.devs[:1])
+        self.printed["1"] = "copying"
+        self.tick(job)
+        r = self.client.get(f"{URL}{job.pk}/log/", {"row": str(job.devices.get().pk)})
+        self.assertEqual(r.json()["log"], "copying")
+
+
 class Results(_Base):
     def test_no_answer_in_time(self):
         job = self.go(timeout_minutes=5)

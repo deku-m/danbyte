@@ -268,7 +268,7 @@ class DeployResultView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request, run_id=None):
-        from .dispatch import UPGRADE
+        from .dispatch import UPGRADES
         from .models import DeployRun
 
         body = request.body or b""
@@ -320,7 +320,7 @@ class DeployResultView(APIView):
                 )
             DeployRun.objects.filter(pk=row.pk).update(**fields)
         if status == PROGRESS_STATUS:
-            if run.event == UPGRADE:
+            if run.event in UPGRADES:
                 from .upgrades import on_progress
 
                 return Response({"id": str(run.pk), "status": on_progress(run.pk)})

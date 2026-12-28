@@ -44,6 +44,10 @@
     that: measured | lower == image.checksum | lower
     fail_msg: "The checksum of {{ image.file_name }} is wrong. The device said: {{ said }}"
 
+- name: Stop here when it only had to be copied
+  ansible.builtin.meta: end_host
+  when: copy_only
+
 - name: Save the config
   cisco.nxos.nxos_config:
     save_when: always

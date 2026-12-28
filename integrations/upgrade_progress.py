@@ -65,6 +65,12 @@ def read(row, text) -> bool:
     return new
 
 
+def checksum_in(text) -> str:
+    """The last checksum the runner says it measured, or ""."""
+    return next((c.lower() for key, c in reversed(_LINE.findall(text))
+                 if key == "checksum" and c), "")
+
+
 def checksum_ok(row) -> bool | None:
     """Whether the runner has the right file; None when it didn't say, or
     measured another kind of checksum than the image has."""

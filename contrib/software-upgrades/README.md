@@ -22,6 +22,9 @@ own way of working, and try it on a test device first.
 5. Save the config, install, and restart.
 6. Wait until the device is back and reports the new version.
 
+When Danbyte sends `upgrade_copy` in place of `upgrade`, they stop after step 4: the image is copied before the maintenance.
+Not for Junos, where the image goes to the device with the install.
+
 They print a line such as `danbyte-step: install` at each step, which Danbyte shows as the progress of the device.
 
 Danbyte then looks at it from the outside: monitoring, ports and neighbours.

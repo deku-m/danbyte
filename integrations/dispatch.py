@@ -22,6 +22,11 @@ logger = logging.getLogger("danbyte.deploy")
 DRIFT = "drift"
 #: One device of a software upgrade job (``integrations.upgrades``).
 UPGRADE = "upgrade"
+#: Only copy its image, before the maintenance. Another event, and the device and
+#: the image under another name: a job that doesn't know it finds no ``upgrade``
+#: and can't install by mistake.
+UPGRADE_COPY = "upgrade_copy"
+UPGRADES = (UPGRADE, UPGRADE_COPY)
 
 
 def _device_payload(tenant, device_ids):
@@ -64,7 +69,7 @@ def _awx_provider(target, payload, event):
             how = " in check mode"
         else:
             how = " with the job type of its template"
-    if event == UPGRADE and not _awx_asks_for("variables", url, headers, target):
+    if event in UPGRADES and not _awx_asks_for("variables", url, headers, target):
         return "failed", (
             "The job template would not get the device and the image. Turn on Prompt on "
             "launch for its variables in AWX.")
@@ -222,8 +227,8 @@ def dispatch_deploy(target_id, device_ids, event="manual", run_id=None,
         payload.update(pipeline)
     elif dry_run:
         payload["dry_run"] = True
-    if event == DRIFT:
-        payload["event"] = DRIFT  # not the target's extra vars' to change
+    if event in (DRIFT, UPGRADE_COPY):
+        payload["event"] = event  # not the target's extra vars' to change
 
     # Select the provider by kind; an unknown kind degrades to the generic
     # webhook rather than crashing (plugins register their own via
