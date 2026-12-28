@@ -26,8 +26,13 @@ class _Old:
         self.assertEqual(r.status_code, code, r.content)
         return r.json()
 
-    def new(self, answer, n=0):
-        return UpgradeJob.objects.get(pk=answer["upgrades"][n]["id"])
+    def new(self, answer, n=0, go=True):
+        """The upgrade that puts them back, approved and started."""
+        job = UpgradeJob.objects.get(pk=answer["upgrades"][n]["id"])
+        if go and job.status == "waiting":
+            self.act(job, "approve", self.boss)
+            self.act(job, "start")
+        return job
 
 
 class GoBack(_Old, _Base):
@@ -73,27 +78,17 @@ class GoBack(_Old, _Base):
                          [{"version": "1", "possible": False}])
         self.assertIn("no software image", str(self.back(job, code=400)))
 
-    def test_another_old_image_needs_approval(self):
+    def test_needs_an_approval_of_its_own(self):
         job = self.done("failed")
-        self.old.source_url = "https://evil.example/one.bin"
-        self.old.save()
         self.assertTrue(self.client.get(f"{URL}{job.pk}/").json()["go_back"]["needs_approval"])
         n = len(self.launch)
-        new = self.new(self.back(job))
-        self.assertEqual((new.status, len(self.launch)), ("waiting", n))
+        new = self.new(self.back(job), go=False)
+        self.assertEqual((new.status, new.approved_by, len(self.launch)), ("waiting", None, n))
         self.act(new, "start", code=403)
-        self.act(new, "approve", self.boss)
+        # Who pressed Go back may approve it too, with the right to.
+        self.act(new, "approve")
         self.act(new, "start")
         self.assertEqual((new.status, len(self.launch)), ("running", n + 1))
-
-    def test_an_old_image_changed_while_it_is_approved(self):
-        job = self.make(self.devs[:1])
-        seen = U.revision(job)
-        self.old.checksum = "d" * 64
-        self.old.save()
-        self.as_(self.boss)
-        r = self.client.post(f"{URL}{job.pk}/approve/", {"revision": seen}, format="json")
-        self.assertEqual(r.status_code, 400)
 
     def test_without_approval(self):
         IntegrationSettings.objects.update(upgrades_solo_enabled=True)
@@ -159,9 +154,7 @@ class GoBack(_Old, _Base):
 
     def test_one_that_waits_has_not_gone_back(self):
         job = self.done("failed", devices=1)
-        self.old.source_url = "https://files.example/moved/one.bin"
-        self.old.save()
-        new = self.new(self.back(job))
+        new = self.new(self.back(job), go=False)
         self.assertEqual(job.devices.get().went_back_to, "")
         self.as_(self.maker)
         grant(self.maker, self.tenant, "upgradejob", ["view", "change", "delete", "run"])
@@ -175,9 +168,7 @@ class GoBack(_Old, _Base):
         job = self.done("failed", devices=1)
         job.devices.update(before={"snmp": True, "ports": []})
         Device.objects.filter(pk=self.devs[0].pk).update(software_version="2")
-        self.old.source_url = "https://files.example/moved/one.bin"
-        self.old.save()
-        new = self.new(self.back(job))
+        new = self.new(self.back(job), go=False)
         self.as_(self.maker)
         r = self.client.patch(f"{URL}{new.pk}/", {"description": "x"}, format="json")
         self.assertEqual(r.status_code, 200, r.content)
@@ -267,9 +258,7 @@ class Config(_Old, _Base):
     def test_changing_it_keeps_the_file(self):
         job = self.done(True)
         Device.objects.filter(pk=self.devs[0].pk).update(software_version="2")
-        self.old.source_url = "https://files.example/moved/one.bin"
-        self.old.save()
-        new = self.new(self.back(job, config=True))
+        new = self.new(self.back(job, config=True), go=False)
         self.as_(self.maker)
         r = self.client.patch(f"{URL}{new.pk}/", {"description": "x"}, format="json")
         self.assertEqual(r.status_code, 200, r.content)

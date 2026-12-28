@@ -106,18 +106,9 @@ def images_key(platform_id, version) -> str:
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
-def back_keys(job) -> dict:
-    """``{version: images_key}`` of the versions its devices came from, as far as
-    they have an image to go back to."""
-    versions = set(job.devices.order_by().values_list("from_version", flat=True).distinct())
-    return {v: images_key(job.platform_id, v) for v in sorted(versions - {"", job.version})
-            if images_of(job.platform_id, v)}
-
-
 def revision(job) -> str:
     """What somebody who approves has looked at. Another one: it was changed."""
-    back = json.dumps(back_keys(job), sort_keys=True)
-    seen = f"{job.updated_at.isoformat()} {images_key(job.platform_id, job.version)} {back}"
+    seen = f"{job.updated_at.isoformat()} {images_key(job.platform_id, job.version)}"
     return hashlib.sha256(seen.encode()).hexdigest()
 
 
@@ -647,7 +638,7 @@ def _step(job) -> list[tuple]:
             return starts
         if job.approved_until and not any(r.attempt for r in rows):
             # Counted again from its first device, once: one that waited long for
-            # its maintenance can still go back.
+            # its maintenance isn't stopped halfway.
             job.approved_until = approval_end(job.tenant, timezone.now())
             job.save(update_fields=["approved_until", "updated_at"])
         starts += _start_batch(job, go, not_now)
@@ -1005,12 +996,11 @@ def approve(job, user) -> None:
     job.approved_by, job.approved_at = user, timezone.now()
     job.approved_until = approval_end(job.tenant, max(job.approved_at, job.start_at or job.approved_at))
     job.approved_images = images_key(job.platform_id, job.version)
-    job.approved_back = back_keys(job)
     if job.status == job.Status.PAUSED:
         job.detail = "It is approved again. Continue to go on."
     else:
         job.status, job.detail = job.Status.READY, ""
-    job.save(update_fields=["approved_by", "approved_at", "approved_until", "approved_images", "approved_back",
+    job.save(update_fields=["approved_by", "approved_at", "approved_until", "approved_images",
                             "status", "detail",
                             "updated_at"])
     messages.tell(job, messages.APPROVED, actor=user)

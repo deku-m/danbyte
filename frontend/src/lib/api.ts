@@ -14972,8 +14972,6 @@ export interface UpgradeJobDetail extends UpgradeJob {
     all_no_config: number
     versions: string[]
     needs_approval: boolean
-    /** The approval of this upgrade has ended. */
-    approval_ended: boolean
     why_not: string
   }
 }

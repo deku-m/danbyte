@@ -329,13 +329,12 @@ job didn't say it, or measured another kind, such as MD5 where the image has SHA
 When a device isn't well after its upgrade, press **Go back**. The button is there once no device is busy and the upgrade is
 paused or over. You choose only the failed devices, or also the ones that succeeded.
 
-Danbyte makes a new upgrade to the version each device came from, and starts it right away. It doesn't wait for a
-maintenance, so think of your alerts. After it, the device is compared with how it was *before the first upgrade*.
+Danbyte makes a new upgrade to the version each device came from. It needs an approval of its own: open it, press **Approve** and
+then **Start**. If you may approve, you can do both yourself. With **Upgrades without approval** it starts right away. It doesn't
+wait for a maintenance, so think of your alerts. After it, the device is compared with how it was *before the first upgrade*.
 
 - The old version must be a [software image](software-images.md#images) too, with a checksum. **Can go back to** on the page
   says whether it is, so look at that before you start.
-- It needs no new approval: who approved the upgrade approved the way back with it. When the image of the old version was
-  changed or added after that, it must be approved first.
 - A device on which Danbyte still reads the old version is left out, unless a person typed that version: Danbyte never changes a typed one, so it can be from before the upgrade. Left out too is one that went back already, or one that a later upgrade had: go back
   from that one.
 - You can't delete the first upgrade while devices still go back from it.

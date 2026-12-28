@@ -8,11 +8,10 @@ from django.utils import timezone
 
 from integrations import upgrades as U
 from integrations.models import IntegrationSettings, UpgradeJob
-from integrations.tests_upgrade_back import _Old
 from integrations.tests_upgrades import URL, _Base
 
 
-class ApprovalEnds(_Old, _Base):
+class ApprovalEnds(_Base):
     def setUp(self):
         super().setUp()
         self.maker.email, self.boss.email = "maker@example.com", "boss@example.com"
@@ -108,19 +107,6 @@ class ApprovalEnds(_Old, _Base):
         self.act(job, "approve", self.boss)
         self.act(job, "start")
         self.assertEqual((job.status, len(self.launch)), ("running", n + 1))
-
-    def test_going_back_waits_for_an_approval(self):
-        job = self.go(self.devs[:1], check_devices=False)
-        self.end(job, "failed")
-        self.past(job)
-        offer = self.client.get(f"{URL}{job.pk}/").json()["go_back"]
-        self.assertEqual((offer["needs_approval"], offer["approval_ended"]), (True, True))
-        n = len(self.launch)
-        new = self.new(self.back(job))
-        self.assertEqual((new.status, len(self.launch)), ("waiting", n))
-        self.act(new, "approve", self.boss)
-        self.act(new, "start")
-        self.assertEqual(len(self.launch), n + 1)
 
     def test_without_approval_nothing_ends(self):
         job = self.approved()

@@ -509,10 +509,6 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
     #: What the images were then (``upgrades.images_key``): one changed later
     #: needs a new approval.
     approved_images = models.CharField(max_length=64, blank=True, default="", db_default="")
-    #: The same of the versions the devices came from: ``{version: key}``. Going
-    #: back to one of those needs no new approval (``upgrade_back``).
-    approved_back = models.JSONField(default=dict, blank=True, db_default=models.Value(
-        {}, models.JSONField()))
     #: The upgrade whose devices this one puts back on their old version.
     back_of = models.ForeignKey(
         "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="went_back"

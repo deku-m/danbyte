@@ -31,7 +31,6 @@ function open(over: Partial<UpgradeJobDetail["go_back"]> = {}) {
       all_no_config: 1,
       versions: ["17.6.8"],
       needs_approval: false,
-      approval_ended: false,
       why_not: "",
       ...over,
     },
@@ -86,10 +85,10 @@ it("offers only the version when no config was saved", async () => {
   expect(await go()).toEqual({ which: "failed", config: false })
 })
 
-it("says why it must be approved first", () => {
-  open({ needs_approval: true, approval_ended: true })
-  expect(screen.getByText(/approval of this upgrade has ended/)).toBeTruthy()
-  cleanup()
+it("says that it must be approved first", () => {
   open({ needs_approval: true })
-  expect(screen.getByText(/image of the old version was changed/)).toBeTruthy()
+  expect(screen.getByText(/Approve it there and press Start/)).toBeTruthy()
+  cleanup()
+  open()
+  expect(screen.getByText(/starts it right away/)).toBeTruthy()
 })

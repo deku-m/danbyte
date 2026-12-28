@@ -1,21 +1,17 @@
 """Put devices back on the version they came from (#395).
 
 It is an upgrade of its own, to the old version, with the same target and
-settings. It starts right away and doesn't wait for a maintenance: this is for
+settings. It doesn't wait for a maintenance: this is for
 when something is wrong now. The devices are measured against how they were
 before the first upgrade, not against how they are while it is wrong.
 
 The runner puts back the configuration too, from the file that it saved on the
 device before the first install. Danbyte only knows the name of that file.
 
-Who approved the first upgrade could see which versions its devices come from,
-and with that approved the way back too. But only to the images as they were: the
-new upgrade waits for an approval of its own when that approval has ended, or when the image of the old version
-was changed since, or wasn't there yet.
+Somebody has to approve it like any upgrade: another version is installed, and
+what the first approval was about may be long ago.
 """
 from __future__ import annotations
-
-from django.utils import timezone
 
 from . import upgrade_own, upgrades
 from .models import UpgradeDevice, UpgradeJob
@@ -107,16 +103,9 @@ def _sort(job, user, which, config=False) -> tuple[dict, list[dict]]:
     return groups, skipped
 
 
-def _approved(job, version) -> bool:
-    return upgrades.solo(job.tenant) or (
-        not upgrades.approval_ended(job)
-        and job.approved_back.get(version) == upgrades.images_key(job.platform_id, version))
-
-
 def offer(job, user) -> dict:
     """What the page needs for its button."""
-    out = {"failed": 0, "all": 0, "failed_no_config": 0, "all_no_config": 0, "versions": [], "needs_approval": False,
-           "approval_ended": upgrades.approval_ended(job), "why_not": ""}
+    out = {"failed": 0, "all": 0, "failed_no_config": 0, "all_no_config": 0, "versions": [], "needs_approval": not upgrades.solo(job.tenant), "why_not": ""}
     if job.status not in WHEN or not job.devices.filter(phase__in=("install", "after")).exists():
         return out
     if why := why_not(job, user):
@@ -127,8 +116,7 @@ def offer(job, user) -> dict:
     return {**out, "all": len(found), "failed": sum(r.status == "failed" for r in found),
             "all_no_config": len(without),
             "failed_no_config": sum(r.status == "failed" for r in without),
-            "versions": sorted(groups),
-            "needs_approval": any(not _approved(job, v) for v in groups)}
+            "versions": sorted(groups)}
 
 
 def go_back(job, user, which, config=True) -> tuple[list, list[dict]]:
@@ -137,9 +125,8 @@ def go_back(job, user, which, config=True) -> tuple[list, list[dict]]:
     from . import upgrade_tell as messages
 
     groups, skipped = _sort(job, user, which, config)
-    made = []
+    made, solo = [], upgrades.solo(job.tenant)
     for version, pairs in sorted(groups.items()):
-        ok = _approved(job, version)
         new = UpgradeJob.objects.create(
             tenant=job.tenant, name=f"Back to {version}: {job.name}"[:128],
             platform=job.platform, platform_name=job.platform_name, version=version,
@@ -149,7 +136,7 @@ def go_back(job, user, which, config=True) -> tuple[list, list[dict]]:
             max_failures=len(pairs), timeout_minutes=job.timeout_minutes,
             keep_pairs=job.keep_pairs, ready_runner=job.ready_runner,
             check_devices=job.check_devices, settle_minutes=job.settle_minutes,
-            created_by=user, changed_by=user, status=S.READY if ok else S.WAITING)
+            created_by=user, changed_by=user, status=S.READY if solo else S.WAITING)
         new.notify_channels.set(job.notify_channels.all())
         upgrades.lay_out(new, [device for _row, device in pairs])
         first = {row.device_id: row for row, _device in pairs}
@@ -159,11 +146,7 @@ def go_back(job, user, which, config=True) -> tuple[list, list[dict]]:
             row.own = upgrade_own.carry(first[row.device_id])
             row.restore_config = first[row.device_id].saved_config if config else ""
         UpgradeDevice.objects.bulk_update(rows, ["before", "own", "restore_config"])
-        if ok:
-            if not upgrades.solo(job.tenant):
-                new.approved_by, new.approved_at = job.approved_by, timezone.now()
-                new.approved_until = job.approved_until
-                new.approved_images = upgrades.images_key(job.platform_id, version)
+        if solo:
             upgrades.start(new, user)
         else:
             messages.tell(new, messages.ASK, actor=user)

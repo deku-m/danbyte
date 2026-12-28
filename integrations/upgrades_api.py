@@ -340,7 +340,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             data["in_window"] = data["maintenance"] is not None
         # Any change needs a new look.
         data.update(status=UpgradeJob.Status.WAITING, approved_by=None, approved_at=None,
-                    approved_until=None, approved_images="", approved_back={}, late_told=False,
+                    approved_until=None, approved_images="", late_told=False,
                     ready_by=None, ready_asked_at=None, ready_auto_at=None,
                     changed_by=self.context["request"].user)
         return devices
@@ -469,13 +469,12 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
     def get_back_versions(self, obj) -> list[dict]:
         """``{version, possible}`` of the versions its devices came from: whether
         there is a software image to go back to."""
-        have = upgrades.back_keys(obj)
-        return [{"version": v, "possible": v in have}
+        return [{"version": v, "possible": bool(upgrades.images_of(obj.platform_id, v))}
                 for v in sorted({r.from_version for r in self._rows(obj)[0]} - {"", obj.version})]
 
     def get_go_back(self, obj) -> dict:
         """``{failed, all, failed_no_config, all_no_config, versions, needs_approval,
-        approval_ended, why_not}``: how many devices the caller can put back now, the failed ones and
+        why_not}``: how many devices the caller can put back now, the failed ones and
         with those that succeeded, and how many of them have no saved configuration."""
         return upgrade_back.offer(obj, self.context["request"].user)
 
@@ -646,11 +645,10 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
                 "device": serializers.CharField(), "why": serializers.CharField()}, many=True)}))
     @action(detail=True, methods=["post"], url_path="go-back")
     def go_back(self, request, pk=None):
-        """Put devices back on the version they came from, in a new upgrade that
-        starts right away. ``which``: the ``failed`` ones, or ``all`` that got the
-        new version. ``config``: also have the configuration from before the upgrade
-        put back; a device without a saved one is skipped then. It waits for approval when the image of the old version was
-        changed after this one was approved, or when that approval has ended."""
+        """Put devices back on the version they came from, in a new upgrade
+        that waits for an approval of its own. Without the approval step it starts
+        right away. ``which``: the ``failed`` ones, or ``all`` that got the new version. ``config``: also have the configuration from before the upgrade
+        put back; a device without a saved one is skipped then."""
         which = request.data.get("which", "failed")
         if which not in ("failed", "all"):
             raise ValidationError({"which": "One of failed, all."})
