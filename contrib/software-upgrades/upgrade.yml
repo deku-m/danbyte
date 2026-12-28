@@ -8,6 +8,7 @@
     # Danbyte sends "upgrade", or "upgrade_copy" when it is only to copy the image before the maintenance.
     copy_only: "{{ upgrade_copy is defined }}"
     todo: "{{ upgrade_copy if upgrade_copy is defined else upgrade }}"
+    files: "{{ todo.config | default({}, true) }}"
   tasks:
     - name: Refuse what is missing or could be something else on a command line
       ansible.builtin.assert:
@@ -19,6 +20,8 @@
           - todo.image.checksum is match('^[0-9a-fA-F]+$(?!\n)')
           - todo.image.checksum_type in ['md5', 'sha512']
           - todo.image.source_url is match('^https?://[0-9A-Za-z._~:/%+-]+$(?!\n)')
+          - files.save_as | default('') is match('^[0-9A-Za-z._-]*$(?!\n)')
+          - files.restore | default('') is match('^[0-9A-Za-z._-]*$(?!\n)')
         fail_msg: >-
           Danbyte must send a device with a primary address, and an image with a file name, an MD5 or SHA-512
           checksum and a source URL.
@@ -50,6 +53,10 @@
     seen: "{{ there if copied is skipped else copied }}"
     said: "{{ seen.stdout | default([seen.msg | default('')], true) | first | string }}"
     measured: "{{ said | regex_findall('(?:^|[= ])([0-9a-fA-F]{32,128})(?![0-9a-fA-F])') | first | default('') }}"
+    # Files on the device: where its config goes before the install, and the one to put back when it
+    # goes back to its old version.
+    save_as: "{{ hostvars['localhost'].todo_now.config.save_as | default('') }}"
+    restore: "{{ hostvars['localhost'].todo_now.config.restore | default('') }}"
     system: "{{ hostvars['localhost'].upgrade_with }}"
     # Where the image goes on IOS XE: bootflash: on most routers.
     disk: "{{ hostvars['localhost'].upgrade_disk | default('flash:') }}"

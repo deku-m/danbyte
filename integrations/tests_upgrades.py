@@ -608,11 +608,25 @@ class Callback(_Base):
 
 
 class Approval(_Base):
-    def test_a_second_person(self):
+    def test_the_same_person(self):
+        job = self.make()
+        out = self.act(job, "approve")
+        self.assertEqual((out["status"], out["approved_by_name"]), ("ready", "maker"))
+        self.act(job, "start")
+        self.assertEqual(job.status, "running")
+
+    def test_only_with_the_right_to(self):
+        planner = self.user("planner")
+        grant(planner, self.tenant, "device", ["view", "change"])
+        grant(planner, self.tenant, "upgradejob", ["view", "add", "change", "run"])
+        job = self.make()
+        self.act(job, "approve", planner, code=403)
+        self.act(job, "start", planner, code=403)
+
+    def test_another_person(self):
         job = self.make()
         self.assertEqual(job.status, "waiting")
         self.act(job, "start", code=403)
-        self.act(job, "approve", code=403)
         out = self.act(job, "approve", self.boss)
         self.assertEqual((out["status"], out["needs_approval"]), ("ready", False))
         self.assertEqual(out["approved_by_name"], "boss")
@@ -626,8 +640,7 @@ class Approval(_Base):
         job.refresh_from_db()
         self.assertEqual((job.status, job.approved_by), ("waiting", None))
         self.assertEqual(set(job.devices.values_list("batch", flat=True)), {0, 1})
-        self.act(job, "approve", self.boss, code=403)  # changed it last
-        self.act(job, "approve", code=403)  # made it
+        self.act(job, "start", code=403)
 
     def test_changed_while_somebody_looked(self):
         job = self.make()
@@ -659,7 +672,6 @@ class Approval(_Base):
         self.assertEqual((job.status, self.rows(job)), ("paused", "sppppp"))
         self.assertIn("image was changed", job.detail)
         self.act(job, "start", code=403)
-        self.act(job, "approve", code=403)
         out = self.act(job, "approve", self.boss)
         self.assertEqual((out["status"], out["needs_approval"]), ("paused", False))
         self.act(job, "start")

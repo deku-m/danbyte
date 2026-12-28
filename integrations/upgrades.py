@@ -157,9 +157,11 @@ def stacked(devices) -> dict:
 
 
 def version_unsure(job, row) -> bool:
-    """Whether what Danbyte has as the version of a device that goes back can be
-    from before its upgrade, because Danbyte doesn't read that device."""
-    return bool(job.back_of_id) and not row.before.get("snmp")
+    """Whether a device that goes back has something to do even when Danbyte has
+    the old version for it: that can be from before its upgrade, because Danbyte
+    doesn't read that device, or its configuration wasn't put back yet."""
+    return bool(job.back_of_id) and (
+        not row.before.get("snmp") or bool(row.restore_config))
 
 
 def why_not_device(device, platform_id, version, images, busy, stack, unsure=False) -> str:
@@ -191,15 +193,17 @@ def why_not_device(device, platform_id, version, images, busy, stack, unsure=Fal
 
 def lay_out(job, devices) -> None:
     """The rows of a job that hasn't started: ``devices`` in order, in batches.
-    One that goes back keeps how a device was before the first upgrade."""
+    One that goes back keeps how a device was before the first upgrade, and which
+    configuration to put back."""
     from .models import UpgradeDevice
 
-    before = dict(job.devices.values_list("device_id", "before")) if job.back_of_id else {}
+    before = {r.device_id: r for r in job.devices.all()} if job.back_of_id else {}
     job.devices.all().delete()
     UpgradeDevice.objects.bulk_create([
         UpgradeDevice(job=job, device=d, device_name=d.name or str(d.pk), position=n,
                       batch=batch_of(job, n), from_version=d.software_version,
-                      before=before.get(d.pk) or {})
+                      before=before[d.pk].before if d.pk in before else {},
+                      restore_config=before[d.pk].restore_config if d.pk in before else "")
         for n, d in enumerate(devices)
     ])
 
@@ -211,7 +215,7 @@ def batch_of(job, n: int) -> int:
 
 
 def approved(job) -> bool:
-    """Whether a second person approved it, with the images as they are now."""
+    """Whether it was approved, with the images as they are now."""
     return (job.approved_at is not None
             and job.approved_images == images_key(job.platform_id, job.version))
 
@@ -222,15 +226,14 @@ def needs_approval(job) -> bool:
 
 
 def why_not_approve(job, user) -> str:
-    """Why ``user`` may not be the second person, or ""."""
+    """Why ``user`` may not approve it, or "". Who made it may, with the right to:
+    a tenant that wants two persons gives that right to others."""
     from auth_api import rbac
 
     if not needs_approval(job):
         return "This upgrade doesn't wait for approval."
     if not rbac.has_action(user, job.tenant, SLUG, "approve"):
         return "You need the right to approve software upgrades."
-    if user.pk in (job.created_by_id, job.changed_by_id):
-        return "You worked on this upgrade, so somebody else must approve it."
     if hidden_devices(job, user, "view"):
         return "It has devices that you can't see."
     return ""
@@ -254,7 +257,7 @@ def why_not_run(job, user) -> str:
     from auth_api import rbac
 
     if needs_approval(job):
-        return "Somebody else must approve this upgrade first."
+        return "This upgrade must be approved first."
     if not rbac.has_action(user, job.tenant, SLUG, "run"):
         return "You need the right to run software upgrades."
     if hidden_devices(job, user, "change"):
@@ -368,6 +371,8 @@ def _collect(job) -> None:
             continue
         row.status = "succeeded" if run is not None and run.status == "succeeded" else "failed"
         row.detail = run.detail if run is not None else "Its deploy run was deleted."
+        if row.status == "succeeded" and (why := progress.not_restored(row)):
+            row.status, row.detail = "failed", why
         ended = (run.finished_at if run is not None else None) or timezone.now()
         if row.status == "succeeded" and job.check_devices and row.device is not None:
             row.status, row.phase, row.installed_at = "running", "after", ended
@@ -507,9 +512,8 @@ def _why_stop(job) -> str:
         return f"{job.started_by.get_username()} may no longer run software upgrades."
     if not solo(job.tenant) and not approved(job):
         if job.approved_at is None:
-            return "Somebody else must approve this upgrade first."
-        return ("The software image was changed after the approval. Somebody else must approve "
-                "this upgrade again.")
+            return "This upgrade must be approved first."
+        return "The software image was changed after the approval. Approve this upgrade again."
     return why_not_target(job.target)
 
 
@@ -740,6 +744,9 @@ def _start_batch(job, rows) -> list[tuple]:
 
         image, _why = image_for(images, device.device_type)
         context = payload(job, device, image)
+        # Files on the device: the runner makes the first and puts back the second.
+        context["config"] = {"save_as": progress.config_file(row),
+                             "restore": row.restore_config}
         if found := _code(context):
             row.status, row.finished_at = "failed", now
             row.detail = (f"{found} has {{{{ or {{% in it, which Ansible would run as code. "

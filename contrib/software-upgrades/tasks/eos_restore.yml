@@ -1,0 +1,15 @@
+---
+# The config from before the upgrade, on the version that wrote it. What was changed since is lost.
+- name: Tell Danbyte that it puts the config back
+  ansible.builtin.debug:
+    msg: "danbyte-step: restore"
+
+- name: Replace the config
+  arista.eos.eos_command:
+    commands: "configure replace flash:{{ restore }}"
+
+# It is the config from before, so it may start from another image.
+- name: Start from this image, and save it
+  arista.eos.eos_config:
+    lines: "boot system flash:/{{ image.file_name }}"
+    save_when: always

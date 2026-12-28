@@ -481,7 +481,7 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
     )
-    #: Who changed it last: they don't approve it either.
+    #: Who changed it last: they hear how it goes too.
     changed_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
     )
@@ -584,6 +584,12 @@ class UpgradeDevice(TimestampedModel):
     #: ``{state, was, asked, looked, at, why}``. Never the configuration.
     backup = models.JSONField(default=dict, blank=True, db_default=models.Value(
         {}, models.JSONField()))
+    #: The file on the device in which the runner says it saved the configuration
+    #: from before the install (``upgrade_progress.config_file``).
+    saved_config = models.CharField(max_length=64, blank=True, default="", db_default="")
+    #: One that goes back: such a file of the first upgrade, that the runner puts
+    #: back once the old version runs.
+    restore_config = models.CharField(max_length=64, blank=True, default="", db_default="")
     probed_at = models.DateTimeField(null=True, blank=True)
     #: When the runner said it was done.
     installed_at = models.DateTimeField(null=True, blank=True)
@@ -891,7 +897,7 @@ class IntegrationSettings(SettingsRow):
     #: runner installs. Off until an admin turns it on, and re-checked before
     #: each device.
     upgrades_enabled = models.BooleanField(default=False, db_default=False)
-    #: An upgrade job may start without a second person who approves it.
+    #: An upgrade job may start without an approval.
     upgrades_solo_enabled = models.BooleanField(default=False, db_default=False)
 
     class Meta:

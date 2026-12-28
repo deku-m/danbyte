@@ -97,7 +97,7 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
         fields = ["id", "device", "device_name", "batch", "from_version", "current_version",
                   "status", "status_display", "phase", "phase_display", "detail", "findings",
                   "image_file", "image_checksum", "checksum_found", "checksum_ok", "steps",
-                  "copy_state", "copy_detail", "went_back_to",
+                  "copy_state", "copy_detail", "went_back_to", "saved_config", "restore_config",
                   "attempt",
                   "started_at", "finished_at"]
         read_only_fields = fields
@@ -422,8 +422,9 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
                 for v in sorted({r.from_version for r in self._rows(obj)[0]} - {"", obj.version})]
 
     def get_go_back(self, obj) -> dict:
-        """``{failed, all, needs_approval, why_not}``: how many devices the caller
-        can put back now, the failed ones and with those that succeeded."""
+        """``{failed, all, failed_no_config, all_no_config, versions, needs_approval,
+        why_not}``: how many devices the caller can put back now, the failed ones and
+        with those that succeeded, and how many of them have no saved configuration."""
         return upgrade_back.offer(obj, self.context["request"].user)
 
 
@@ -521,8 +522,7 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         responses=UpgradeJobDetailSerializer)
     @action(detail=True, methods=["post"])
     def approve(self, request, pk=None):
-        """Be the second person. Not for who made it or changed it last.
-        ``revision`` is the one of the upgrade that was looked at."""
+        """Approve it. ``revision`` is the one of the upgrade that was looked at."""
 
         def do(job):
             if request.data.get("revision") != upgrades.revision(job):
@@ -572,7 +572,8 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
 
     @extend_schema(
         request=inline_serializer("UpgradeGoBack", {
-            "which": serializers.ChoiceField(["failed", "all"], default="failed")}),
+            "which": serializers.ChoiceField(["failed", "all"], default="failed"),
+            "config": serializers.BooleanField(default=True)}),
         responses=inline_serializer("UpgradeWentBack", {
             "upgrades": inline_serializer("UpgradeBack", {
                 "id": serializers.UUIDField(), "name": serializers.CharField(),
@@ -583,16 +584,21 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     def go_back(self, request, pk=None):
         """Put devices back on the version they came from, in a new upgrade that
         starts right away. ``which``: the ``failed`` ones, or ``all`` that got the
-        new version. It waits for approval when the image of the old version was
+        new version. ``config``: also have the configuration from before the upgrade
+        put back; a device without a saved one is skipped then. It waits for approval when the image of the old version was
         changed after this one was approved."""
         which = request.data.get("which", "failed")
         if which not in ("failed", "all"):
             raise ValidationError({"which": "One of failed, all."})
+        config = request.data.get("config", True)
+        if not isinstance(config, bool):
+            raise ValidationError({"config": "True or false."})
         made, skipped = [], []
 
         def do(job):
             nonlocal made, skipped
-            made, skipped = upgrade_back.go_back(job, request.user, which)
+            made, skipped = upgrade_back.go_back(
+                job, request.user, which, config)
             if not made:
                 raise ValidationError({"detail": " ".join(
                     [f"{s['device']}: {s['why']}" for s in skipped[:10]])

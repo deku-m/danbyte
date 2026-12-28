@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from api.models import Device, SoftwareImage
+from integrations import upgrade_progress as P
 from integrations import upgrades as U
 from integrations.models import IntegrationSettings, UpgradeJob
 from integrations.tests_pipelines import grant
@@ -16,10 +17,10 @@ class _Old:
             tenant=self.tenant, platform=self.platform, version="1", file_name="one.bin",
             checksum="c" * 64, status="allowed")
 
-    def back(self, job, which="failed", user=None, code=201):
+    def back(self, job, which="failed", user=None, code=201, config=False):
         self.as_(user or self.maker)
         with self.captureOnCommitCallbacks(execute=True):
-            r = self.client.post(f"{URL}{job.pk}/go-back/", {"which": which}, format="json")
+            r = self.client.post(f"{URL}{job.pk}/go-back/", {"which": which, "config": config}, format="json")
         self.assertEqual(r.status_code, code, r.content)
         return r.json()
 
@@ -79,7 +80,6 @@ class GoBack(_Old, _Base):
         new = self.new(self.back(job))
         self.assertEqual((new.status, len(self.launch)), ("waiting", n))
         self.act(new, "start", code=403)
-        self.act(new, "approve", code=403)
         self.act(new, "approve", self.boss)
         self.act(new, "start")
         self.assertEqual((new.status, len(self.launch)), ("running", n + 1))
@@ -179,6 +179,89 @@ class GoBack(_Old, _Base):
         self.act(job, "retry")
         self.assertEqual(len(self.launch), n + 1)
         self.assertEqual(self.launch[n]["extra_vars"]["upgrade"]["version"], "2")
+
+
+class Config(_Old, _Base):
+    """The configuration from before the upgrade goes back with the version."""
+
+    def done(self, *says, state="failed", **kw):
+        job = self.go(self.devs[:len(says)], first_devices=0, max_failures=9,
+                      check_devices=False, batch_size=9, **kw)
+        for row, says_ in zip(job.devices.order_by("position"), says, strict=True):
+            self.printed[row.deploy_run.external_id] = (
+                f"danbyte-step: save {P.config_file(row) if says_ is True else says_}"
+                if says_ else "")
+        self.end(job, *[state] * len(says))
+        return job
+
+    def test_the_runner_gets_the_file(self):
+        job = self.done(True)
+        first = self.launch[0]["extra_vars"]["upgrade"]["config"]
+        row = job.devices.get()
+        self.assertEqual(first, {"save_as": row.saved_config, "restore": ""})
+        new = self.new(self.back(job, config=True))
+        sent = self.launch[-1]["extra_vars"]["upgrade"]
+        self.assertEqual((sent["version"], sent["config"]["restore"]), ("1", row.saved_config))
+        self.assertNotIn(sent["config"]["save_as"], ("", row.saved_config))
+        keys = [s["key"] for s in P.steps(new.devices.get(), True, back=True)]
+        self.assertIn("restore", keys)
+        self.printed[new.devices.get().deploy_run.external_id] = "danbyte-step: restore"
+        self.end(new)
+        self.assertEqual(new.status, "succeeded")
+
+    def test_a_runner_that_does_not_put_it_back(self):
+        new = self.new(self.back(self.done(True), config=True))
+        self.end(new)
+        row = new.devices.get()
+        self.assertEqual(row.status, "failed")
+        self.assertIn("didn't say that it put the configuration back", row.detail)
+        # The version is back already, and still there is something to do.
+        Device.objects.filter(pk=row.device_id).update(software_version="1")
+        n = len(self.launch)
+        self.act(new, "retry")
+        self.assertEqual(len(self.launch), n + 1)
+        self.assertTrue(self.launch[n]["extra_vars"]["upgrade"]["config"]["restore"])
+
+    def test_one_without_a_saved_one(self):
+        job = self.done(True, None)
+        offer = self.client.get(f"{URL}{job.pk}/").json()["go_back"]
+        self.assertEqual((offer["all"], offer["all_no_config"], offer["failed_no_config"]),
+                         (2, 1, 1))
+        out = self.back(job, config=True)
+        self.assertIn("wasn't saved", out["skipped"][0]["why"])
+        self.assertEqual(self.rows(self.new(out)), "r")
+        self.assertEqual(self.new(self.back(job)).devices.get().restore_config, "")
+
+    def test_with_the_config_unless_it_says_not(self):
+        job = self.done(True)
+        self.as_(self.maker)
+        bad = self.client.post(f"{URL}{job.pk}/go-back/", {"config": "no"}, format="json")
+        self.assertEqual(bad.status_code, 400)
+        r = self.client.post(f"{URL}{job.pk}/go-back/", {}, format="json")
+        self.assertTrue(self.new(r.json()).devices.get().restore_config)
+
+    def test_only_the_name_it_was_given(self):
+        """It goes into a command on the device later."""
+        job = self.done("startup-config", "x;reload", " ")
+        self.assertEqual(set(job.devices.values_list("saved_config", flat=True)), {""})
+
+    def test_a_retry_that_saves_nothing_keeps_the_first(self):
+        job = self.done(True)
+        name = job.devices.get().saved_config
+        self.act(job, "retry")
+        self.end(job, "failed")
+        self.assertEqual(job.devices.get().saved_config, name)
+
+    def test_changing_it_keeps_the_file(self):
+        job = self.done(True)
+        Device.objects.filter(pk=self.devs[0].pk).update(software_version="2")
+        self.old.source_url = "https://files.example/moved/one.bin"
+        self.old.save()
+        new = self.new(self.back(job, config=True))
+        self.as_(self.maker)
+        r = self.client.patch(f"{URL}{new.pk}/", {"description": "x"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(new.devices.get().restore_config, job.devices.get().saved_config)
 
 
 class WithChecks(_Old, _Seen):

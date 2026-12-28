@@ -101828,9 +101828,8 @@ paths:
   /api/upgrades/{id}/approve/:
     post:
       operationId: upgrades_approve_create
-      description: |-
-        Be the second person. Not for who made it or changed it last.
-        ``revision`` is the one of the upgrade that was looked at.
+      description: Approve it. ``revision`` is the one of the upgrade that was looked
+        at.
       parameters:
       - in: path
         name: id
@@ -101893,7 +101892,8 @@ paths:
       description: |-
         Put devices back on the version they came from, in a new upgrade that
         starts right away. ``which``: the ``failed`` ones, or ``all`` that got the
-        new version. It waits for approval when the image of the old version was
+        new version. ``config``: also have the configuration from before the upgrade
+        put back; a device without a saved one is skipped then. It waits for approval when the image of the old version was
         changed after this one was approved.
       parameters:
       - in: path
@@ -182325,6 +182325,9 @@ components:
           allOf:
           - $ref: '#/components/schemas/WhichEnum'
           default: failed
+        config:
+          type: boolean
+          default: true
     UpgradeJob:
       type: object
       description: |-
@@ -182695,8 +182698,9 @@ components:
           type: object
           additionalProperties: {}
           description: |-
-            ``{failed, all, needs_approval, why_not}``: how many devices the caller
-            can put back now, the failed ones and with those that succeeded.
+            ``{failed, all, failed_no_config, all_no_config, versions, needs_approval,
+            why_not}``: how many devices the caller can put back now, the failed ones and
+            with those that succeeded, and how many of them have no saved configuration.
           readOnly: true
       required:
       - approved_at

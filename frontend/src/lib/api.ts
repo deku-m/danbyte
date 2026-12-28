@@ -14812,6 +14812,10 @@ export interface UpgradeDevice {
   copy_detail: string
   /** Another upgrade started to put it back on this version since. */
   went_back_to: string
+  /** The file on the device with its config from before the upgrade, and the
+   * one that is put back because it goes back. */
+  saved_config: string
+  restore_config: string
   attempt: number
   started_at: string | null
   finished_at: string | null
@@ -14845,6 +14849,9 @@ export interface UpgradeJobDetail extends UpgradeJob {
   go_back: {
     failed: number
     all: number
+    /** How many of those have no saved config to put back. */
+    failed_no_config: number
+    all_no_config: number
     versions: string[]
     needs_approval: boolean
     why_not: string

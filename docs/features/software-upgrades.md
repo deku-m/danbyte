@@ -69,9 +69,11 @@ ticked. An upgrade has at most 500 devices.
 
 ## Approve and start {#approve}
 
-Somebody else than who made it, or changed it last, presses **Approve**. They must be allowed to see all its devices. A change
+Somebody with the right to *approve* software upgrades presses **Approve**. That can be who made it. They must be allowed to
+see all its devices. If two people must always look, give *approve* only to people who can't *add* or *change* upgrades. A change
 after that needs a new approval, and so does another file, checksum, address or device type on its software image. An upgrade
-that already started pauses then. To do without, turn on **Upgrades without approval** under **Settings → Integrations**.
+that already started pauses then. To do without the step, turn on **Upgrades without approval** under
+**Settings → Integrations**.
 
 Then press **Start**. Before each batch, Danbyte checks again that the integration, the target and the person who pressed
 Start are still allowed to do this, that the image isn't blocked, and that the device doesn't run the version already.
@@ -121,7 +123,8 @@ When there is no new backup within 15 minutes, nothing is installed on that devi
 Oxidized answered. **Retry failed** tries again.
 
 Oxidized must be turned on and have every device in the upgrade, or you can't save it. The backup stays in Oxidized: you find
-it on the device, under **Config → Config backup → History**. Danbyte doesn't put it back by itself.
+it on the device, under **Config → Config backup → History**. [Going back](#go-back) doesn't
+use it, but the copy that your job saves on the device itself.
 
 ## Messages {#messages}
 
@@ -186,14 +189,16 @@ The bar at the top says how many devices are done. For each device, **Progress**
 2. *Check before*, by Danbyte
 3. *Copy the image*. *Not needed* when the file was there already
 4. *Compare the checksum*
-5. *Install*
-6. *Restart*
-7. *Check after*, by Danbyte
+5. *Save the config on the device*, to [go back](#go-back) to
+6. *Install*
+7. *Restart*
+8. *Put the config back*, only when it goes back
+9. *Check after*, by Danbyte
 
 Press it for the steps with their times, the checksum, and the log of your job. The page looks again every five seconds. AWX is
 asked every minute, so its steps can be that much behind.
 
-Your job tells steps 3 to 6 itself, by [printing a line for each](#steps). The example playbooks do. Without those lines the
+Your job tells steps 3 to 8 itself, by [printing a line for each](#steps). The example playbooks do. Without those lines the
 upgrade works the same, and the steps say *Not reported*.
 
 ### The checksum {#checksum}
@@ -239,14 +244,25 @@ maintenance, so think of your alerts. After it, the device is compared with how 
 - The old version must be a [software image](software-images.md#images) too, with a checksum. **Can go back to** on the page
   says whether it is, so look at that before you start.
 - It needs no new approval: who approved the upgrade approved the way back with it. When the image of the old version was
-  changed or added after that, somebody else must approve first.
+  changed or added after that, it must be approved first.
 - A device on which Danbyte still reads the old version is left out. So is one that went back already, or that a later upgrade had: go back
   from that one.
 - You can't delete the first upgrade while devices still go back from it.
 
+### The config {#go-back-config}
+
+**Also put the config from before the upgrade back** is on. Your job saves the config in a file on the device just before the
+install. When the device goes back, it installs the old version first, and then replaces the config by that file. The version
+that reads the config is then the one that wrote it. Danbyte never sees the config, only the name of the file.
+
+- What was changed in the config after the upgrade is lost.
+- A device without a saved config is left out, for example when its job doesn't [say that it saved it](#steps). Turn the option
+  off to put only the version back.
+- When your job doesn't say that it put the config back, the device is *Failed*. **Retry failed** tries that again.
+
 !!! warning
-    The configuration isn't put back. An older version can refuse or drop settings that the newer one wrote. Take the
-    [backup](#backup) from before the upgrade if you need it, and try going back on a test device.
+    The config goes back once the device runs the old version and can be reached. If the old version drops the settings that
+    you sign in with, you need the console. Try going back on a test device first.
 
 ## What your job gets {#payload}
 
@@ -260,8 +276,12 @@ The usual [fields of a deploy](../reference/api/automation.md#deploy), with `eve
   "from_version": "17.9.4a", "version": "17.9.5",
   "image": {"id": "<id>", "file_name": "cat9k_iosxe.17.09.05.SPA.bin",
             "size_bytes": 1234567890, "checksum": "…", "checksum_type": "sha512",
-            "source_url": "https://files.example.com/cat9k.bin"}}}
+            "source_url": "https://files.example.com/cat9k.bin"},
+  "config": {"save_as": "danbyte-0123456789ab-1.cfg", "restore": ""}}}
 ```
+
+`config` has names of files on the device. Save the config as `save_as` before the install. When `restore` isn't empty, the
+device goes back: replace its config by that file once the old version runs. Do that too when it runs the old version already.
 
 When a version has several images, the device gets one for its own device type before one for every type, and then the one
 with the better status. In a playbook these are variables, such as `upgrade.image.file_name`. The host to work on is
@@ -270,7 +290,7 @@ with the better status. In a playbook these are variables, such as `upgrade.imag
 Danbyte sends nothing when a name or address in `upgrade` has `{{`, `{%` or `{#` in it: Ansible would run that as code. The other
 fields can have it, such as the description of a device, so don't use those with `ansible-playbook -e`. AWX doesn't run them.
 
-To only [copy the image ahead](#copy-ahead), `event` is `upgrade_copy` and the same fields are in `upgrade_copy`. There is no
+To only [copy the image ahead](#copy-ahead), `event` is `upgrade_copy` and the same fields are in `upgrade_copy`, without `config`. There is no
 `upgrade` then, so a job that doesn't know this can't install by mistake. It must copy the file, compare the checksum and
 stop. It is a success when the right file is on the device.
 
@@ -281,9 +301,14 @@ Print one line when a step begins. Whatever is around it doesn't matter, so `ans
 ```text
 danbyte-step: copy
 danbyte-step: checksum 0123456789abcdef0123456789abcdef
+danbyte-step: save
+danbyte-step: save danbyte-0123456789ab-1.cfg
 danbyte-step: install
 danbyte-step: restart
+danbyte-step: restore
 ```
+
+Print `save` again once the config is in the file, with the name that Danbyte sent. `restore` is for a device that goes back.
 
 Danbyte reads the output of the AWX job or the script. A webhook runner sends these lines in `log`, with
 [`"status": "running"`](automation-targets.md#reporting-the-outcome-from-a-webhook-runner). Report the checksum once, after
@@ -294,7 +319,7 @@ copying, and measure it on the file itself: don't repeat the one Danbyte sent.
 The folder [`contrib/software-upgrades`](https://github.com/danbyte-net/danbyte/tree/main/contrib/software-upgrades) of
 Danbyte has Ansible playbooks that work with this, for Cisco IOS XE and NX-OS, Arista EOS and Juniper Junos. They check the free
 space and the checksum, save the config, install, wait for the restart and look at the version. Its README says how to add
-them to AWX. They can also go back to an older version, as far as the device allows that.
+them to AWX. They can also go back to an older version with its config, as far as the device allows that.
 
 They are a start, not a product. Read the one for your devices and change it to how you work.
 

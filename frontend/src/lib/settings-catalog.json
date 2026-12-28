@@ -1971,7 +1971,7 @@
     {
       "key": "integrations.upgrades-solo",
       "label": "Upgrades without approval",
-      "description": "Let one person plan and start a software upgrade",
+      "description": "Start a software upgrade without approving it first",
       "page": "integrations",
       "keywords": ["upgrade", "approval", "second person", "four eyes"],
       "scopes": ["tenant"],

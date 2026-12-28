@@ -213,8 +213,8 @@ export const INTEGRATION_CARDS: IntegrationCard[] = [
   {
     key: "upgrades_solo_enabled",
     label: "Upgrades without approval",
-    info: "Off: somebody else than who made or last changed an upgrade must approve it before it can start. On: one person can do it all.",
-    description: "Let one person plan and start a software upgrade.",
+    info: "Off: an upgrade must be approved before it can start, by anyone who may approve upgrades, also who made it. On: it can start right away.",
+    description: "Start a software upgrade without approving it first.",
   },
   {
     key: "discovery_enabled",

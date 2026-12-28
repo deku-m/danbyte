@@ -1183,7 +1183,7 @@ Level: tenant. Who: administrators of the tenant.
 
 | Setting | What it does | Default |
 |---|---|---|
-| **On** | Let one person plan and start a software upgrade. Off, somebody else must approve it. | Off |
+| **On** | Start a software upgrade without approving it first. Off, somebody who may approve upgrades must do that, which can be who made it. | Off |
 
 More: [Software upgrades](../features/software-upgrades.md#approve).
 

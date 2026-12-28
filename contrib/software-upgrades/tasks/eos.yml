@@ -5,6 +5,11 @@
   arista.eos.eos_facts:
     gather_subset: [min]
 
+# After an earlier try that got the version back, but not the config.
+- name: Put only the config back
+  ansible.builtin.include_tasks: eos_restore.yml
+  when: runs == wanted and restore != ''
+
 - name: Stop here when it runs the version already
   ansible.builtin.meta: end_host
   when: runs == wanted
@@ -58,6 +63,21 @@
   ansible.builtin.meta: end_host
   when: copy_only
 
+- name: Save the config on the device, to go back to
+  when: save_as != ''
+  block:
+    - name: Tell Danbyte that it saves the config
+      ansible.builtin.debug:
+        msg: "danbyte-step: save"
+
+    - name: Copy it to a file
+      arista.eos.eos_command:
+        commands: "copy running-config flash:{{ save_as }}"
+
+    - name: Tell Danbyte where it is
+      ansible.builtin.debug:
+        msg: "danbyte-step: save {{ save_as }}"
+
 - name: Tell Danbyte that it installs
   ansible.builtin.debug:
     msg: "danbyte-step: install"
@@ -86,3 +106,7 @@
   ansible.builtin.assert:
     that: runs == wanted
     fail_msg: "It runs {{ ansible_net_version }}, not {{ version }}."
+
+- name: Put the config back
+  ansible.builtin.include_tasks: eos_restore.yml
+  when: restore != ''

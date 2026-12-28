@@ -9,6 +9,11 @@
   juniper.device.facts:
   register: before
 
+# After an earlier try that got the version back, but not the config.
+- name: Put only the config back
+  ansible.builtin.include_tasks: junos_restore.yml
+  when: before.facts.version == version and restore != ''
+
 - name: Stop here when it runs the version already
   ansible.builtin.meta: end_host
   when: before.facts.version == version
@@ -46,6 +51,25 @@
         that: fetched.stat.checksum == image.checksum | lower
         fail_msg: "The checksum of {{ image.file_name }} is wrong: {{ fetched.stat.checksum }}."
 
+    - name: Tell Danbyte that it saves the config
+      ansible.builtin.debug:
+        msg: "danbyte-step: save"
+      when: save_as != ''
+
+    # Not in /var/tmp: installing cleans that up. The config is kept there compressed.
+    - name: Save the config on the device, to go back to
+      juniper.device.rpc:
+        rpcs: file-copy
+        kwargs:
+          source: /config/juniper.conf.gz
+          destination: "/config/{{ save_as }}.gz"
+      when: save_as != ''
+
+    - name: Tell Danbyte where it is
+      ansible.builtin.debug:
+        msg: "danbyte-step: save {{ save_as }}"
+      when: save_as != ''
+
     - name: Tell Danbyte that it installs
       ansible.builtin.debug:
         msg: "danbyte-step: install"
@@ -78,3 +102,7 @@
   ansible.builtin.assert:
     that: after.facts.version == version
     fail_msg: "It runs {{ after.facts.version }}, not {{ version }}."
+
+- name: Put the config back
+  ansible.builtin.include_tasks: junos_restore.yml
+  when: restore != ''

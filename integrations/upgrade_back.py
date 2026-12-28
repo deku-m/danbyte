@@ -5,6 +5,9 @@ settings. It starts right away and doesn't wait for a maintenance: this is for
 when something is wrong now. The devices are measured against how they were
 before the first upgrade, not against how they are while it is wrong.
 
+The runner puts back the configuration too, from the file that it saved on the
+device before the first install. Danbyte only knows the name of that file.
+
 Who approved the first upgrade could see which versions its devices come from,
 and with that approved the way back too. But only to the images as they were: the
 new upgrade waits for an approval of its own when the image of the old version
@@ -53,7 +56,7 @@ def _rows(job, which) -> list:
                 .exclude(from_version__in=("", job.version)).order_by("batch", "position"))
 
 
-def _sort(job, user, which) -> tuple[dict, list[dict]]:
+def _sort(job, user, which, config=False) -> tuple[dict, list[dict]]:
     """``({old version: [(row, device)]}, [{device, why}])``."""
     from api.models import Device
     from auth_api import rbac
@@ -91,6 +94,9 @@ def _sort(job, user, which) -> tuple[dict, list[dict]]:
                 images[version] = upgrades.images_of(job.platform_id, version)
             why = upgrades.why_not_device(
                 device, job.platform_id, version, images[version], busy, stack, unsure)
+            if not why and config and not row.saved_config:
+                why = ("Its configuration from before the upgrade wasn't saved on it. It can "
+                       "only go back without.")
         if why:
             skipped.append({"device": row.device_name, "why": why})
         else:
@@ -105,24 +111,27 @@ def _approved(job, version) -> bool:
 
 def offer(job, user) -> dict:
     """What the page needs for its button."""
-    out = {"failed": 0, "all": 0, "versions": [], "needs_approval": False, "why_not": ""}
+    out = {"failed": 0, "all": 0, "failed_no_config": 0, "all_no_config": 0, "versions": [], "needs_approval": False, "why_not": ""}
     if job.status not in WHEN or not job.devices.filter(phase__in=("install", "after")).exists():
         return out
     if why := why_not(job, user):
         return {**out, "why_not": why}
     groups, _skipped = _sort(job, user, "all")
     found = [row for rows in groups.values() for row, _device in rows]
+    without = [r for r in found if not r.saved_config]
     return {**out, "all": len(found), "failed": sum(r.status == "failed" for r in found),
+            "all_no_config": len(without),
+            "failed_no_config": sum(r.status == "failed" for r in without),
             "versions": sorted(groups),
             "needs_approval": any(not _approved(job, v) for v in groups)}
 
 
-def go_back(job, user, which) -> tuple[list, list[dict]]:
+def go_back(job, user, which, config=True) -> tuple[list, list[dict]]:
     """The new upgrades, one for each old version, and the devices that can't go.
-    With ``job`` locked."""
+    ``config``: with the configuration from before. With ``job`` locked."""
     from . import upgrade_tell as messages
 
-    groups, skipped = _sort(job, user, which)
+    groups, skipped = _sort(job, user, which, config)
     made = []
     for version, pairs in sorted(groups.items()):
         ok = _approved(job, version)
@@ -137,11 +146,12 @@ def go_back(job, user, which) -> tuple[list, list[dict]]:
             created_by=user, changed_by=user, status=S.READY if ok else S.WAITING)
         new.notify_channels.set(job.notify_channels.all())
         upgrades.lay_out(new, [device for _row, device in pairs])
-        before = {row.device_id: row.before for row, _device in pairs}
+        first = {row.device_id: row for row, _device in pairs}
         rows = list(new.devices.all())
         for row in rows:
-            row.before = before[row.device_id]
-        UpgradeDevice.objects.bulk_update(rows, ["before"])
+            row.before = first[row.device_id].before
+            row.restore_config = first[row.device_id].saved_config if config else ""
+        UpgradeDevice.objects.bulk_update(rows, ["before", "restore_config"])
         if ok:
             if not upgrades.solo(job.tenant):
                 new.approved_by, new.approved_at = job.approved_by, timezone.now()

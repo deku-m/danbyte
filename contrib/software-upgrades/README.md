@@ -19,8 +19,13 @@ own way of working, and try it on a test device first.
 2. Stop when the device already runs the version, or has too little space.
 3. Have the device fetch the image from its **Source URL**, unless it is there already. For Junos the runner fetches it.
 4. Compare the checksum. A wrong one stops here, before anything is installed.
-5. Save the config, install, and restart.
-6. Wait until the device is back and reports the new version.
+5. Save the config in a file on the device, with the name Danbyte sends. When that fails, nothing is installed.
+6. Save the config, install, and restart.
+7. Wait until the device is back and reports the new version.
+8. Only when it goes back to its old version: replace the config by the file from step 5 of the first upgrade, with the
+   device's own command for that. What was changed after the upgrade is lost. NX-OS can do this from 7.0(3)I5(1).
+
+The file from step 5 has the whole config, with its secrets, and stays on the device. Remove old ones yourself.
 
 When Danbyte sends `upgrade_copy` in place of `upgrade`, they stop after step 4: the image is copied before the maintenance.
 Not for Junos, where the image goes to the device with the install.

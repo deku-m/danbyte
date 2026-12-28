@@ -4,14 +4,17 @@ The runner says so in what it prints, one line per step::
 
     danbyte-step: copy
     danbyte-step: checksum 0123456789abcdef0123456789abcdef
+    danbyte-step: save danbyte-0123456789ab-1.cfg
     danbyte-step: install
     danbyte-step: restart
+    danbyte-step: restore
 
 The text around it doesn't matter, so an Ansible ``debug`` will do. It gets here
 as the output of the AWX job (``upgrades.poll_awx``), the log of a script run, or
 the lines a webhook runner reports. The checksum is the one it measured on the
 file: Danbyte compares it with the software image, and fails a device with
-another one. A runner that says nothing still works, there is only less to see.
+another one. ``save`` with a name: the configuration is in that file on the device, and
+``restore``: it is being put back from there. A runner that says nothing still works, there is only less to see.
 """
 from __future__ import annotations
 
@@ -20,14 +23,16 @@ import re
 from django.utils import timezone
 
 #: What a runner can report, in order.
-RUNNER = ("copy", "checksum", "install", "restart")
+RUNNER = ("copy", "checksum", "save", "install", "restart", "restore")
 LABELS = {
     "backup": "Back up the config",
     "before": "Check before",
     "copy": "Copy the image",
     "checksum": "Compare the checksum",
+    "save": "Save the config on the device",
     "install": "Install",
     "restart": "Restart",
+    "restore": "Put the config back",
     "after": "Check after",
 }
 #: While it is busy with it.
@@ -36,13 +41,22 @@ DOING = {
     "before": "Checking before",
     "copy": "Copying the image",
     "checksum": "Comparing the checksum",
+    "save": "Saving the config on the device",
     "install": "Installing",
     "restart": "Restarting",
+    "restore": "Putting the config back",
     "after": "Checking after",
 }
 
 _LINE = re.compile(
-    r"danbyte-step: (copy|checksum|install|restart)\b(?:[ \t]+([0-9a-fA-F]{32,128})\b)?")
+    r"danbyte-step: (copy|checksum|save|install|restart|restore)\b(?:[ \t]+([0-9A-Za-z._-]+))?")
+_CHECKSUM = re.compile(r"[0-9a-fA-F]{32,128}")
+
+
+def config_file(row) -> str:
+    """The name for the file on the device with the configuration from before
+    this try. A new one each time: a retry doesn't overwrite the first."""
+    return f"danbyte-{row.pk.hex[:12]}-{row.attempt}.cfg"
 
 
 def text_of(run) -> str:
@@ -56,11 +70,17 @@ def read(row, text) -> bool:
     """Take over what ``text`` says into the row. True if that is new; the
     caller saves."""
     new, found = False, ""
-    for key, checksum in _LINE.findall(text):
+    for key, value in _LINE.findall(text):
+        # Only the file it was asked to make: the name goes into a command later.
+        if key == "save" and value not in ("", config_file(row)):
+            continue
+        if key == "save" and value and value != row.saved_config:
+            row.saved_config = value
+            new = True
         if key not in row.steps:
             row.steps[key] = timezone.now().isoformat()
             new = True
-        found = checksum.lower() if key == "checksum" and checksum else found
+        found = value.lower() if key == "checksum" and _CHECKSUM.fullmatch(value) else found
     if found and found != row.checksum_found:
         row.checksum_found = found
         new = True
@@ -69,8 +89,8 @@ def read(row, text) -> bool:
 
 def checksum_in(text) -> str:
     """The last checksum the runner says it measured, or ""."""
-    return next((c.lower() for key, c in reversed(_LINE.findall(text))
-                 if key == "checksum" and c), "")
+    return next((value.lower() for key, value in reversed(_LINE.findall(text))
+                 if key == "checksum" and _CHECKSUM.fullmatch(value)), "")
 
 
 def checksum_ok(row) -> bool | None:
@@ -79,6 +99,14 @@ def checksum_ok(row) -> bool | None:
     if not row.checksum_found or len(row.checksum_found) != len(row.image_checksum):
         return None
     return row.checksum_found == row.image_checksum
+
+
+def not_restored(row) -> str:
+    """Why a device that went back isn't as it was, as far as its runner says."""
+    if not row.restore_config or "restore" in row.steps:
+        return ""
+    return ("The old version is installed, but the runner didn't say that it put the "
+            "configuration back.")
 
 
 def wrong_file(row) -> str:
@@ -111,10 +139,12 @@ def steps(row, checked: bool, backup: bool = False, back: bool = False) -> list[
     if checked and not (back and row.before and phase != "before"):
         add("before", "done" if phase != "before" else end if backed else "waiting",
             row.started_at if backed else None)
-    said = [i for i, key in enumerate(RUNNER) if key in row.steps]
+    # Only one that goes back has a configuration to put back.
+    runner = [key for key in RUNNER if key != "restore" or row.restore_config]
+    said = [i for i, key in enumerate(runner) if key in row.steps]
     # Without a word from the runner, all there is to say is that it installs.
-    last = said[-1] if said else RUNNER.index("install")
-    for i, key in enumerate(RUNNER):
+    last = said[-1] if said else runner.index("install")
+    for i, key in enumerate(runner):
         at = row.steps.get(key)
         if phase == "before":
             state = "waiting"

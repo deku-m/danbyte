@@ -1,0 +1,15 @@
+---
+# The config from before the upgrade, on the version that wrote it. What was changed since is lost.
+- name: Tell Danbyte that it puts the config back
+  ansible.builtin.debug:
+    msg: "danbyte-step: restore"
+
+- name: Replace the config
+  cisco.ios.ios_command:
+    commands: "configure replace {{ disk }}{{ restore }} force"
+  register: replaced
+  failed_when: replaced is unreachable or 'Rollback Done' not in replaced.stdout | default([''], true) | first | string
+
+- name: Save it
+  cisco.ios.ios_config:
+    save_when: always

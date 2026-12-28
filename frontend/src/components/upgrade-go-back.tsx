@@ -19,9 +19,15 @@ export function UpgradeGoBack({ job: j }: { job: UpgradeJobDetail }) {
   const { failed, all, versions, needs_approval: waits } = j.go_back
   const [open, setOpen] = useState(false)
   const [every, setEvery] = useState(false)
+  const [config, setConfig] = useState(true)
   const nav = useNavigate()
   const qc = useQueryClient()
   const which = every || !failed ? "all" : "failed"
+  const count = which === "all" ? all : failed
+  // Their runner didn't save the config on them before the upgrade.
+  const without =
+    which === "all" ? j.go_back.all_no_config : j.go_back.failed_no_config
+  const canConfig = without < count
 
   const go = useMutation({
     mutationFn: () =>
@@ -30,7 +36,7 @@ export function UpgradeGoBack({ job: j }: { job: UpgradeJobDetail }) {
         skipped: { device: string; why: string }[]
       }>(`/api/upgrades/${j.id}/go-back/`, {
         method: "POST",
-        body: JSON.stringify({ which }),
+        body: JSON.stringify({ which, config: config && canConfig }),
       }),
     onSuccess: (r) => {
       setOpen(false)
@@ -62,6 +68,7 @@ export function UpgradeGoBack({ job: j }: { job: UpgradeJobDetail }) {
         variant="outline"
         onClick={() => {
           setEvery(false)
+          setConfig(true)
           setOpen(true)
         }}
       >
@@ -70,12 +77,12 @@ export function UpgradeGoBack({ job: j }: { job: UpgradeJobDetail }) {
       <ConfirmDialog
         open={open}
         onOpenChange={setOpen}
-        title={`Put ${plural(which === "all" ? all : failed)} back on ${versions.join(" or ")}?`}
+        title={`Put ${plural(count)} back on ${versions.join(" or ")}?`}
         description={`Danbyte makes a new upgrade to the old version${
           waits
-            ? ". Somebody else must approve it first, because the image of the old version was changed or added after this upgrade was approved."
+            ? ". It must be approved first, because the image of the old version was changed or added after this upgrade was approved."
             : " and starts it right away, also outside a maintenance."
-        } The devices restart. Their configuration isn't put back.`}
+        } The devices restart.`}
         confirmLabel="Go back"
         pendingLabel="Starting…"
         pending={go.isPending}
@@ -89,6 +96,23 @@ export function UpgradeGoBack({ job: j }: { job: UpgradeJobDetail }) {
             onChange={setEvery}
           />
         )}
+        <FormCheckbox
+          label="Also put the config from before the upgrade back"
+          hint={
+            !canConfig
+              ? "Not possible: it wasn't saved on the device before the upgrade."
+              : config
+                ? `Changes made to the config since then are lost.${
+                    without
+                      ? ` ${plural(without)} without a saved config won't go back.`
+                      : ""
+                  }`
+                : "The old version can refuse settings that the newer one wrote."
+          }
+          checked={config && canConfig}
+          onChange={setConfig}
+          disabled={!canConfig}
+        />
       </ConfirmDialog>
     </>
   )

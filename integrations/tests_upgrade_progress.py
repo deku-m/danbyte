@@ -31,25 +31,25 @@ class Steps(SimpleTestCase):
 
     def test_in_order(self):
         self.assertEqual(self.states(said("copy")), (
-            "done busy waiting waiting waiting waiting", "Copying the image"))
+            "done busy waiting waiting waiting waiting waiting", "Copying the image"))
         self.assertEqual(self.states(said("copy", f"checksum {GOOD}", "install")), (
-            "done done done busy waiting waiting", "Installing"))
+            "done done done unknown busy waiting waiting", "Installing"))
 
     def test_file_was_there(self):
         self.assertEqual(self.states(said(f"checksum {GOOD}", "install", "restart"))[0],
-                         "done skipped done done busy waiting")
+                         "done skipped done unknown done busy waiting")
 
     def test_a_silent_runner(self):
         self.assertEqual(self.states("PLAY [all]")[0],
-                         "done unknown unknown busy waiting waiting")
+                         "done unknown unknown unknown busy waiting waiting")
         self.assertEqual(self.states("", phase="after")[0],
-                         "done unknown unknown done unknown busy")
+                         "done unknown unknown unknown done unknown busy")
 
     def test_failed_where_it_was(self):
         self.assertEqual(self.states(said("copy"), status="failed")[0],
-                         "done failed waiting waiting waiting waiting")
+                         "done failed waiting waiting waiting waiting waiting")
         self.assertEqual(self.states(said("copy", f"checksum {WRONG}"), status="failed")[0],
-                         "done done failed waiting waiting waiting")
+                         "done done failed waiting waiting waiting waiting")
 
     def test_nothing_before_it_starts(self):
         self.assertEqual(P.steps(UpgradeDevice(status="pending"), True), [])
@@ -76,8 +76,8 @@ class Awx(_Base):
         self.end(job)
         row = self.row(job)
         self.assertEqual((job.status, row["checksum_ok"]), ("succeeded", True))
-        self.assertEqual([s["state"] for s in row["steps"]], ["done"] * 4)
-        self.assertTrue(all(s["at"] for s in row["steps"]))
+        self.assertEqual([s["state"] for s in row["steps"]], ["done", "done", "unknown", "done", "done"])
+        self.assertTrue(all(s["at"] for s in row["steps"] if s["state"] == "done"))
 
     def test_the_wrong_file_fails_whatever_the_job_says(self):
         job = self.go(self.devs[:2])
