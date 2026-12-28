@@ -27,10 +27,18 @@ export type IntegrationSettings = {
   catalyst_enabled: boolean
   upgrades_enabled: boolean
   upgrades_solo_enabled: boolean
+  /** How many days the approval of a software upgrade counts; 0: no end. */
+  upgrades_approval_days: number
 }
 
+/** What is a switch, so everything but the numbers. */
+export type IntegrationSwitch = Exclude<
+  keyof IntegrationSettings,
+  "upgrades_approval_days"
+>
+
 export interface IntegrationCard {
-  key: keyof IntegrationSettings
+  key: IntegrationSwitch
   label: string
   info: string
   description: string
@@ -61,7 +69,7 @@ export interface ConnectionState {
 }
 
 export function getIntegrationConnections() {
-  return api<Partial<Record<keyof IntegrationSettings, ConnectionState>>>(
+  return api<Partial<Record<IntegrationSwitch, ConnectionState>>>(
     "/api/integrations/settings/connections/"
   )
 }

@@ -13,6 +13,7 @@ import { useDiscoveryStatus } from "@/components/discovery/status"
 import { Loading } from "@/components/loading"
 import { PreviewBadge } from "@/components/preview-badge"
 import { QueryError } from "@/components/query-error"
+import { ApprovalDays } from "@/components/settings/approval-days"
 import { CardDocs } from "@/components/settings/card-docs"
 import { ChatModelCard } from "@/components/settings/chat-model-card"
 import {
@@ -166,6 +167,17 @@ function IntegrationTable({ assistant }: { assistant: boolean }) {
             <p className="text-xs whitespace-normal text-muted-foreground">
               {card.description}
             </p>
+            {card.key === "upgrades_solo_enabled" &&
+              settings.upgrades_enabled &&
+              !settings.upgrades_solo_enabled && (
+                <ApprovalDays
+                  days={settings.upgrades_approval_days}
+                  onSave={(days) =>
+                    save.mutate({ upgrades_approval_days: days })
+                  }
+                  busy={save.isPending}
+                />
+              )}
           </div>
         </div>
       ),

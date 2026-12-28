@@ -18,7 +18,10 @@ import type {
   SiteAccessRequest,
   SiteAccessSee,
 } from "@/lib/api"
-import type { IntegrationSettings } from "@/components/settings/integration-catalog"
+import type {
+  IntegrationSettings,
+  IntegrationSwitch,
+} from "@/components/settings/integration-catalog"
 import {
   NO_DIRECTORY,
   directoryRequest,
@@ -207,7 +210,7 @@ export function integrationsPatch(
   if (!current) return null
   const patch: Partial<IntegrationSettings> = {}
   for (const [k, v] of Object.entries(draft.integrations)) {
-    const key = k as keyof IntegrationSettings
+    const key = k as IntegrationSwitch
     if (typeof v === "boolean" && v !== current[key]) patch[key] = v
   }
   return Object.keys(patch).length ? patch : null

@@ -128,6 +128,17 @@ that already started pauses then. To do without the step, turn on **Upgrades wit
 Then press **Start**. Before each batch, Danbyte checks again that the integration, the target and the person who pressed
 Start are still allowed to do this, that the image isn't blocked, and that the device doesn't run the version already.
 
+### How long an approval counts {#approval-end}
+
+An approval counts for 30 days. To change that, fill in **An approval counts for** at **Upgrades without approval** under
+**Settings → Integrations**, up to 365 days. With `0` it has no end. A change is for the approvals that come after it.
+
+The days begin at the approval, or at **Start at** when that is later. They begin once more when the first device starts, so an
+upgrade that waited long for its maintenance isn't stopped halfway. The page of the upgrade shows **Approved until**.
+
+After that, somebody must approve it again before a person starts it, continues it or retries a device, and whoever can approve
+gets one [message](#messages). An upgrade that is *Scheduled* or *Running* goes on.
+
 ## Schedule it {#schedule}
 
 Fill in **Start at** and have the upgrade approved. Then press **Schedule**: it becomes *Scheduled*, and starts by itself

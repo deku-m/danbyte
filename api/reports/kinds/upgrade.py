@@ -127,6 +127,7 @@ def _upgrade(job: dict, at) -> tuple[str, int]:
         ("Description", job["description"]),
         ("Made", who(job["created_by_name"], job["created_at"])),
         ("Approved", who(job["approved_by_name"], job["approved_at"])),
+        ("Approved until", at(job["approved_until"]) if job["approved_until"] else ""),
         ("Started", who(job["started_by_name"], job["started_at"])),
         ("Finished", at(job["finished_at"])),
         ("Maintenance", window["name"] if window else ""),

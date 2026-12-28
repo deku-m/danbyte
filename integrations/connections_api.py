@@ -67,11 +67,18 @@ class IntegrationSettingsSerializer(serializers.ModelSerializer):
     switch in the UI that saved nothing and reported success. Reading
     ``toggles.KEYS`` makes that impossible: the switch exists exactly when the
     integration does. ``integrations.tests_toggles`` holds the two together.
+    What isn't a switch is in ``NUMBERS``.
     """
+
+    NUMBERS = ("upgrades_approval_days",)
+
+    upgrades_approval_days = serializers.IntegerField(
+        min_value=0, max_value=365, required=False,
+        help_text="How many days the approval of a software upgrade counts. 0: without an end.")
 
     class Meta:
         model = IntegrationSettings
-        fields = sorted(TOGGLE_KEYS.values())
+        fields = [*sorted(TOGGLE_KEYS.values()), "upgrades_approval_days"]
 
 
 @api_view(["GET"])

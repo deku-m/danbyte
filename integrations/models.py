@@ -503,6 +503,9 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
     )
     approved_at = models.DateTimeField(null=True, blank=True)
+    #: From then on a person needs a new approval to start it, to go on with it
+    #: or to go back. Null: it has no end.
+    approved_until = models.DateTimeField(null=True, blank=True)
     #: What the images were then (``upgrades.images_key``): one changed later
     #: needs a new approval.
     approved_images = models.CharField(max_length=64, blank=True, default="", db_default="")
@@ -961,6 +964,8 @@ class IntegrationSettings(SettingsRow):
     upgrades_enabled = models.BooleanField(default=False, db_default=False)
     #: An upgrade job may start without an approval.
     upgrades_solo_enabled = models.BooleanField(default=False, db_default=False)
+    #: How many days an approval of an upgrade job counts. 0: without an end.
+    upgrades_approval_days = models.PositiveSmallIntegerField(default=30, db_default=30)
 
     class Meta:
         verbose_name_plural = "integration settings"

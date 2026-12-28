@@ -61,6 +61,7 @@ POLL_LIMIT = 200
 #: One that couldn't start within this after its start time, because Danbyte was
 #: down, doesn't start by itself anymore: people may be at work by then.
 TOO_LATE = timedelta(hours=1)
+APPROVAL_ENDED = "The approval has ended. Approve this upgrade again."
 
 
 # ── what may be upgraded ─────────────────────────────────────────────────────
@@ -233,9 +234,24 @@ def approved(job) -> bool:
             and job.approved_images == images_key(job.platform_id, job.version))
 
 
+def approval_end(tenant, since) -> datetime | None:
+    """Until when an approval counts that is given for ``since``."""
+    from .models import IntegrationSettings
+
+    days = (IntegrationSettings.objects.filter(tenant=tenant)
+            .values_list("upgrades_approval_days", flat=True).first())
+    return since + timedelta(days=days) if days else None
+
+
+def approval_ended(job) -> bool:
+    """Whether its approval is too old for what a person starts now. What was
+    scheduled or runs already goes on."""
+    return job.approved_until is not None and job.approved_until <= timezone.now()
+
+
 def needs_approval(job) -> bool:
     return (job.status in (*job.EDITABLE, job.Status.PAUSED)
-            and not solo(job.tenant) and not approved(job))
+            and not solo(job.tenant) and (not approved(job) or approval_ended(job)))
 
 
 def why_not_approve(job, user) -> str:
@@ -268,7 +284,7 @@ def hidden_devices(job, user, action) -> int:
 def why_not_run(job, user) -> str:
     """Why ``user`` may not start this job or go on with it, or ""."""
     if needs_approval(job):
-        return "This upgrade must be approved first."
+        return APPROVAL_ENDED if approval_ended(job) else "This upgrade must be approved first."
     return why_not_use(job, user)
 
 
@@ -364,7 +380,11 @@ def _set(job, status, detail="", *, final=False, by=None) -> None:
             job.Status.PAUSED, job.Status.SUCCEEDED, job.Status.FAILED):
         messages.tell(job, status, job.detail)
         if status == job.Status.PAUSED and needs_approval(job):
-            messages.tell(job, messages.ASK, "The software image was changed after the approval.")
+            if approval_ended(job):
+                job.approved_images = ""  # asked now, see _end_approvals
+                job.save(update_fields=["approved_images"])
+            messages.tell(job, messages.ASK, APPROVAL_ENDED if approval_ended(job) else
+                          "The software image was changed after the approval.")
 
 
 def _collect(job) -> None:
@@ -625,6 +645,11 @@ def _step(job) -> list[tuple]:
         # What they wait for is in another upgrade: the next tick looks again.
         if not go:
             return starts
+        if job.approved_until and not any(r.attempt for r in rows):
+            # Counted again from its first device, once: one that waited long for
+            # its maintenance can still go back.
+            job.approved_until = approval_end(job.tenant, timezone.now())
+            job.save(update_fields=["approved_until", "updated_at"])
         starts += _start_batch(job, go, not_now)
 
 
@@ -978,13 +1003,14 @@ def on_runs_final(deploy_run_ids) -> None:
 
 def approve(job, user) -> None:
     job.approved_by, job.approved_at = user, timezone.now()
+    job.approved_until = approval_end(job.tenant, max(job.approved_at, job.start_at or job.approved_at))
     job.approved_images = images_key(job.platform_id, job.version)
     job.approved_back = back_keys(job)
     if job.status == job.Status.PAUSED:
         job.detail = "It is approved again. Continue to go on."
     else:
-        job.status = job.Status.READY
-    job.save(update_fields=["approved_by", "approved_at", "approved_images", "approved_back",
+        job.status, job.detail = job.Status.READY, ""
+    job.save(update_fields=["approved_by", "approved_at", "approved_until", "approved_images", "approved_back",
                             "status", "detail",
                             "updated_at"])
     messages.tell(job, messages.APPROVED, actor=user)
@@ -1029,6 +1055,11 @@ def retry(job, user) -> int:
         row.findings, row.went_back_to = [], ""
         row.save(update_fields=["batch", "status", "went_back_to", "phase", "findings", "detail", "finished_at",
                                 "updated_at"])
+    if failed and approval_ended(job) and not solo(job.tenant):
+        # A failed upgrade can't be approved, a paused one can.
+        job.finished_at = None
+        _set(job, job.Status.PAUSED, APPROVAL_ENDED)
+        return len(failed)
     job.status = job.Status.PAUSED
     start(job, user)
     return len(failed)
@@ -1173,6 +1204,28 @@ def _late(now) -> None:
             messages.tell(job, messages.LATE)
 
 
+def _end_approvals(now) -> None:
+    """Ask once for a new approval of the ones that nobody started, or went on
+    with, before theirs ended. Without ``approved_images`` it was asked."""
+    from .models import UpgradeJob
+
+    S = UpgradeJob.Status
+    for pk in UpgradeJob.objects.filter(
+            status__in=(S.READY, S.PAUSED), approved_until__lte=now).exclude(
+            approved_images="").values_list("pk", flat=True):
+        with transaction.atomic():
+            job = _locked(pk)
+            if (job is None or job.status not in (S.READY, S.PAUSED) or solo(job.tenant)
+                    or not approval_ended(job) or not job.approved_images):
+                continue
+            job.approved_images = ""
+            if job.status == S.READY:
+                job.status = S.WAITING
+            job.detail = APPROVAL_ENDED
+            job.save(update_fields=["approved_images", "status", "detail", "updated_at"])
+            messages.tell(job, messages.ASK, APPROVAL_ENDED)
+
+
 def tick(now=None) -> None:
     """Every minute: results from AWX, dispatches that never left the queue, and
     every job that may go on."""
@@ -1189,6 +1242,7 @@ def tick(now=None) -> None:
     ).values_list("pk", flat=True):
         finalise(pk, "failed", "It was never sent to the runner. Is a worker running?")
     _late(now)
+    _end_approvals(now)
     due = UpgradeJob.objects.filter(
         Q(status__in=UpgradeJob.ACTIVE) | Q(devices__status="running")
         | Q(devices__copy_state="running") | Q(devices__ready_state__in=ready.BUSY))

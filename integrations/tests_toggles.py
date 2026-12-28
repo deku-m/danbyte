@@ -28,7 +28,8 @@ class RegistryShapeTests(APITestCase):
         """The one that bit us: a key in the registry with no serializer field
         is a switch in the UI that saves nothing."""
         self.assertEqual(
-            set(KEYS.values()), set(IntegrationSettingsSerializer.Meta.fields)
+            set(KEYS.values()) | set(IntegrationSettingsSerializer.NUMBERS),
+            set(IntegrationSettingsSerializer.Meta.fields)
         )
 
     def test_an_umbrella_key_names_real_members(self):
@@ -75,4 +76,5 @@ class ToggleApiTests(APITestCase):
     def test_a_toggle_starts_off(self):
         r = self.client.get(self.URL)
         self.assertEqual(r.status_code, 200)
-        self.assertFalse(any(r.data.values()))
+        self.assertFalse(any(v for k, v in r.data.items()
+                             if k not in IntegrationSettingsSerializer.NUMBERS))

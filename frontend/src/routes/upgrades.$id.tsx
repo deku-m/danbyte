@@ -130,6 +130,8 @@ function note(j: UpgradeJobDetail, at: (iso: string | null) => string): string {
   if (j.waits_for && isPlanned(j))
     return `It starts at ${at(j.start_at)}${j.maintenance ? `, with the maintenance ${j.maintenance.name}` : ""}.`
   if (j.waits_for) return j.waits_for
+  if (j.approval_ended)
+    return `The approval ended on ${at(j.approved_until)}. ${j.why_not_approve || "Approve it again to go on."}`
   if (j.detail) return j.detail
   if (j.status !== "waiting" && j.status !== "ready") return ""
   if (j.needs_approval)
@@ -399,6 +401,14 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
       label: "Approved",
       value: <Who name={j.approved_by_name} at={j.approved_at} />,
     },
+    ...(j.approved_until
+      ? [
+          {
+            label: "Approved until",
+            value: <Who name={null} at={j.approved_until} />,
+          },
+        ]
+      : []),
     {
       label: "Started",
       value: <Who name={j.started_by_name} at={j.started_at} />,

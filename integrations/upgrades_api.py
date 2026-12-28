@@ -204,11 +204,11 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             "copy_ahead", "backup_config",
             "keep_pairs", "ready_days", "ready_runner", "device_ids", "first_devices", "pause_after_first", "batch_size",
             "max_failures", "timeout_minutes", "check_devices", "settle_minutes", "status", "status_display", "detail",
-            "waits_for", "counts", "created_by_name", "approved_by_name", "approved_at",
+            "waits_for", "counts", "created_by_name", "approved_by_name", "approved_at", "approved_until",
             "started_by_name", "started_at", "finished_at", "permissions",
             "created_at", "updated_at",
         ]
-        read_only_fields = ["id", "in_window", "status", "detail", "approved_at",
+        read_only_fields = ["id", "in_window", "status", "detail", "approved_at", "approved_until",
                             "started_at", "finished_at", "created_at", "updated_at"]
 
     @staticmethod
@@ -340,7 +340,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             data["in_window"] = data["maintenance"] is not None
         # Any change needs a new look.
         data.update(status=UpgradeJob.Status.WAITING, approved_by=None, approved_at=None,
-                    approved_images="", approved_back={}, late_told=False,
+                    approved_until=None, approved_images="", approved_back={}, late_told=False,
                     ready_by=None, ready_asked_at=None, ready_auto_at=None,
                     changed_by=self.context["request"].user)
         return devices
@@ -383,6 +383,7 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
     #: What ``approve`` wants back: that this is what was looked at.
     revision = serializers.SerializerMethodField()
     needs_approval = serializers.SerializerMethodField()
+    approval_ended = serializers.SerializerMethodField()
     why_not_approve = serializers.SerializerMethodField()
     why_not_run = serializers.SerializerMethodField()
     #: Why the caller can't have the devices checked for readiness now.
@@ -394,7 +395,7 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
 
     class Meta(UpgradeJobSerializer.Meta):
         fields = [*UpgradeJobSerializer.Meta.fields, "devices", "hidden_devices",
-                  "images", "revision", "needs_approval", "why_not_approve", "why_not_run",
+                  "images", "revision", "needs_approval", "approval_ended", "why_not_approve", "why_not_run",
                   "why_not_ready",
                   "back_of", "went_back", "back_versions", "go_back"]
 
@@ -444,6 +445,10 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
     def get_needs_approval(self, obj) -> bool:
         return upgrades.needs_approval(obj)
 
+    def get_approval_ended(self, obj) -> bool:
+        """Whether it needs an approval because the one it had has ended."""
+        return upgrades.needs_approval(obj) and upgrades.approval_ended(obj)
+
     def get_why_not_approve(self, obj) -> str:
         return upgrades.why_not_approve(obj, self.context["request"].user)
 
@@ -470,7 +475,7 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
 
     def get_go_back(self, obj) -> dict:
         """``{failed, all, failed_no_config, all_no_config, versions, needs_approval,
-        why_not}``: how many devices the caller can put back now, the failed ones and
+        approval_ended, why_not}``: how many devices the caller can put back now, the failed ones and
         with those that succeeded, and how many of them have no saved configuration."""
         return upgrade_back.offer(obj, self.context["request"].user)
 
@@ -645,7 +650,7 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
         starts right away. ``which``: the ``failed`` ones, or ``all`` that got the
         new version. ``config``: also have the configuration from before the upgrade
         put back; a device without a saved one is skipped then. It waits for approval when the image of the old version was
-        changed after this one was approved."""
+        changed after this one was approved, or when that approval has ended."""
         which = request.data.get("which", "failed")
         if which not in ("failed", "all"):
             raise ValidationError({"which": "One of failed, all."})

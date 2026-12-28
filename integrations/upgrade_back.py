@@ -10,7 +10,7 @@ device before the first install. Danbyte only knows the name of that file.
 
 Who approved the first upgrade could see which versions its devices come from,
 and with that approved the way back too. But only to the images as they were: the
-new upgrade waits for an approval of its own when the image of the old version
+new upgrade waits for an approval of its own when that approval has ended, or when the image of the old version
 was changed since, or wasn't there yet.
 """
 from __future__ import annotations
@@ -108,13 +108,15 @@ def _sort(job, user, which, config=False) -> tuple[dict, list[dict]]:
 
 
 def _approved(job, version) -> bool:
-    return (upgrades.solo(job.tenant) or job.approved_back.get(version)
-            == upgrades.images_key(job.platform_id, version))
+    return upgrades.solo(job.tenant) or (
+        not upgrades.approval_ended(job)
+        and job.approved_back.get(version) == upgrades.images_key(job.platform_id, version))
 
 
 def offer(job, user) -> dict:
     """What the page needs for its button."""
-    out = {"failed": 0, "all": 0, "failed_no_config": 0, "all_no_config": 0, "versions": [], "needs_approval": False, "why_not": ""}
+    out = {"failed": 0, "all": 0, "failed_no_config": 0, "all_no_config": 0, "versions": [], "needs_approval": False,
+           "approval_ended": upgrades.approval_ended(job), "why_not": ""}
     if job.status not in WHEN or not job.devices.filter(phase__in=("install", "after")).exists():
         return out
     if why := why_not(job, user):
@@ -160,6 +162,7 @@ def go_back(job, user, which, config=True) -> tuple[list, list[dict]]:
         if ok:
             if not upgrades.solo(job.tenant):
                 new.approved_by, new.approved_at = job.approved_by, timezone.now()
+                new.approved_until = job.approved_until
                 new.approved_images = upgrades.images_key(job.platform_id, version)
             upgrades.start(new, user)
         else:

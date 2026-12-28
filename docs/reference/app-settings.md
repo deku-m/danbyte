@@ -1184,6 +1184,7 @@ Level: tenant. Who: administrators of the tenant.
 | Setting | What it does | Default |
 |---|---|---|
 | **On** | Start a software upgrade without approving it first. Off, somebody who may approve upgrades must do that, which can be who made it. | Off |
+| **An approval counts for** | How many days an approval counts, 0 to 365. After that, an upgrade must be approved again before somebody starts it or goes on with it. `0`: no end. Shown while software upgrades are on and this switch is off. | 30 |
 
 More: [Software upgrades](../features/software-upgrades.md#approve).
 

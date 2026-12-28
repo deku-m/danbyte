@@ -205,6 +205,7 @@ describe("integrationsPatch", () => {
     catalyst_enabled: false,
     upgrades_enabled: false,
     upgrades_solo_enabled: false,
+    upgrades_approval_days: 30,
   }
   it("sends only the switches that changed", () => {
     const d = {

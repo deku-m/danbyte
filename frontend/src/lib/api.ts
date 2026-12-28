@@ -14844,6 +14844,8 @@ export interface UpgradeJob {
   created_by_name: string | null
   approved_by_name: string | null
   approved_at: string | null
+  /** From then on it needs a new approval; null: the approval has no end. */
+  approved_until: string | null
   started_by_name: string | null
   started_at: string | null
   finished_at: string | null
@@ -14948,6 +14950,8 @@ export interface UpgradeJobDetail extends UpgradeJob {
   /** Goes back with an approval: that this is what was looked at. */
   revision: string
   needs_approval: boolean
+  /** It needs one because the approval it had has ended. */
+  approval_ended: boolean
   /** Why the caller can't approve or run it; "" when they can. */
   why_not_approve: string
   why_not_run: string
@@ -14968,6 +14972,8 @@ export interface UpgradeJobDetail extends UpgradeJob {
     all_no_config: number
     versions: string[]
     needs_approval: boolean
+    /** The approval of this upgrade has ended. */
+    approval_ended: boolean
     why_not: string
   }
 }

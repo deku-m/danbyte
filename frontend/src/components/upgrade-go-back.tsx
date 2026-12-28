@@ -16,7 +16,13 @@ const plural = (n: number) => (n === 1 ? "1 device" : `${n} devices`)
 /** Puts devices back on the version they came from, in a new upgrade that
  * starts right away. */
 export function UpgradeGoBack({ job: j }: { job: UpgradeJobDetail }) {
-  const { failed, all, versions, needs_approval: waits } = j.go_back
+  const {
+    failed,
+    all,
+    versions,
+    needs_approval: waits,
+    approval_ended: ended,
+  } = j.go_back
   const [open, setOpen] = useState(false)
   const [every, setEvery] = useState(false)
   const [config, setConfig] = useState(true)
@@ -80,7 +86,11 @@ export function UpgradeGoBack({ job: j }: { job: UpgradeJobDetail }) {
         title={`Put ${plural(count)} back on ${versions.join(" or ")}?`}
         description={`Danbyte makes a new upgrade to the old version${
           waits
-            ? ". It must be approved first, because the image of the old version was changed or added after this upgrade was approved."
+            ? `. It must be approved first, because ${
+                ended
+                  ? "the approval of this upgrade has ended"
+                  : "the image of the old version was changed or added after this upgrade was approved"
+              }.`
             : " and starts it right away, also outside a maintenance."
         } The devices restart.`}
         confirmLabel="Go back"
