@@ -36,6 +36,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from . import upgrade_backup as backup
 from . import upgrade_checks as checks
 from . import upgrade_progress as progress
 from . import upgrade_tell as messages
@@ -492,8 +493,15 @@ def _step(job) -> list[tuple]:
         return starts
     while True:
         rows = list(job.devices.select_related("device__tenant"))
-        read = [r for r in rows if r.status == "running" and r.phase == "before"
-                and checks.gathered(r)]
+        read = []
+        for row in rows:
+            if row.status != "running" or row.phase != "before":
+                continue
+            settled = not job.backup_config or backup.settled(row)
+            if not settled:
+                backup.look_again(job, row)
+            elif not job.check_devices or checks.gathered(row):
+                read.append(row)
         if read:
             if not _may_go(job):
                 _put_back(job)
@@ -651,16 +659,21 @@ def _start_batch(job, rows) -> list[tuple]:
             why = why_not_device(device, job.platform_id, job.version, images, busy, stack)
             if not why and looked:
                 row.device = device
-                row.before, why = checks.snapshot(row)
+                if job.backup_config:
+                    why = backup.why_not(row)
+                if not why and job.check_devices:
+                    row.before, why = checks.snapshot(row)
         if why:
             row.status, row.detail, row.finished_at = "failed", why, now
             row.save()
             continue
-        if job.check_devices and not looked:
+        if (job.check_devices or job.backup_config) and not looked:
             row.status, row.phase, row.detail, row.snmp = "running", "before", "", None
             row.before, row.findings = {}, []
             row.steps, row.checksum_found = {}, ""
-            _ask(job, row)
+            row.backup = backup.begin(job, row) if job.backup_config else {}
+            if job.check_devices:
+                _ask(job, row)
             row.save()
             continue
         from api.software_target import image_for

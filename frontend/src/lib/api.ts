@@ -14732,6 +14732,8 @@ export interface UpgradeJob {
   settle_minutes: number
   /** The images are copied while it waits for its maintenance. */
   copy_ahead: boolean
+  /** Oxidized makes a new backup of each device before its install. */
+  backup_config: boolean
   /** These hear what the people of the upgrade hear. */
   notify_channels: { id: string; name: string }[]
   status: UpgradeJobStatus
@@ -14765,7 +14767,7 @@ export interface UpgradeFinding {
 
 /** One step of a device in an upgrade, as far as its runner tells. */
 export interface UpgradeDeviceStep {
-  key: "before" | "copy" | "checksum" | "install" | "restart" | "after"
+  key: "backup" | "before" | "copy" | "checksum" | "install" | "restart" | "after"
   label: string
   /** `skipped`: the file was there already. `unknown`: the runner didn't say. */
   state: "done" | "busy" | "failed" | "waiting" | "skipped" | "unknown"
@@ -14851,6 +14853,7 @@ export interface UpgradeJobWritePayload {
   check_devices: boolean
   settle_minutes: number
   copy_ahead?: boolean
+  backup_config?: boolean
   notify_channel_ids?: string[]
 }
 

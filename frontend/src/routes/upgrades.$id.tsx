@@ -240,6 +240,10 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
     { label: "Stops after", value: `${plural(j.max_failures)} failed` },
     { label: "Time per device", value: `${j.timeout_minutes} minutes` },
     {
+      label: "Config backup",
+      value: j.backup_config ? "By Oxidized, before the install" : "None",
+    },
+    {
       label: "Checks",
       value: j.check_devices ? (
         <span className="whitespace-normal">

@@ -22,6 +22,7 @@ from django.utils import timezone
 #: What a runner can report, in order.
 RUNNER = ("copy", "checksum", "install", "restart")
 LABELS = {
+    "backup": "Back up the config",
     "before": "Check before",
     "copy": "Copy the image",
     "checksum": "Compare the checksum",
@@ -31,6 +32,7 @@ LABELS = {
 }
 #: While it is busy with it.
 DOING = {
+    "backup": "Backing up the config",
     "before": "Checking before",
     "copy": "Copying the image",
     "checksum": "Comparing the checksum",
@@ -86,9 +88,10 @@ def wrong_file(row) -> str:
             "the software image.")
 
 
-def steps(row, checked: bool) -> list[dict]:
+def steps(row, checked: bool, backup: bool = False) -> list[dict]:
     """``{key, label, state, at}`` per step, for a page. ``checked``: Danbyte
-    looks at the devices before and after. The states: ``done``, ``busy``,
+    looks at the devices before and after. ``backup``: it has their configuration
+    backed up first. The states: ``done``, ``busy``,
     ``failed``, ``waiting``, ``skipped`` (the file was there already) and
     ``unknown`` (the runner didn't say)."""
     S = row.Status
@@ -101,8 +104,12 @@ def steps(row, checked: bool) -> list[dict]:
         out.append({"key": key, "label": (DOING if state == "busy" else LABELS)[key],
                     "state": state, "at": at})
 
+    backed = not backup or row.backup.get("state") == "done"
+    if backup:
+        add("backup", "done" if backed else end, row.backup.get("at") or row.started_at)
     if checked:
-        add("before", end if phase == "before" else "done", row.started_at)
+        add("before", "done" if phase != "before" else end if backed else "waiting",
+            row.started_at if backed else None)
     said = [i for i, key in enumerate(RUNNER) if key in row.steps]
     # Without a word from the runner, all there is to say is that it installs.
     last = said[-1] if said else RUNNER.index("install")
@@ -134,4 +141,6 @@ def doing(row) -> str:
     if row.phase == "install":
         said = [key for key in RUNNER if key in row.steps]
         return DOING[said[-1] if said else "install"]
+    if row.phase == "before" and row.backup and row.backup.get("state") != "done":
+        return DOING["backup"]
     return DOING.get(row.phase, "")

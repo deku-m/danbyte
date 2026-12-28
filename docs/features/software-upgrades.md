@@ -57,6 +57,7 @@ There are [example playbooks](#playbooks) to start from.
 | **Devices at the same time after that** | The next batch starts when all of the one before are done |
 | **Stop after failed devices** | No more devices start once so many failed |
 | **Minutes per device** | Without a result by then, the device counts as failed |
+| **Back up the config before the install** | See [Back up the config](#backup). Only with Oxidized |
 | **Check each device before and after** | See [below](#checks) |
 | **Minutes to be as it was** | How long a device may take for that, once your job is done |
 | **Channels** | Hear of it too, see [Messages](#messages) |
@@ -91,6 +92,17 @@ the image goes to the device with the install, so there is nothing to copy ahead
 
 !!! note
     Copying uses the network and the device outside the maintenance. The devices need room for the image.
+
+## Back up the config {#backup}
+
+With **Back up the config before the install**, Danbyte asks [Oxidized](oxidized.md) for a new backup of each device when its
+turn comes, and waits until it is there. That often adds a minute or two per batch. Then it looks at the device and has your job install.
+
+When there is no new backup within 15 minutes, nothing is installed on that device and it counts as failed. The page says what
+Oxidized answered. **Retry failed** tries again.
+
+Oxidized must be turned on and have every device in the upgrade, or you can't save it. The backup stays in Oxidized: you find
+it on the device, under **Config → Config backup → History**. Danbyte doesn't put it back by itself.
 
 ## Messages {#messages}
 
@@ -150,17 +162,18 @@ After a failed check, **Retry failed** checks again without installing again, un
 
 The bar at the top says how many devices are done. For each device, **Progress** shows the step it is at:
 
-1. *Check before*, by Danbyte
-2. *Copy the image*. *Not needed* when the file was there already
-3. *Compare the checksum*
-4. *Install*
-5. *Restart*
-6. *Check after*, by Danbyte
+1. *Back up the config*, by Oxidized, if you chose that
+2. *Check before*, by Danbyte
+3. *Copy the image*. *Not needed* when the file was there already
+4. *Compare the checksum*
+5. *Install*
+6. *Restart*
+7. *Check after*, by Danbyte
 
 Press it for the steps with their times, the checksum, and the log of your job. The page looks again every five seconds. AWX is
 asked every minute, so its steps can be that much behind.
 
-Your job tells steps 2 to 5 itself, by [printing a line for each](#steps). The example playbooks do. Without those lines the
+Your job tells steps 3 to 6 itself, by [printing a line for each](#steps). The example playbooks do. Without those lines the
 upgrade works the same, and the steps say *Not reported*.
 
 ### The checksum {#checksum}

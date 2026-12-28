@@ -23,6 +23,9 @@ The text is shown as text. HTML in a banner is never run.
 Danbyte uses `/nodes.json`, `/node/fetch/<group>/<name>`, `/node/version.json`, `/node/version/view` and
 `PUT /node/next/<group>/<name>.json`, through the outbound guard and without redirects.
 
+A [software upgrade](../features/software-upgrades.md#backup) can ask for a new backup first (`oxidized/fresh.py`). It only
+reads the time and the status of the last backup from the list of nodes, never the text.
+
 ### Links decide who reads what {#links}
 
 The link says which configuration a device shows. So whoever can move a link can read another device's configuration.

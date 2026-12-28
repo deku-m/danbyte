@@ -13,6 +13,7 @@ import type {
   UpgradeJobDetail,
   UpgradeJobWritePayload,
 } from "@/lib/api"
+import { api } from "@/lib/api"
 import { apiAll } from "@/lib/api-all"
 import { useSaveObject } from "@/lib/save-object"
 import { useMe } from "@/lib/use-me"
@@ -77,6 +78,7 @@ export function UpgradeForm({
   const [check, setCheck] = useState(job?.check_devices ?? true)
   const [settle, setSettle] = useState(String(job?.settle_minutes ?? 15))
 
+  const [backup, setBackup] = useState(job?.backup_config ?? false)
   const [copyAhead, setCopyAhead] = useState(job?.copy_ahead ?? false)
   const [channels, setChannels] = useState<string[]>(
     job?.notify_channels.map((c) => c.id) ?? []
@@ -115,6 +117,12 @@ export function UpgradeForm({
     enabled: seesChannels,
   })
 
+  const integrations = useQuery({
+    queryKey: ["integrations-enabled"],
+    queryFn: () => api<Record<string, boolean>>("/api/integrations/enabled/"),
+    staleTime: 60_000,
+  })
+
   // One row per version: an image per device type is one choice here.
   const versions = new Map<string, SoftwareImage>()
   for (const i of images.data?.results ?? [])
@@ -141,6 +149,7 @@ export function UpgradeForm({
         timeout_minutes: Number(timeout),
         check_devices: check,
         settle_minutes: Number(settle),
+        backup_config: backup,
         copy_ahead: copyAhead && !!maintenanceId,
         // Left as they are by somebody who can't see them.
         ...(seesChannels ? { notify_channel_ids: channels } : {}),
@@ -331,6 +340,19 @@ export function UpgradeForm({
               info="Without a result by then, the device counts as failed. The job in AWX is not stopped."
               error={fieldErrors.timeout_minutes}
             />
+            {(integrations.data?.oxidized || backup) && (
+              <FormCheckbox
+                label="Back up the config before the install"
+                checked={backup}
+                onChange={setBackup}
+                hint="By Oxidized. Without a new backup nothing is installed"
+              />
+            )}
+            {fieldErrors.backup_config && (
+              <p className="text-xs text-destructive">
+                {fieldErrors.backup_config}
+              </p>
+            )}
             <FormCheckbox
               label="Check each device before and after"
               checked={check}

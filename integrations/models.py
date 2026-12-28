@@ -455,6 +455,8 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
     in_window = models.BooleanField(default=False)
     #: Have the images copied while the job waits for its maintenance.
     copy_ahead = models.BooleanField(default=False, db_default=False)
+    #: Have Oxidized make a new backup of each device before its install.
+    backup_config = models.BooleanField(default=False, db_default=False)
     #: These hear what the people hear, see ``integrations.upgrade_tell``.
     notify_channels = models.ManyToManyField(
         "monitoring.NotificationChannel", blank=True, related_name="upgrade_jobs"
@@ -554,6 +556,10 @@ class UpgradeDevice(TimestampedModel):
     snmp = models.BooleanField(null=True, blank=True)
     #: The routing neighbours that were up at the last look: ``{at, bgp, ospf}``.
     routing = models.JSONField(default=dict, blank=True, db_default=models.Value(
+        {}, models.JSONField()))
+    #: The backup of its configuration before the install (``upgrade_backup``):
+    #: ``{state, was, asked, looked, at, why}``. Never the configuration.
+    backup = models.JSONField(default=dict, blank=True, db_default=models.Value(
         {}, models.JSONField()))
     probed_at = models.DateTimeField(null=True, blank=True)
     #: When the runner said it was done.

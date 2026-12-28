@@ -34,7 +34,7 @@ from auth_api import rbac
 from auth_api.people_scope import PersonName
 from monitoring.models import MaintenanceEvent, MaintenanceEventKind, NotificationChannel
 
-from . import upgrade_progress, upgrade_tell, upgrades
+from . import upgrade_backup, upgrade_progress, upgrade_tell, upgrades
 from .models import AutomationTarget, UpgradeDevice, UpgradeJob
 from .toggles import IntegrationToggleMixin
 
@@ -107,7 +107,8 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
 
     def get_steps(self, obj) -> list[dict]:
         """``{key, label, state, at}`` of each step."""
-        return upgrade_progress.steps(obj, self.context.get("checked", True))
+        return upgrade_progress.steps(
+            obj, self.context.get("checked", True), self.context.get("backup", False))
 
     def get_checksum_ok(self, obj) -> bool | None:
         return upgrade_progress.checksum_ok(obj)
@@ -158,7 +159,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             "id", "name", "description", "platform", "platform_id", "version",
             "target", "target_id", "maintenance", "maintenance_id", "in_window",
             "notify_channels", "notify_channel_ids",
-            "copy_ahead", "device_ids", "first_devices", "pause_after_first", "batch_size",
+            "copy_ahead", "backup_config", "device_ids", "first_devices", "pause_after_first", "batch_size",
             "max_failures", "timeout_minutes", "check_devices", "settle_minutes", "status", "status_display", "detail",
             "waits_for", "counts", "created_by_name", "approved_by_name", "approved_at",
             "started_by_name", "started_at", "finished_at", "permissions",
@@ -269,6 +270,10 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
         if wrong:
             more = [f"And {len(wrong) - 10} more."] if len(wrong) > 10 else []
             raise serializers.ValidationError({"device_ids": wrong[:10] + more})
+        if attrs.get("backup_config", getattr(now, "backup_config", False)):
+            if why := upgrade_backup.why_no_devices(self.context["view"]._tenant_or_403(),
+                                                    devices):
+                raise serializers.ValidationError({"backup_config": why})
         attrs["device_ids"] = devices
         return attrs
 
@@ -349,7 +354,8 @@ class UpgradeJobDetailSerializer(UpgradeJobSerializer):
         may = _nameable(user, obj.tenant, rows)
         return UpgradeDeviceSerializer(
             rows, many=True, context={
-                **self.context, "may_name": may, "checked": obj.check_devices}).data
+                **self.context, "may_name": may, "checked": obj.check_devices,
+                "backup": obj.backup_config}).data
 
     def get_images(self, obj) -> list[dict]:
         """``{id, file_name, checksum, source_url}`` of the images of this
