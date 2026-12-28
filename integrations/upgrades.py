@@ -54,6 +54,8 @@ SLUG = "upgradejob"
 KINDS = ("awx", "webhook", "script")
 AWX_OK = "successful"
 AWX_BAD = ("failed", "error", "canceled")
+#: Not begun yet.
+AWX_WAITS = ("new", "pending", "waiting")
 #: How long AWX gets to store the last lines of a job that ended.
 AWX_LOG_WAIT = timedelta(seconds=30)
 #: AWX jobs asked about in one tick.
@@ -61,6 +63,8 @@ POLL_LIMIT = 200
 #: One that couldn't start within this after its start time, because Danbyte was
 #: down, doesn't start by itself anymore: people may be at work by then.
 TOO_LATE = timedelta(hours=1)
+#: AWX that gave no answer to a launch can still make the job until this long after.
+AWX_LAUNCH_WAIT = timedelta(minutes=5)
 APPROVAL_ENDED = "The approval has ended. Approve this upgrade again."
 
 
@@ -330,6 +334,17 @@ def _maintenance(job, now) -> tuple[bool, str]:
     if event.ends_at is not None and event.ends_at <= now:
         return False, "The maintenance is over."
     return sure and event.starts_at <= now, ""
+
+
+def start_before(job, now) -> datetime:
+    """The runner may not begin after this: its maintenance is over, or Danbyte
+    doesn't wait for it anymore."""
+    end = now + timedelta(minutes=job.timeout_minutes)
+    event = job.maintenance if job.in_window else None
+    if event is None:
+        return end
+    slot = event.rule.at(now) if event.rule is not None else None
+    return min(t for t in (end, slot[1] if slot else event.ends_at) if t is not None)
 
 
 def waits_for(job, now=None) -> str:
@@ -816,7 +831,10 @@ def _start_batch(job, rows, not_now=None) -> list[tuple]:
             device_ids=[str(device.pk)], status="queued", attempt=row.attempt,
             wait_for_result=True,
             result_deadline=now + timedelta(minutes=job.timeout_minutes),
+            start_before=start_before(job, now),
         )
+        # Not as text: AWX makes a date of what looks like one.
+        context["start_before"] = int(run.start_before.timestamp())
         row.status, row.phase, row.detail, row.snmp = "running", "install", "", None
         if not again:
             row.from_version = device.software_version
@@ -938,15 +956,22 @@ def _still_busy(run) -> str:
 
     # The last one that got to a runner: a try that was held back here has neither.
     old = (DeployRun.objects.select_related("target", "script_run").filter(
-        ~Q(external_id="") | Q(script_run__isnull=False),
+        ~Q(external_id="") | Q(script_run__isnull=False) | Q(unsure=True),
         tenant_id=run.tenant_id, event__in=(UPGRADE, UPGRADE_COPY), device_ids__contains=run.device_ids)
         .exclude(pk=run.pk).order_by("-created_at").first())
     if old is None or old.status != "failed":
         return ""
     if old.script_run is not None and old.script_run.active:
         return "The script of the last try is still busy with this device."
-    if old.target is None or old.target.kind != "awx" or not old.external_id:
+    if old.target is None or old.target.kind != "awx":
         return ""
+    if not old.external_id:
+        try:
+            if not _awx_find(old):
+                return "" if timezone.now() > (old.finished_at or old.created_at) + AWX_LAUNCH_WAIT else (
+                    "AWX gave no answer to the last try, and may still begin with it.")
+        except Exception:  # noqa: BLE001 - not known is not safe
+            return "AWX didn't say whether it has the job of the last try for this device."
     try:
         code, job = _awx_job(old.target, old.external_id)
     except Exception:  # noqa: BLE001 - not known is not safe
@@ -1098,6 +1123,42 @@ def _awx_log_done(job, date) -> bool:
         return True
 
 
+def _awx_find(run) -> str:
+    """The number of the job that AWX made of a launch it gave no answer to, by
+    the id of the run in its variables; "" when there is none. Raises when AWX
+    doesn't say."""
+    from core.ssrf import safe_get
+
+    from .models import DeployRun
+
+    t = run.target
+    resp = safe_get(
+        f"{t.base_url.rstrip('/')}/api/v2/job_templates/{t.job_template_id}/jobs/"
+        "?order_by=-id&page_size=200",
+        headers={"Authorization": f"Bearer {t.token or ''}"}, timeout=10, verify=t.ssl_verify)
+    if resp.status_code != 200:
+        raise RuntimeError(f"AWX did not show its jobs ({resp.status_code}).")
+    for job in resp.json()["results"]:
+        if str(run.pk) in str(job.get("extra_vars") or ""):
+            run.external_id = str(job["id"])
+            DeployRun.objects.filter(pk=run.pk).update(external_id=run.external_id)
+            return run.external_id
+    return ""
+
+
+def _awx_cancel(run) -> None:
+    """End a job that still waits in AWX while it may not start anymore."""
+    from core.ssrf import safe_post
+
+    t = run.target
+    try:
+        safe_post(f"{t.base_url.rstrip('/')}/api/v2/jobs/{run.external_id}/cancel/",
+                  headers={"Authorization": f"Bearer {t.token or ''}"}, timeout=10,
+                  verify=t.ssl_verify)
+    except Exception as exc:  # noqa: BLE001 - asked again next time
+        logger.warning("AWX %s did not cancel job %s: %s", t.name, run.external_id, exc)
+
+
 def _awx_output(run) -> None:
     """Keep what the AWX job printed so far. Best-effort: without it there is
     only less to see."""
@@ -1131,6 +1192,10 @@ def _say(target_id, text) -> None:
         deploy_run__status="launched").exclude(detail=text).update(detail=text)
 
 
+def _too_late(run) -> bool:
+    return run.start_before is not None and run.start_before <= timezone.now()
+
+
 def poll_awx() -> int:
     """Ask AWX how the jobs went that upgrades wait for."""
     from .models import DeployRun
@@ -1139,13 +1204,20 @@ def poll_awx() -> int:
     runs = DeployRun.objects.filter(
         status="launched", wait_for_result=True, target__kind="awx", target__enabled=True,
         tenant__is_active=True,
-    ).exclude(external_id="").select_related("target").order_by("target_id", "created_at")
+    ).filter(~Q(external_id="") | Q(unsure=True)).select_related("target").order_by("target_id", "created_at")
     down, answered, closed = set(), set(), []
     for run in runs[:POLL_LIMIT]:
         t = run.target
         if t.pk in down:
             continue
         try:
+            if not run.external_id and not _awx_find(run):
+                if timezone.now() > (run.finished_at or run.created_at) + AWX_LAUNCH_WAIT and finalise(
+                        run.pk, "failed", "AWX gave no answer and has no job for this device, so "
+                                          "nothing was started."):
+                    closed.append(run.pk)
+                    DeployRun.objects.filter(pk=run.pk).update(unsure=False)
+                continue
             code, job = _awx_job(t, run.external_id)
         except Exception as exc:  # noqa: BLE001 - not reachable: ask again next time
             logger.warning("AWX %s did not answer: %s", t.name, exc)
@@ -1169,11 +1241,15 @@ def poll_awx() -> int:
         elif job.get("status") in AWX_BAD:
             outcome = "failed"
             detail = f"AWX job {run.external_id}: {job['status']}."
-            if why := str(job.get("job_explanation") or "").strip():
+            if job["status"] == "canceled" and not job.get("started") and _too_late(run):
+                detail += " It still waited in AWX when it could not start anymore."
+            elif why := str(job.get("job_explanation") or "").strip():
                 detail += f" {why}"
             elif run.event in (UPGRADE, UPGRADE_CHECK):
                 detail += " The log of the device says why."
         else:
+            if job.get("status") in AWX_WAITS and _too_late(run):
+                _awx_cancel(run)
             if t.pk not in answered:
                 answered.add(t.pk)
                 _say(t.pk, "")

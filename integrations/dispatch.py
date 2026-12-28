@@ -10,6 +10,7 @@ import json
 import logging
 import uuid
 
+import requests
 from django.db import transaction
 
 from core.batch_memo import remember
@@ -29,6 +30,35 @@ UPGRADE_COPY = "upgrade_copy"
 #: Only look whether the device is ready for it.
 UPGRADE_CHECK = "upgrade_check"
 UPGRADES = (UPGRADE, UPGRADE_COPY, UPGRADE_CHECK)
+
+
+class Unsure(Exception):
+    """An upgrade was sent, and there was no clear answer. It isn't a failure: the
+    runner may have it. ``integrations.upgrades`` finds out."""
+
+
+def _post_once(event, url, **kwargs):
+    """A POST that starts something. For an upgrade no answer is no "no"."""
+    try:
+        resp = safe_post(url, **kwargs)
+    except requests.ConnectTimeout:
+        raise  # nothing was sent
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        if event not in UPGRADES or _never_sent(exc):
+            raise
+        raise Unsure from exc
+    if event in UPGRADES and resp.status_code in (502, 503, 504):
+        raise Unsure  # what is in front of the runner said that, not the runner
+    return resp
+
+
+def _never_sent(exc) -> bool:
+    """Whether the connection itself could not be made."""
+    from urllib3.exceptions import NameResolutionError, NewConnectionError, SSLError
+
+    seen = getattr(exc.args[0], "reason", None) if exc.args else None
+    return isinstance(exc, requests.exceptions.SSLError) or isinstance(
+        seen, (NewConnectionError, NameResolutionError, SSLError))
 
 
 def _device_payload(tenant, device_ids):
@@ -75,7 +105,8 @@ def _awx_provider(target, payload, event):
         return "failed", (
             "The job template would not get the device and the image. Turn on Prompt on "
             "launch for its variables in AWX.")
-    resp = safe_post(
+    resp = _post_once(
+        event,
         url,
         json=body,
         headers=headers,
@@ -114,8 +145,8 @@ def _webhook_provider(target, payload, event):
     if target.token:
         sig = hmac.new(target.token.encode(), body, hashlib.sha512).hexdigest()
         headers["X-Danbyte-Signature"] = f"sha512={sig}"
-    resp = safe_post(
-        target.base_url, data=body, headers=headers, timeout=15,
+    resp = _post_once(
+        event, target.base_url, data=body, headers=headers, timeout=15,
         verify=target.ssl_verify,
     )
     if 200 <= resp.status_code < 300:
@@ -247,6 +278,12 @@ def dispatch_deploy(target_id, device_ids, event="manual", run_id=None,
     try:
         status, detail = provider(target, payload, event)
         return finish(status, detail)
+    except Unsure as exc:
+        logger.warning("%s gave no answer to an upgrade: %s", target.name, exc.__cause__)
+        if run is None:
+            return finish("failed", "The runner gave no answer.")
+        DeployRun.objects.filter(pk=run.pk).update(unsure=True)
+        return finish("launched", "The runner gave no answer in time. It may have the job.")
     except Exception as exc:  # noqa: BLE001
         logger.warning("deploy dispatch error (%s): %s", target.name, exc)
         return finish("failed", str(exc))

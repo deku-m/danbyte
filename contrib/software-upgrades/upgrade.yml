@@ -17,6 +17,7 @@
         that:
           - upgrade_with in ['iosxe', 'nxos', 'eos', 'junos']
           - todo.device.primary_ip is truthy
+          - todo.start_before | default(0, true) is number
           - todo.version is match('^[0-9A-Za-z][0-9A-Za-z.()_-]*$(?!\n)')
           - todo.image.file_name is match('^[0-9A-Za-z][0-9A-Za-z._+-]*$(?!\n)')
           - todo.image.checksum is match('^[0-9a-fA-F]+$(?!\n)')
@@ -33,6 +34,9 @@
         todo_now: "{{ todo }}"
         only_copy: "{{ copy_only }}"
         only_check: "{{ check_only }}"
+
+    - name: Look at the time
+      ansible.builtin.include_tasks: tasks/late.yml
 
     - name: Take the device as the host to work on
       ansible.builtin.add_host:

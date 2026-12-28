@@ -1,0 +1,10 @@
+---
+# Danbyte says until when this may begin: a job can wait long in the queue of AWX, and copying takes time.
+- name: Stop here when it is too late
+  ansible.builtin.assert:
+    that: begin_before == 0 or now(utc=true).timestamp() <= begin_before
+    fail_msg: >-
+      It is too late to begin, it had to be before {{ '%Y-%m-%d %H:%M' | strftime(begin_before, utc=true) }} UTC.
+      Nothing was installed.
+  vars:
+    begin_before: "{{ hostvars['localhost'].todo_now.start_before | default(0, true) | int }}"

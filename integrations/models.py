@@ -245,6 +245,11 @@ class DeployRun(TimestampedModel):
     #: ``launched`` until the callback, or fails at ``result_deadline``.
     wait_for_result = models.BooleanField(default=False, db_default=False)
     result_deadline = models.DateTimeField(null=True, blank=True)
+    #: A runner that begins after this must do nothing: its maintenance is over.
+    start_before = models.DateTimeField(null=True, blank=True)
+    #: It was sent, but the runner didn't say in time that it has it. So it can
+    #: be busy with it, and another try could make it do the same twice.
+    unsure = models.BooleanField(default=False, db_default=False)
     #: What the runner calls this run (the AWX job id), to ask how it went.
     external_id = models.CharField(max_length=64, blank=True, default="", db_default="")
     #: Lines a runner reported through the result callback. Append-only,

@@ -63,6 +63,9 @@
         that: fetched.stat.checksum == image.checksum | lower
         fail_msg: "The checksum of {{ image.file_name }} is wrong: {{ fetched.stat.checksum }}."
 
+    - name: Look at the time again
+      ansible.builtin.include_tasks: late.yml
+
     - name: Tell Danbyte that it saves the config
       ansible.builtin.debug:
         msg: "danbyte-step: save"

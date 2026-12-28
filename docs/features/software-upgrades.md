@@ -320,6 +320,9 @@ job didn't say it, or measured another kind, such as MD5 where the image has SHA
   it can be behind the result.
 - While a device is *Checking before*, nothing is installed yet. **Pause** and **Cancel upgrade** stop it there.
 
+- **AWX gave no clear answer** when Danbyte started the job, for example because it was slow. Danbyte then looks for the job in
+  AWX before it says anything, and doesn't start a second one. The token in Danbyte must be allowed to see the jobs of the template.
+
 !!! note
     A device that took too long is *Failed* here, but its job may still be going. **Retry failed** doesn't start a second one
     while AWX or the script is still busy with the last. After a webhook Danbyte can't know that, so look before you retry.
@@ -381,7 +384,8 @@ The usual [fields of a deploy](../reference/api/automation.md#deploy), with `eve
   "image": {"id": "<id>", "file_name": "cat9k_iosxe.17.09.05.SPA.bin",
             "size_bytes": 1234567890, "checksum": "…", "checksum_type": "sha512",
             "source_url": "https://files.example.com/cat9k.bin"},
-  "config": {"save_as": "danbyte-0123456789ab-1.cfg", "restore": ""}}}
+  "config": {"save_as": "danbyte-0123456789ab-1.cfg", "restore": ""},
+  "start_before": 1798434000}}
 ```
 
 `config` has names of files on the device. Save the config as `save_as` before the install. When `restore` isn't empty, the
