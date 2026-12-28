@@ -124,6 +124,7 @@ NEVER: dict[str, str] = {
     **_group("This starts work right away",
              "integrations.deployrun", "integrations.deploypipeline",
              "integrations.deploypipelinerun", "integrations.upgradejob",
+             "integrations.upgradecheck",
              "backups.backup", "backups.backupschedule",
              "scripting.script", "compliance.tagrule"),
     **_group("This is about the work itself, not about your network",

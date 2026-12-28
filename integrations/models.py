@@ -529,6 +529,41 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
         return self.name
 
 
+class UpgradeCheck(TimestampedModel):
+    """A check of the operator's own on the devices of a platform, that the
+    runner does before and after their upgrade: a command that only shows
+    something, and what its answer must be (``integrations.upgrade_own``)."""
+
+    class Expect(models.TextChoices):
+        CONTAINS = "contains", "Contains the text"
+        LACKS = "lacks", "Doesn't contain the text"
+        LINES = "lines", "Has at least as many lines as before"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        "core.Tenant", on_delete=models.CASCADE, related_name="upgrade_checks"
+    )
+    platform = models.ForeignKey(
+        "api.Platform", on_delete=models.CASCADE, related_name="upgrade_checks"
+    )
+    name = models.CharField(max_length=64)
+    command = models.CharField(max_length=200)
+    expect = models.CharField(max_length=8, choices=Expect.choices, default=Expect.CONTAINS)
+    #: Empty for ``lines``.
+    text = models.CharField(max_length=200, blank=True, default="")
+    enabled = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["platform", "name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["platform", "name"], name="uniq_upgradecheck_platform_name"),
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
 class UpgradeDevice(TimestampedModel):
     """One device in an :class:`UpgradeJob` and how it went."""
 
@@ -597,6 +632,10 @@ class UpgradeDevice(TimestampedModel):
     went_back_to = models.CharField(max_length=128, blank=True, default="", db_default="")
     #: What the last look after found (``upgrade_checks.compare``).
     findings = models.JSONField(default=list, blank=True, db_default=models.Value(
+        [], models.JSONField()))
+    #: The operator's own checks it was sent with, and how they went
+    #: (``upgrade_own``).
+    own = models.JSONField(default=list, blank=True, db_default=models.Value(
         [], models.JSONField()))
     #: Whether a reading over SNMP can be expected; null: not asked yet.
     snmp = models.BooleanField(null=True, blank=True)

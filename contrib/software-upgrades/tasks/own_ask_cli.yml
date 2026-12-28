@@ -1,0 +1,9 @@
+---
+- name: Send the command
+  ansible.netcommon.cli_command:
+    command: "{{ check.command }}"
+  register: own_answer
+  until: own_good
+  retries: "{{ own_tries }}"
+  delay: 20
+  failed_when: false

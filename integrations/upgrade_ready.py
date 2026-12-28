@@ -24,6 +24,7 @@ from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
 
+from . import upgrade_own as own
 from .dispatch import UPGRADE_CHECK
 
 logger = logging.getLogger("danbyte.deploy")
@@ -33,7 +34,7 @@ BUSY = ("look", "queued", "sent")
 LOST = timedelta(minutes=3)
 MINUTES = 15
 _LINE = re.compile(r"danbyte-ready: (ok|bad|note) ([^\r\n\x1b]{1,300})")
-LINES = 20
+LINES = 20 + own.MOST
 
 
 def finding(key, ok, text) -> dict:
@@ -315,6 +316,7 @@ def _send(job, rows, upgrades) -> list[tuple]:
             image, why = image_for(images, device.device_type)
         if not why:
             context = upgrades.payload(job, device, image)
+            context["checks"] = own.payload(own.begin(job), True, 0)
             if found := upgrades._code(context):
                 why = f"{found} has {{{{ or {{% in it, which Ansible would run as code."
         if why:

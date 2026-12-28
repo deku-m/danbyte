@@ -38,13 +38,14 @@ from monitoring.models import MaintenanceEvent, MaintenanceEventKind, Notificati
 from . import (
     upgrade_back,
     upgrade_backup,
+    upgrade_own,
     upgrade_pairs,
     upgrade_progress,
     upgrade_ready,
     upgrade_tell,
     upgrades,
 )
-from .models import AutomationTarget, UpgradeDevice, UpgradeJob
+from .models import AutomationTarget, UpgradeCheck, UpgradeDevice, UpgradeJob
 from .toggles import IntegrationToggleMixin
 
 MAX_DEVICES = 500
@@ -112,6 +113,8 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
     steps = serializers.SerializerMethodField()
     #: The devices that back it up, as far as the caller can see them.
     partners = serializers.SerializerMethodField()
+    #: The operator's own checks, and how they went.
+    own = serializers.SerializerMethodField()
     #: Whether the runner has the right file; null when it didn't say.
     checksum_ok = serializers.SerializerMethodField()
 
@@ -122,7 +125,7 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
                   "image_file", "image_checksum", "checksum_found", "checksum_ok", "steps",
                   "copy_state", "copy_detail", "went_back_to", "saved_config", "restore_config",
                   "ready_state", "ready", "ready_at", "partners",
-                  "attempt",
+                  "own", "attempt",
                   "started_at", "finished_at"]
         read_only_fields = fields
 
@@ -140,6 +143,11 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
         """``{id, name}`` each."""
         return self.context.get("partners", {}).get(obj.device_id, [])
 
+    def get_own(self, obj) -> list[dict]:
+        """``{name, before, after, said}`` each: ``good``, ``wrong``, ``unknown``, or
+        null while nothing was said."""
+        return [{k: o[k] for k in ("name", "before", "after", "said")} for o in obj.own]
+
     def get_checksum_ok(self, obj) -> bool | None:
         return upgrade_progress.checksum_ok(obj)
 
@@ -147,7 +155,8 @@ class UpgradeDeviceSerializer(serializers.ModelSerializer):
         """``{key, ok, text, names, more}`` each. The names of ports and checks
         are for who may see those."""
         may = self.context.get("may_name", {})
-        return [{**f, "names": f["names"] if obj.device_id in may.get(NAMED.get(f["key"]), ())
+        return [f if f["key"].startswith("own") else
+                {**f, "names": f["names"] if obj.device_id in may.get(NAMED.get(f["key"]), ())
                  else []}
                 for f in obj.findings]
 
@@ -493,7 +502,7 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     serializer_class = UpgradeJobSerializer
     rbac_action_map = {"candidates": "view", "log": "view", "approve": "approve", "start": "run",
                        "ready": "run", "pause": "run", "cancel": "run", "retry": "run",
-                       "go_back": "run"}
+                       "go_back": "run", "report": "view"}
 
     def get_serializer_class(self):
         # The list and what is written carry no devices.
@@ -693,6 +702,17 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
                 why = "You can't see this script, so not its log either."
         return Response({"log": "" if why else upgrade_progress.text_of(run), "why_not": why})
 
+    @extend_schema(responses={(200, "application/pdf"): OpenApiTypes.BINARY})
+    @action(detail=True, methods=["get"])
+    def report(self, request, pk=None):
+        """The upgrade as a PDF: who approved it, the image and its checksum, and how
+        each device went. It holds the devices that the caller can see."""
+        from .upgrade_report import report_pdf
+
+        job = self.get_object()
+        return report_pdf(request, job, UpgradeJobDetailSerializer(
+            job, context=self.get_serializer_context()).data)
+
     @extend_schema(
         parameters=[
             OpenApiParameter("platform", OpenApiTypes.UUID, OpenApiParameter.QUERY, required=True),
@@ -738,3 +758,77 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
                 "why_not": why, "suggested": not why and goal == version,
             })
         return Response(out)
+
+
+class UpgradeCheckSerializer(ObjectPermsSerializerMixin, serializers.ModelSerializer):
+    platform = serializers.SerializerMethodField()
+    platform_id = TenantScopedPrimaryKeyRelatedField(
+        source="platform", queryset=Platform.objects.all(), write_only=True)
+    expect_display = serializers.CharField(source="get_expect_display", read_only=True)
+
+    class Meta:
+        model = UpgradeCheck
+        fields = ["id", "platform", "platform_id", "name", "command", "expect",
+                  "expect_display", "text", "enabled", "permissions", "created_at", "updated_at"]
+        read_only_fields = ["id", "created_at", "updated_at"]
+        # The clash on the name is told in ``validate``.
+        validators = []
+
+    def get_platform(self, obj) -> dict:
+        """``{id, name}``."""
+        return {"id": str(obj.platform_id), "name": obj.platform.name}
+
+    def _clean(self, clean, value):
+        try:
+            return clean(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc)) from None
+
+    def validate_name(self, value):
+        return self._clean(upgrade_own.clean_text, value)
+
+    def validate_command(self, value):
+        return self._clean(upgrade_own.clean_command, value)
+
+    def validate_text(self, value):
+        return self._clean(upgrade_own.clean_text, value)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        now = {k: attrs.get(k, getattr(self.instance, k, None))
+               for k in ("platform", "name", "expect", "text")}
+        if now["expect"] == UpgradeCheck.Expect.LINES:
+            attrs["text"] = ""
+        elif not now["text"]:
+            raise serializers.ValidationError({"text": "Which text to look for?"})
+        others = UpgradeCheck.objects.filter(platform=now["platform"])
+        if self.instance is not None:
+            others = others.exclude(pk=self.instance.pk)
+        if others.filter(name=now["name"]).exists():
+            raise serializers.ValidationError(
+                {"name": "This platform already has a check with this name."})
+        moved = self.instance is None or self.instance.platform_id != now["platform"].pk
+        if moved and others.count() >= upgrade_own.MOST:
+            raise serializers.ValidationError(
+                f"A platform has at most {upgrade_own.MOST} checks of its own.")
+        return attrs
+
+
+class UpgradeCheckViewSet(IntegrationToggleMixin, TenantScopedViewSet):
+    """The operator's own checks of the devices of a platform, before and after
+    an upgrade (:mod:`integrations.upgrade_own`)."""
+
+    integration_keys = ("upgrades",)
+    queryset = UpgradeCheck.objects.select_related("platform").order_by("platform__name", "name")
+    serializer_class = UpgradeCheckSerializer
+
+    @extend_schema(parameters=[
+        OpenApiParameter("platform", OpenApiTypes.UUID, OpenApiParameter.QUERY)])
+    def list(self, request, *args, **kwargs):
+        return super().list(request, *args, **kwargs)
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        if self.request and self.request.query_params.get("platform"):
+            qs = qs.filter(platform_id=_uuid(self.request.query_params, "platform"))
+        return qs

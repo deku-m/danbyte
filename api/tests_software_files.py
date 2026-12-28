@@ -5,21 +5,24 @@ import hashlib
 import os
 import shutil
 import tempfile
+from datetime import UTC, datetime, timedelta
 from unittest import mock
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, override_settings
+from django.utils import timezone
 
 from api import software_files as F
-from api.models import SoftwareImage
+from api.models import Device, SoftwareImage
 from api.tests_software_images import IMAGES, SoftwareBase
 from core.models import DeploymentSettings
+from integrations.models import UpgradeDevice, UpgradeJob
 
 BODY = b"software " * 5000
 SHA512, MD5 = (hashlib.new(n, BODY).hexdigest() for n in ("sha512", "md5"))
 
 
-class SoftwareFiles(SoftwareBase):
+class _Files(SoftwareBase):
     def setUp(self):
         super().setUp()
         self.media = tempfile.mkdtemp()
@@ -54,6 +57,8 @@ class SoftwareFiles(SoftwareBase):
         # A device: no session.
         return getattr(Client(), method)(link.replace("https://danbyte.example", ""))
 
+
+class SoftwareFiles(_Files):
     def test_it_measures_the_file(self):
         got = self.attach()
         self.assertEqual((got["has_file"], got["file_name"], got["size_bytes"], got["checksum"]),
@@ -194,3 +199,90 @@ class SoftwareFiles(SoftwareBase):
         self.assertTrue(os.path.exists(os.path.join(self.media, "logo.png")))
         with self.image.file.open("rb") as fh:
             self.assertEqual(fh.read(), BODY)
+
+
+class CleanUp(_Files):
+    """Which attached files nothing needs, and taking them away."""
+
+    FILES = f"{IMAGES}files/"
+    REMOVE = f"{IMAGES}remove-files/"
+
+    def setUp(self):
+        super().setUp()
+        self.attach()
+        self.old = datetime(2020, 1, 1, tzinfo=UTC)
+        p = mock.patch("django.core.files.storage.FileSystemStorage.get_modified_time",
+                       side_effect=lambda _name: self.old)
+        p.start()
+        self.addCleanup(p.stop)
+        # Nothing says that 17.9.5 is still wanted.
+        type(self.ios).objects.update(target_version="")
+
+    def files(self):
+        r = self.client.get(self.FILES)
+        self.assertEqual(r.status_code, 200, r.content)
+        return r.json()
+
+    def needed(self):
+        return self.files()["files"][0]["needed"]
+
+    def upgrade(self, status, **row):
+        job = UpgradeJob.objects.create(
+            tenant=self.tenant, name="j", platform=self.ios, platform_name="x",
+            version="17.12.1" if row else "17.9.5", target_name="t", status=status)
+        if row:
+            UpgradeDevice.objects.create(job=job, device_name="sw", **row)
+        return job
+
+    def test_what_needs_it(self):
+        got = self.files()
+        self.assertEqual((got["count"], got["bytes"], got["files"][0]["needed"],
+                          got["files"][0]["removable"]), (1, len(BODY), "", True))
+        self.assertGreater(got["free_bytes"], 0)
+        # A device of a type that the image isn't for doesn't count.
+        self.image.device_types.add(self.big)
+        self.device("a", "17.9.5", device_type=self.small)
+        self.assertEqual(self.needed(), "")
+        self.device("b", "17.9.5", device_type=self.big)
+        self.assertIn("in use", self.needed())
+        Device.objects.all().delete()
+        t = self.target("17.9.5", site=self.rome)
+        self.assertIn("target", self.needed())
+        t.delete()
+        SoftwareImage.objects.update(status="recommended")
+        self.assertIn("recommended", self.needed())
+        SoftwareImage.objects.update(status="allowed")
+        self.old = timezone.now()
+        self.assertIn("attached less than", self.needed())
+
+    def test_upgrades_need_it(self):
+        self.upgrade("succeeded", from_version="17.9.5", phase="after",
+                     started_at=timezone.now() - timedelta(days=31))
+        self.upgrade("succeeded")
+        self.assertEqual(self.needed(), "")
+        self.upgrade("succeeded", from_version="17.9.5", phase="after",
+                     started_at=timezone.now())
+        self.assertIn("may go back", self.needed())
+        self.upgrade("ready")
+        self.assertIn("isn't finished", self.needed())
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.post(self.REMOVE, {"ids": [str(self.image.pk)]}, format="json")
+        self.assertEqual((r.json()["removed"], len(r.json()["kept"])), (0, 1))
+        self.assertEqual(len(self.stored()), 1)
+
+    def test_removing(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            r = self.client.post(self.REMOVE, {"ids": [str(self.image.pk)]}, format="json")
+        self.assertEqual(r.json(), {"removed": 1, "bytes": len(BODY), "kept": []})
+        self.image.refresh_from_db()
+        self.assertEqual((self.stored(), self.image.checksum, bool(self.image.file)),
+                         ([], SHA512, False))
+        self.assertEqual(self.files()["count"], 0)
+        self.assertEqual(self.client.post(self.REMOVE, {"ids": ["x"]}, format="json").status_code, 400)
+
+    def test_only_who_may_change_it(self):
+        self.limited(["softwareimage"], ["view"])
+        got = self.files()
+        self.assertEqual((got["free_bytes"], got["files"][0]["removable"]), (None, False))
+        r = self.client.post(self.REMOVE, {"ids": [str(self.image.pk)]}, format="json")
+        self.assertEqual((r.status_code, len(self.stored())), (403, 1))

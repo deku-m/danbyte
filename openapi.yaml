@@ -95457,6 +95457,54 @@ paths:
               schema:
                 $ref: '#/components/schemas/SoftwareImage'
           description: ''
+  /api/software-images/files/:
+    get:
+      operationId: software_images_files_retrieve
+      description: |-
+        The attached files that the caller can see: how much of the disk they
+        take, how much is free, and which ones nothing needs any more.
+      tags:
+      - software-images
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareFiles'
+          description: ''
+  /api/software-images/remove-files/:
+    post:
+      operationId: software_images_remove_files_create
+      description: |-
+        Remove the attached files of these images. The images stay, with the
+        size and checksum. A file that an unfinished upgrade needs is kept.
+      tags:
+      - software-images
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SoftwareFilesRemoveRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SoftwareFilesRemoveRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SoftwareFilesRemoveRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareFilesRemoved'
+          description: ''
   /api/software-targets/:
     get:
       operationId: software_targets_list
@@ -101704,6 +101752,210 @@ paths:
       responses:
         '204':
           description: No response body
+  /api/upgrade-checks/:
+    get:
+      operationId: upgrade_checks_list
+      description: |-
+        The operator's own checks of the devices of a platform, before and after
+        an upgrade (:mod:`integrations.upgrade_own`).
+      parameters:
+      - name: count
+        required: false
+        in: query
+        description: 'With `cursor`: `true` also counts every matching row.'
+        schema:
+          type: boolean
+      - name: cursor
+        required: false
+        in: query
+        description: Read the list in order of id, unmoved by rows added or deleted
+          meanwhile. Empty for the first page, then follow `next`.
+        schema:
+          type: string
+      - name: page
+        required: false
+        in: query
+        description: A page number within the paginated result set.
+        schema:
+          type: integer
+      - name: page_size
+        required: false
+        in: query
+        description: Number of results to return per page.
+        schema:
+          type: integer
+      - in: query
+        name: platform
+        schema:
+          type: string
+          format: uuid
+      - name: search
+        required: false
+        in: query
+        description: A search term.
+        schema:
+          type: string
+      tags:
+      - upgrade-checks
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaginatedUpgradeCheckList'
+          description: ''
+    post:
+      operationId: upgrade_checks_create
+      description: |-
+        The operator's own checks of the devices of a platform, before and after
+        an upgrade (:mod:`integrations.upgrade_own`).
+      tags:
+      - upgrade-checks
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpgradeCheckRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/UpgradeCheckRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UpgradeCheckRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeCheck'
+          description: ''
+  /api/upgrade-checks/{id}/:
+    get:
+      operationId: upgrade_checks_retrieve
+      description: |-
+        With ``local_elsewhere`` when the row names catalog entries local to
+        another site: ``{"role_id": {id, name, site}}`` (api.local_use).
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade check.
+        required: true
+      tags:
+      - upgrade-checks
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeCheck'
+          description: ''
+    put:
+      operationId: upgrade_checks_update
+      description: |-
+        The operator's own checks of the devices of a platform, before and after
+        an upgrade (:mod:`integrations.upgrade_own`).
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade check.
+        required: true
+      tags:
+      - upgrade-checks
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpgradeCheckRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/UpgradeCheckRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/UpgradeCheckRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeCheck'
+          description: ''
+    patch:
+      operationId: upgrade_checks_partial_update
+      description: |-
+        The operator's own checks of the devices of a platform, before and after
+        an upgrade (:mod:`integrations.upgrade_own`).
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade check.
+        required: true
+      tags:
+      - upgrade-checks
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedUpgradeCheckRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedUpgradeCheckRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedUpgradeCheckRequest'
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpgradeCheck'
+          description: ''
+    delete:
+      operationId: upgrade_checks_destroy
+      description: |-
+        The operator's own checks of the devices of a platform, before and after
+        an upgrade (:mod:`integrations.upgrade_own`).
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade check.
+        required: true
+      tags:
+      - upgrade-checks
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '204':
+          description: No response body
   /api/upgrades/:
     get:
       operationId: upgrades_list
@@ -102117,6 +102369,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UpgradeJobDetail'
+          description: ''
+  /api/upgrades/{id}/report/:
+    get:
+      operationId: upgrades_report_retrieve
+      description: |-
+        The upgrade as a PDF: who approved it, the image and its checksum, and how
+        each device went. It holds the devices that the caller can see.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this upgrade job.
+        required: true
+      tags:
+      - upgrades
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
           description: ''
   /api/upgrades/{id}/retry/:
     post:
@@ -130345,6 +130624,16 @@ components:
         * `top` - Roof
         * `bottom` - Floor
         * `side` - Side panel
+    ExpectEnum:
+      enum:
+      - contains
+      - lacks
+      - lines
+      type: string
+      description: |-
+        * `contains` - Contains the text
+        * `lacks` - Doesn't contain the text
+        * `lines` - Has at least as many lines as before
     ExportTemplate:
       type: object
       description: |-
@@ -150612,6 +150901,29 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TunnelTermination'
+    PaginatedUpgradeCheckList:
+      type: object
+      required:
+      - count
+      - results
+      properties:
+        count:
+          type: integer
+          example: 123
+        next:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=4
+        previous:
+          type: string
+          nullable: true
+          format: uri
+          example: http://api.example.org/accounts/?page=2
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/UpgradeCheck'
     PaginatedUpgradeJobList:
       type: object
       required:
@@ -163943,6 +164255,45 @@ components:
           maximum: 32767
           minimum: 0
           nullable: true
+    PatchedUpgradeCheckRequest:
+      type: object
+      description: |-
+        Adds a read-only ``permissions`` field - ``{"change": bool, "delete":
+        bool}`` for the *current user on this specific object*, in the active tenant.
+
+        Unlike the frontend's type-level ``canDo`` map, this is **constraint-aware**:
+        a grant restricted to certain rows (e.g. only ``status=active`` prefixes)
+        reports ``change: false`` for an object outside that set, so the UI can hide
+        an Edit button that would only 403. The API still enforces independently;
+        this is presentation, not the boundary.
+
+        The per-action constraint decision is resolved once per request and cached,
+        so serializing a list stays cheap: superuser / ungranted / unconstrained
+        rows never hit the DB; only a genuinely constrained grant runs one indexed
+        ``pk`` lookup per row.
+
+        Set ``rbac_object_type`` on the serializer to override the slug; it defaults
+        to the model's ``model_name``.
+      properties:
+        platform_id:
+          type: string
+          format: uuid
+          writeOnly: true
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        command:
+          type: string
+          minLength: 1
+          maxLength: 200
+        expect:
+          $ref: '#/components/schemas/ExpectEnum'
+        text:
+          type: string
+          maxLength: 200
+        enabled:
+          type: boolean
     PatchedUpgradeJobRequest:
       type: object
       description: |-
@@ -178238,6 +178589,88 @@ components:
       required:
       - name
       - oid
+    SoftwareFile:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        version:
+          type: string
+        file_name:
+          type: string
+        platform:
+          type: string
+        bytes:
+          type: integer
+        needed:
+          type: string
+          description: Why it is still needed; empty when nothing needs it.
+        removable:
+          type: boolean
+      required:
+      - bytes
+      - file_name
+      - id
+      - needed
+      - platform
+      - removable
+      - version
+    SoftwareFileKept:
+      type: object
+      properties:
+        name:
+          type: string
+        why:
+          type: string
+      required:
+      - name
+      - why
+    SoftwareFiles:
+      type: object
+      properties:
+        count:
+          type: integer
+        bytes:
+          type: integer
+        free_bytes:
+          type: integer
+          nullable: true
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/SoftwareFile'
+      required:
+      - bytes
+      - count
+      - files
+      - free_bytes
+    SoftwareFilesRemoveRequest:
+      type: object
+      properties:
+        ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          maxItems: 500
+      required:
+      - ids
+    SoftwareFilesRemoved:
+      type: object
+      properties:
+        removed:
+          type: integer
+        bytes:
+          type: integer
+        kept:
+          type: array
+          items:
+            $ref: '#/components/schemas/SoftwareFileKept'
+      required:
+      - bytes
+      - kept
+      - removed
     SoftwareImage:
       type: object
       description: |-
@@ -182482,6 +182915,116 @@ components:
       required:
       - id
       - name
+    UpgradeCheck:
+      type: object
+      description: |-
+        Adds a read-only ``permissions`` field - ``{"change": bool, "delete":
+        bool}`` for the *current user on this specific object*, in the active tenant.
+
+        Unlike the frontend's type-level ``canDo`` map, this is **constraint-aware**:
+        a grant restricted to certain rows (e.g. only ``status=active`` prefixes)
+        reports ``change: false`` for an object outside that set, so the UI can hide
+        an Edit button that would only 403. The API still enforces independently;
+        this is presentation, not the boundary.
+
+        The per-action constraint decision is resolved once per request and cached,
+        so serializing a list stays cheap: superuser / ungranted / unconstrained
+        rows never hit the DB; only a genuinely constrained grant runs one indexed
+        ``pk`` lookup per row.
+
+        Set ``rbac_object_type`` on the serializer to override the slug; it defaults
+        to the model's ``model_name``.
+      properties:
+        id:
+          type: string
+          format: uuid
+          readOnly: true
+        platform:
+          type: object
+          additionalProperties: {}
+          description: '``{id, name}``.'
+          readOnly: true
+        name:
+          type: string
+          maxLength: 64
+        command:
+          type: string
+          maxLength: 200
+        expect:
+          $ref: '#/components/schemas/ExpectEnum'
+        expect_display:
+          type: string
+          readOnly: true
+        text:
+          type: string
+          maxLength: 200
+        enabled:
+          type: boolean
+        permissions:
+          type: object
+          additionalProperties:
+            type: boolean
+          readOnly: true
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - command
+      - created_at
+      - expect_display
+      - id
+      - name
+      - permissions
+      - platform
+      - updated_at
+    UpgradeCheckRequest:
+      type: object
+      description: |-
+        Adds a read-only ``permissions`` field - ``{"change": bool, "delete":
+        bool}`` for the *current user on this specific object*, in the active tenant.
+
+        Unlike the frontend's type-level ``canDo`` map, this is **constraint-aware**:
+        a grant restricted to certain rows (e.g. only ``status=active`` prefixes)
+        reports ``change: false`` for an object outside that set, so the UI can hide
+        an Edit button that would only 403. The API still enforces independently;
+        this is presentation, not the boundary.
+
+        The per-action constraint decision is resolved once per request and cached,
+        so serializing a list stays cheap: superuser / ungranted / unconstrained
+        rows never hit the DB; only a genuinely constrained grant runs one indexed
+        ``pk`` lookup per row.
+
+        Set ``rbac_object_type`` on the serializer to override the slug; it defaults
+        to the model's ``model_name``.
+      properties:
+        platform_id:
+          type: string
+          format: uuid
+          writeOnly: true
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        command:
+          type: string
+          minLength: 1
+          maxLength: 200
+        expect:
+          $ref: '#/components/schemas/ExpectEnum'
+        text:
+          type: string
+          maxLength: 200
+        enabled:
+          type: boolean
+      required:
+      - command
+      - name
+      - platform_id
     UpgradeGoBackRequest:
       type: object
       properties:

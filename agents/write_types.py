@@ -30,7 +30,7 @@ BY_HAND: dict[str, tuple[str, str]] = {
     **_of("Automation targets", "/automation-targets", "automationtarget"),
     **_of("Deployments", "/deploy-runs", "deployrun"),
     **_of("Pipelines", "/pipelines", "deploypipeline", "deploypipelinerun"),
-    **_of("Software upgrades", "/upgrades", "upgradejob"),
+    **_of("Software upgrades", "/upgrades", "upgradejob", "upgradecheck"),
     **_of("Outpost releases", "/monitoring-engines", "outpostrelease"),
     **_of("Model packs", "/settings/device-library", "modelpack"),
     **_of("Backups", "/settings/backups",

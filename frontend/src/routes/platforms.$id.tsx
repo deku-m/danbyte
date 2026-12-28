@@ -71,7 +71,9 @@ function Body({ platform: p }: { platform: Platform }) {
   const goBack = useCallback(() => nav({ to: "/platforms" }), [nav])
   const { humanIds, canDo } = useMe()
   const canSeeSoftware =
-    canDo("softwareimage", "view") || canDo("softwaretarget", "view")
+    canDo("softwareimage", "view") ||
+    canDo("softwaretarget", "view") ||
+    canDo("upgradecheck", "view")
   const scope = useCatalogScope(p, "platform")
   const vuln = useVulnSettings()
   const openMatches = useOpenMatchCount("platform", p.id, vuln.enabled)

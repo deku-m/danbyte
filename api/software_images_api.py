@@ -40,6 +40,7 @@ from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
+from auth_api import rbac
 from core.models import Tag
 from core.stored_files import delete_unnamed
 from core.tags import TAGS
@@ -326,7 +327,8 @@ class SoftwareImageViewSet(BulkEditMixin, TenantScopedViewSet):
     serializer_class = SoftwareImageSerializer
     bulk_edit = BulkEditSpec(fields=("status", "description"), custom_fields=True)
     rbac_action_map = {**BulkEditMixin.rbac_action_map, "file": "view",
-                       "attach": "change", "detach": "change"}
+                       "attach": "change", "detach": "change",
+                       "files": "view", "remove_files": "change"}
 
     @extend_schema(parameters=[
         OpenApiParameter("platform", OpenApiTypes.UUID, OpenApiParameter.QUERY),
@@ -366,6 +368,58 @@ class SoftwareImageViewSet(BulkEditMixin, TenantScopedViewSet):
         return qs
 
 
+    @extend_schema(responses=inline_serializer("SoftwareFiles", {
+        "count": serializers.IntegerField(),
+        "bytes": serializers.IntegerField(),
+        "free_bytes": serializers.IntegerField(allow_null=True),
+        "files": inline_serializer("SoftwareFile", {
+            "id": serializers.UUIDField(), "version": serializers.CharField(),
+            "file_name": serializers.CharField(), "platform": serializers.CharField(),
+            "bytes": serializers.IntegerField(), "needed": serializers.CharField(
+                allow_blank=True, help_text="Why it is still needed; empty when nothing needs it."),
+            "removable": serializers.BooleanField()}, many=True)}))
+    @action(detail=False, methods=["get"], pagination_class=None)
+    def files(self, request):
+        """The attached files that the caller can see: how much of the disk they
+        take, how much is free, and which ones nothing needs any more."""
+        from .software_cleanup import summary
+
+        tenant = self._tenant_or_403()
+        may = rbac.restrict_queryset(
+            SoftwareImage.objects.filter(tenant=tenant), request.user, tenant,
+            "softwareimage", "change")
+        return Response(summary(tenant, self.get_queryset(), may))
+
+    @extend_schema(
+        request=inline_serializer("SoftwareFilesRemove", {
+            "ids": serializers.ListField(child=serializers.UUIDField(), max_length=500)}),
+        responses=inline_serializer("SoftwareFilesRemoved", {
+            "removed": serializers.IntegerField(), "bytes": serializers.IntegerField(),
+            "kept": inline_serializer("SoftwareFileKept", {
+                "name": serializers.CharField(), "why": serializers.CharField()}, many=True)}))
+    @action(detail=False, methods=["post"], url_path="remove-files")
+    def remove_files(self, request):
+        """Remove the attached files of these images. The images stay, with the
+        size and checksum. A file that an unfinished upgrade needs is kept."""
+        from .software_cleanup import in_upgrade
+
+        ids = serializers.ListField(child=serializers.UUIDField(), max_length=500,
+                                    allow_empty=False)
+        try:
+            wanted = ids.run_validation(request.data.get("ids"))
+        except ValidationError as exc:
+            raise ValidationError({"ids": exc.detail}) from None
+        rows = [i for i in self.get_queryset().filter(pk__in=wanted) if i.file]
+        busy = in_upgrade(self._tenant_or_403())
+        removed, size, kept = 0, 0, []
+        for image in rows:
+            if (image.platform_id, image.version) in busy:
+                kept.append({"name": str(image), "why": "An upgrade that isn't finished needs it."})
+                continue
+            self._keep(image, "")
+            removed, size = removed + 1, size + (image.size_bytes or 0)
+        return Response({"removed": removed, "bytes": size, "kept": kept})
+
     @extend_schema(responses={200: OpenApiTypes.BINARY})
     @action(detail=True, methods=["get"], url_path="file", parser_classes=[MultiPartParser])
     def file(self, request, pk=None):
@@ -401,16 +455,18 @@ class SoftwareImageViewSet(BulkEditMixin, TenantScopedViewSet):
             checksum = software_files.measure(upload, expected)
         except ValueError as exc:
             raise ValidationError({"checksum": str(exc)}) from None
-        return self._keep(request, image, upload, checksum=checksum, size_bytes=upload.size,
-                          file_name=image.file_name or name)
+        self._keep(image, upload, checksum=checksum, size_bytes=upload.size,
+                   file_name=image.file_name or name)
+        return Response(self.get_serializer(self.get_object()).data)
 
     @extend_schema(request=None, responses=SoftwareImageSerializer)
     @file.mapping.delete
     def detach(self, request, pk=None):
         """Remove the attached file. What is known of it stays."""
-        return self._keep(request, self.get_object(), "")
+        self._keep(self.get_object(), "")
+        return Response(self.get_serializer(self.get_object()).data)
 
-    def _keep(self, request, image, upload, **values):
+    def _keep(self, image, upload, **values) -> None:
         stored = ""
         try:
             with transaction.atomic():
@@ -434,7 +490,6 @@ class SoftwareImageViewSet(BulkEditMixin, TenantScopedViewSet):
             if stored:
                 delete_unnamed([stored])
             raise
-        return Response(self.get_serializer(self.get_object()).data)
 
 
 @extend_schema(responses={200: OpenApiTypes.BINARY})

@@ -1,0 +1,10 @@
+---
+- name: Send the command over NETCONF
+  juniper.device.command:
+    commands: "{{ check.command }}"
+    formats: text
+  register: own_answer
+  until: own_good
+  retries: "{{ own_tries }}"
+  delay: 20
+  failed_when: false

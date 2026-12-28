@@ -232,6 +232,34 @@ After a failed check, **Retry failed** checks again without installing again, un
 !!! tip
     Let your job end when the device is back, not when it restarts. Danbyte can only see that it has a new start by its version.
 
+### Your own checks {#own-checks}
+
+Danbyte can't see everything from the outside. For the rest, give a platform commands of your own, which your automation runs
+on each device right before the install and again after it:
+
+1. Open the platform, its **Software** tab, and press **Add check** under **Upgrade checks**.
+2. Enter a **Command** that only shows something.
+3. Choose what its answer must be, and enter the **Text**. Capitals count.
+
+| The answer | Good when | Example |
+|---|---|---|
+| *Contains the text* | The text is in it | `show redundancy states`, text `STANDBY HOT` |
+| *Doesn't contain the text* | The text is not in it | `show environment all`, text `FAILED` |
+| *Has at least as many lines as before* | It has no fewer lines than before the install | `show ip bgp summary | include Estab` |
+
+- One that isn't good **before** means that nothing is installed on that device.
+- One that isn't good **after** is looked at again until **Minutes to be as it was** are over. That time is for all of them
+  together. Then the device fails. **Retry failed** has your automation look again, without installing, and lines are still
+  compared with those from before the install.
+- When your job says nothing of a check, that is only mentioned. It must [know how to do them](#own-lines). The example
+  playbooks do.
+
+A command must begin with `show`, `display`, `get`, `dir` or `info`, and after `|` only a filter can come, such as `include`,
+`match` or `count`. A platform has at most 20 checks. They are part of **Check each device before and after**, so an upgrade
+without that doesn't do them. Untick **Use it in upgrades** to skip one for now.
+
+A [readiness check](#ready) by your automation tries them too, days ahead.
+
 ## Progress {#progress}
 
 The bar at the top says how many devices are done. For each device, **Progress** shows the step it is at:
@@ -315,6 +343,12 @@ that reads the config is then the one that wrote it. Danbyte never sees the conf
     The config goes back once the device runs the old version and can be reached. If the old version drops the settings that
     you sign in with, you need the console. Try going back on a test device first.
 
+## Keep a report {#report}
+
+Once an upgrade has started, **Report** on its page gives a PDF to save, print or send: who made, approved and started it, the
+image with its checksum, and for each device the versions, the times and what the checks found. It holds only what you may see
+yourself. Devices that you may not see are only counted.
+
 ## What your job gets {#payload}
 
 The usual [fields of a deploy](../reference/api/automation.md#deploy), with `event` set to `upgrade`, one device, and:
@@ -336,6 +370,17 @@ device goes back: replace its config by that file once the old version runs. Do 
 
 `source_url` is where the image is kept. When the [file is attached](software-images.md#file) and that field is empty, it is a link to Danbyte
 that works without signing in, until some time after **Minutes per device**.
+
+When the platform has [checks of your own](#own-checks), `upgrade` also has `checks`:
+
+```json
+{"checks": {"before": true, "minutes": 15, "list": [
+  {"id": "1", "name": "BGP neighbours", "command": "show ip bgp summary | include Estab",
+   "expect": "lines", "text": "", "lines": null}]}}
+```
+
+`expect` is `contains`, `lacks` or `lines`. `before` is whether to look before the install too, `minutes` is how long the device
+may take after it, and `lines` is how many there were before an earlier try. The answers go back as [lines](#own-lines).
 
 When a version has several images, the device gets one for its own device type before one for every type, and then the one
 with the better status. In a playbook these are variables, such as `upgrade.image.file_name`. The host to work on is
@@ -380,6 +425,19 @@ Danbyte reads the output of the AWX job or the script. A webhook runner sends th
 [`"status": "running"`](automation-targets.md#reporting-the-outcome-from-a-webhook-runner). Report the checksum once, after
 copying, and measure it on the file itself: don't repeat the one Danbyte sent.
 
+### Say how your own checks went {#own-lines}
+
+For each of the [checks](#own-checks) in `checks`, print one line before the install and one after it, with its `id`, then `ok`,
+`bad` or `unknown`, then what you saw:
+
+```text
+danbyte-check: 1 before ok 4 lines
+danbyte-check: 1 after bad 3 lines
+```
+
+For `lines`, begin what you saw with the number: Danbyte keeps it for a retry. Stop when one is `bad` before the install. Use
+`unknown` when the device didn't answer the command. In a readiness check, print `danbyte-ready:` lines instead.
+
 ## Example playbooks {#playbooks}
 
 The folder [`contrib/software-upgrades`](https://github.com/danbyte-net/danbyte/tree/main/contrib/software-upgrades) of
@@ -399,6 +457,8 @@ They are a start, not a product. Read the one for your devices and change it to 
 | Start, continue, retry, go back, check readiness | *run* on software upgrades, *change* on every device still to do, and for a script the right to run it |
 | Read the log of a device | *run* or *approve* on software upgrades, and for a script the right to see it |
 | See the names of ports and checks in a result | *view* on every interface, or IP address, of that device |
+| Save the report | *view* on software upgrades |
 | Pause, cancel | *run* on software upgrades |
+| See, make, change, delete [checks of your own](#own-checks) | *view*, *add*, *change*, *delete* on upgrade checks |
 
 The calls are on [Automation API](../reference/api/automation.md#upgrades).

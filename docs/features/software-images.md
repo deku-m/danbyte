@@ -60,6 +60,21 @@ the file on a server close to them.
     Attached files are not in the [backups](../getting-started/backup-restore.md) of Danbyte, because they are so large. A restore on
     the same server keeps them. On a new server, attach them again. Until then an upgrade says that the file is gone.
 
+### Clean up old files {#clean-up}
+
+The list of software images shows how much room the attached files take, and how much is free on the server. Press **Clean up
+files…** to remove old ones. Those that nothing needs any more are ticked already. A file counts as needed when:
+
+- an upgrade that isn't finished installs it. That one is never removed, also when you tick it;
+- a device or VM runs its version, or it is a target version;
+- the image is *Recommended*;
+- devices came from it less than 30 days ago, and may go back to it;
+- it was attached less than 30 days ago.
+
+Only the file goes. The image stays with its checksum, and you can attach the file again. Danbyte removes nothing by itself.
+
+### With an nginx of your own {#nginx}
+
 With an nginx of your own, add this before its `/api/`. The site of the installer and the Docker image have it:
 
 ```nginx
@@ -109,7 +124,7 @@ The lists of devices and VMs have the columns **Software version** and **Target*
 |---|---|
 | See, make, change, delete images | *view*, *add*, *change*, *delete* on software images |
 | Download the attached file | *view* on software images |
-| Attach or remove a file | *change* on software images |
+| Attach, remove or clean up files | *change* on software images |
 | The same for targets | *view*, *add*, *change*, *delete* on software targets |
 
 A permission for some sites only covers the targets that name one of those sites. The roles made for a site don't include

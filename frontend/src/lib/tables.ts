@@ -197,6 +197,8 @@ const ROWS: Row[] = [
   ["upgrade-devices", "Software upgrade · Devices", "Software & lifecycle", null, sub],
   ["upgrade-candidates", "Software upgrade · Pick devices", "Software & lifecycle", null, sub],
   ["platform-software-images", "Platform · Software images", "Software & lifecycle", "/api/software-images/", sub],
+  ["platform-upgrade-checks", "Platform · Upgrade checks", "Software & lifecycle", "/api/upgrade-checks/", sub],
+  ["software-files", "Software images · Attached files", "Software & lifecycle", null, sub],
   ["platform-software-targets", "Platform · Software targets", "Software & lifecycle", "/api/software-targets/", sub],
   ["eol-products", "End-of-life products", "Software & lifecycle", "/api/eol/custom-products/", { ioType: "eolproduct" }],
   ["eol-product-cycles", "End-of-life product · Cycles", "Software & lifecycle", null, sub],

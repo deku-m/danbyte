@@ -14,9 +14,21 @@
   ansible.builtin.include_tasks: junos_restore.yml
   when: before.facts.version == version and restore != ''
 
+- name: Look at your own checks again
+  ansible.builtin.include_tasks: own.yml
+  vars:
+    moment: after
+  when: before.facts.version == version
+
 - name: Stop here when it runs the version already
   ansible.builtin.meta: end_host
   when: before.facts.version == version
+
+- name: Look at your own checks before it
+  ansible.builtin.include_tasks: own.yml
+  vars:
+    moment: before
+  when: own.before | default(false)
 
 - name: Make a place for the image
   ansible.builtin.tempfile:
@@ -106,3 +118,8 @@
 - name: Put the config back
   ansible.builtin.include_tasks: junos_restore.yml
   when: restore != ''
+
+- name: Look at your own checks after it
+  ansible.builtin.include_tasks: own.yml
+  vars:
+    moment: after

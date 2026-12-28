@@ -21,6 +21,7 @@ import {
   invalidateSoftwareTargets,
 } from "@/components/software-target-dialog"
 import { Button } from "@/components/ui/button"
+import { UpgradeOwnChecks } from "@/components/upgrade-own-checks"
 import { PlanUpgradeButton } from "@/components/plan-upgrade-button"
 
 /** A platform's Software tab (#395): what its devices should run, and the
@@ -31,6 +32,7 @@ export function PlatformSoftwareTab({ platform }: { platform: Platform }) {
     <div className="space-y-8">
       {canDo("softwaretarget", "view") && <Targets platform={platform} />}
       {canDo("softwareimage", "view") && <Images platform={platform} />}
+      <UpgradeOwnChecks platform={platform} />
     </div>
   )
 }

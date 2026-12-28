@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from django.utils import timezone
 
-from . import upgrades
+from . import upgrade_own, upgrades
 from .models import UpgradeDevice, UpgradeJob
 
 S = UpgradeJob.Status
@@ -151,8 +151,9 @@ def go_back(job, user, which, config=True) -> tuple[list, list[dict]]:
         rows = list(new.devices.all())
         for row in rows:
             row.before = first[row.device_id].before
+            row.own = upgrade_own.carry(first[row.device_id])
             row.restore_config = first[row.device_id].saved_config if config else ""
-        UpgradeDevice.objects.bulk_update(rows, ["before", "restore_config"])
+        UpgradeDevice.objects.bulk_update(rows, ["before", "own", "restore_config"])
         if ok:
             if not upgrades.solo(job.tenant):
                 new.approved_by, new.approved_at = job.approved_by, timezone.now()

@@ -326,6 +326,13 @@ export function SoftwareImageForm({
         onChange={setCustomFields}
       />
       <FormFooter
+        writes={
+          file
+            ? "POST /api/software-images/{}/file/"
+            : image?.has_file && !attached
+              ? "DELETE /api/software-images/{}/file/"
+              : undefined
+        }
         onCancel={onCancel}
         submitting={save.isPending}
         submitLabel={image ? "Save changes" : "Create image"}

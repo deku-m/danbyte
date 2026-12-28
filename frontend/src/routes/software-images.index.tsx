@@ -10,6 +10,7 @@ import { buildSoftwareImageColumns } from "@/components/columns/software-image-c
 import { DataTable } from "@/components/data-table"
 import { ListPageShell } from "@/components/list-page-shell"
 import { SafeBulkEditBar } from "@/components/safe-bulk-edit-bar"
+import { SoftwareFilesSummary } from "@/components/software-files-summary"
 import { SoftwareImageDeleteDialog } from "@/components/software-image-delete-dialog"
 import { TableActions } from "@/components/table-actions"
 import { useUrlTableFilters } from "@/components/table-filters"
@@ -85,6 +86,7 @@ function SoftwareImagesPage() {
       actions={<TableActions ioType="softwareimage" />}
       query={query}
       page={query.data}
+      summary={<SoftwareFilesSummary />}
     >
       <DataTable
         data={filteredRows}

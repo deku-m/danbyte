@@ -36,6 +36,10 @@ whether its server has it. On IOS XE also whether the device is in install mode.
 
 They print a line such as `danbyte-step: install` at each step, which Danbyte shows as the progress of the device.
 
+When the platform has checks of your own in Danbyte, they run those commands before the install and again after it, and print a
+line such as `danbyte-check: 1 after ok 4 lines` for each. One that isn't good before stops here, before anything is installed.
+They refuse a command that doesn't begin with `show`, `display`, `get`, `dir` or `info`.
+
 Danbyte then looks at it from the outside: monitoring, ports and neighbours.
 
 ## In AWX

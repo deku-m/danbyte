@@ -19,9 +19,45 @@ const ABOUT: Record<UpgradeFinding["key"], string> = {
   neighbors: "Neighbours",
   bgp: "BGP neighbours",
   ospf: "OSPF neighbours",
+  own: "Your own checks",
+  own_silent: "Your own checks",
 }
 
 type Device = Pick<UpgradeDevice, "status" | "findings">
+
+const OWN = { good: true, wrong: false, unknown: null } as const
+
+/** How the operator's own checks went, before and after. */
+function OwnChecks({ own }: Pick<UpgradeDevice, "own">) {
+  if (!own.length) return null
+  const cell = (s: (typeof own)[number]["before"]) =>
+    s ? <FindingBadge ok={OWN[s]} /> : dash
+  return (
+    <ul className="grid gap-2">
+      {own.map((o) => (
+        <li
+          key={o.name}
+          className="flex flex-wrap items-center gap-x-3 gap-y-1"
+        >
+          <span className="min-w-0 flex-1 basis-40 break-words">
+            {o.name}
+            {o.said && (
+              <span className="block text-xs text-muted-foreground">
+                {o.said}
+              </span>
+            )}
+          </span>
+          <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            Before {cell(o.before)}
+          </span>
+          <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            After {cell(o.after)}
+          </span>
+        </li>
+      ))}
+    </ul>
+  )
+}
 
 /** What the look after the upgrade came to, "" when there was none. */
 export function upgradeCheckLabel({ status, findings }: Device): string {
@@ -51,7 +87,7 @@ export function FindingBadge({ ok }: { ok: boolean | null }) {
 export function UpgradeCheck({
   device,
 }: {
-  device: Device & Pick<UpgradeDevice, "device_name">
+  device: Device & Pick<UpgradeDevice, "device_name" | "own">
 }) {
   const [open, setOpen] = useState(false)
   const label = upgradeCheckLabel(device)
@@ -74,23 +110,26 @@ export function UpgradeCheck({
               How it is after the upgrade, against how it was before.
             </DialogDescription>
           </DialogHeader>
-          <ul className="grid max-h-[60vh] gap-3 overflow-y-auto text-sm">
-            {device.findings.map((f) => (
-              <li key={f.key} className="grid gap-1">
-                <span className="flex items-center gap-2">
-                  <span className="font-medium">{ABOUT[f.key]}</span>
-                  <FindingBadge ok={f.ok} />
-                </span>
-                <span className="text-muted-foreground">{f.text}</span>
-                {f.names.length > 0 && (
-                  <span className="font-mono text-xs break-words">
-                    {f.names.join(", ")}
-                    {f.more > 0 && ` and ${f.more} more`}
+          <div className="grid max-h-[60vh] gap-4 overflow-y-auto text-sm">
+            <ul className="grid gap-3">
+              {device.findings.map((f) => (
+                <li key={f.key} className="grid gap-1">
+                  <span className="flex items-center gap-2">
+                    <span className="font-medium">{ABOUT[f.key]}</span>
+                    <FindingBadge ok={f.ok} />
                   </span>
-                )}
-              </li>
-            ))}
-          </ul>
+                  <span className="text-muted-foreground">{f.text}</span>
+                  {f.names.length > 0 && (
+                    <span className="font-mono text-xs break-words">
+                      {f.names.join(", ")}
+                      {f.more > 0 && ` and ${f.more} more`}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+            <OwnChecks own={device.own} />
+          </div>
         </DialogContent>
       </Dialog>
     </>

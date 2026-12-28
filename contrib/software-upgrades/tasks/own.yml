@@ -1,0 +1,20 @@
+---
+# The checks that you made in Danbyte for this platform. "moment" is before, after or ready.
+# After the install they get some minutes together: neighbours need time to come back.
+- name: Keep until when to wait
+  ansible.builtin.set_fact:
+    own_until: "{{ now(utc=true).timestamp() + (own.minutes | default(0) | int * 60 if moment == 'after' else 0) }}"
+  when: own.list | default([], true) | length > 0
+
+- name: Look at each of them
+  ansible.builtin.include_tasks: own_one.yml
+  loop: "{{ own.list | default([], true) }}"
+  loop_control:
+    loop_var: check
+    label: "{{ check.name }}"
+
+- name: Stop here when one isn't good before the install
+  ansible.builtin.assert:
+    that: own_wrong | default(false) is false
+    fail_msg: Nothing was installed, because not all of your own checks passed.
+  when: moment == 'before'

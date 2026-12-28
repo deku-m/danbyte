@@ -56,6 +56,26 @@
     seen: "{{ there if copied is skipped else copied }}"
     said: "{{ seen.stdout | default([seen.msg | default('')], true) | first | string }}"
     measured: "{{ said | regex_findall('(?:^|[= ])([0-9a-fA-F]{32,128})(?![0-9a-fA-F])') | first | default('') }}"
+    # Your own checks (tasks/own.yml): what the device answered, and what that means.
+    own: "{{ hostvars['localhost'].todo_now.checks | default({}, true) }}"
+    own_by: "{{ 'junos' if system == 'junos' else 'cli' }}"
+    own_said: "{{ own_answer.stdout | default(none) }}"
+    own_lines: "{{ (own_said | default('', true) | string).splitlines() | map('trim') | select | list | length }}"
+    own_had: "{{ own_counts[check.id] | default(check.lines, true) if own_counts is defined else check.lines }}"
+    own_state: >-
+      {{ 'bad' if own_said is none
+      else ('ok' if check.text in own_said | string else 'bad') if check.expect == 'contains'
+      else ('bad' if check.text in own_said | string else 'ok') if check.expect == 'lacks'
+      else 'ok' if moment == 'before'
+      else 'unknown' if own_had is none or own_had | string == ''
+      else 'ok' if own_lines | int >= own_had | int else 'bad' }}
+    own_good: "{{ own_state != 'bad' }}"
+    own_text: >-
+      {{ "The device didn't answer the command" if own_said is none
+      else own_lines ~ ' lines' if check.expect == 'lines'
+      else 'The text is in the answer' if check.text in own_said | string else 'The text is not in the answer' }}
+    # Every 20 seconds, until the time that they have together is over.
+    own_tries: "{{ [((own_until | float - now(utc=true).timestamp()) / 20) | int, 1] | max }}"
     # Files on the device: where its config goes before the install, and the one to put back when it
     # goes back to its old version.
     save_as: "{{ hostvars['localhost'].todo_now.config.save_as | default('') }}"

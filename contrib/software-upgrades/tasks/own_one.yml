@@ -1,0 +1,30 @@
+---
+# One check of your own. Nothing but a command that shows something is sent to the device.
+- name: Refuse a command that could do more than show
+  ansible.builtin.assert:
+    that: check.command is match('^(show|display|get|dir|info)( [^;&<>`\\r\\n]*)?$(?!\\n)', ignorecase=true)
+    fail_msg: "This isn't a command that only shows something: {{ check.command }}"
+
+# In a file each: a runner needs only the collections of the systems it upgrades.
+- name: Ask the device
+  ansible.builtin.include_tasks: "own_ask_{{ own_by }}.yml"
+
+- name: Keep the number of lines from before
+  ansible.builtin.set_fact:
+    own_counts: "{{ own_counts | default({}) | combine({check.id: own_lines | int}) }}"
+  when: moment == 'before' and check.expect == 'lines' and own_said is not none
+
+- name: Remember that one isn't good
+  ansible.builtin.set_fact:
+    own_wrong: true
+  when: not own_good
+
+- name: Tell Danbyte how it went
+  ansible.builtin.debug:
+    msg: "danbyte-check: {{ check.id }} {{ moment }} {{ own_state }} {{ own_text }}"
+  when: moment != 'ready'
+
+- name: Tell Danbyte whether it would pass
+  ansible.builtin.debug:
+    msg: "danbyte-ready: {{ {'ok': 'ok', 'bad': 'bad', 'unknown': 'note'}[own_state] }} {{ check.name }}: {{ own_text }}"
+  when: moment == 'ready'

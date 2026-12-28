@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Check,
   ClipboardCheck,
+  FileText,
   Pause,
   Play,
   RotateCcw,
@@ -413,6 +414,13 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
       presence={{ type: "upgradejob", id: j.id }}
       actions={
         <>
+          {(j.started_at || final) && (
+            <Button size="sm" variant="outline" asChild>
+              <a href={`/api/upgrades/${j.id}/report/`} download>
+                <FileText className="h-3.5 w-3.5" /> Report
+              </a>
+            </Button>
+          )}
           {canRun && !final && !j.why_not_ready && (
             <Button
               writes="POST /api/upgrades/{}/ready/"

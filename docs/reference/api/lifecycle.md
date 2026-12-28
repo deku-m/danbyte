@@ -51,6 +51,8 @@ back.
 | `POST /api/software-images/bulk-update/`, `bulk-delete/` | See [Bulk calls](../api.md#bulk-calls) |
 | `POST /api/software-images/<id>/file/` | Attach the file, as the form field `file`. With `checksum`, another file is refused. Danbyte sets `size_bytes` and `checksum` |
 | `GET`, `DELETE /api/software-images/<id>/file/` | Download or remove it. `has_file` says whether there is one |
+| `GET /api/software-images/files/` | The attached files that you can see, with their size, the free disk space, and in `needed` why a file is still needed. Empty when nothing needs it |
+| `POST /api/software-images/remove-files/` | Removes the files of the images in `ids`, not the images. Answers with `removed`, `bytes`, and `kept` with why |
 | `/api/software-targets/` | Filters: `platform`, `site`. At least one of `site_id`, `role_id` and `device_type_id` |
 
 - `status` is `recommended`, `allowed`, `deprecated` or `blocked`.

@@ -30,3 +30,8 @@
   ansible.builtin.include_tasks: check_server.yml
   vars:
     answer: "{{ ping_says.stdout | default(['no'], true) | first | string | default('no', true) }}"
+
+- name: Look at your own checks
+  ansible.builtin.include_tasks: own.yml
+  vars:
+    moment: ready

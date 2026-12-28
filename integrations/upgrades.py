@@ -38,6 +38,7 @@ from django.utils import timezone
 
 from . import upgrade_backup as backup
 from . import upgrade_checks as checks
+from . import upgrade_own as own
 from . import upgrade_pairs as pairs
 from . import upgrade_progress as progress
 from . import upgrade_ready as ready
@@ -159,10 +160,12 @@ def stacked(devices) -> dict:
 
 
 def version_unsure(job, row) -> bool:
-    """Whether a device that goes back has something to do even when Danbyte has
-    the old version for it: that can be from before its upgrade, because Danbyte
-    doesn't read that device, or its configuration wasn't put back yet."""
-    return bool(job.back_of_id) and (
+    """Whether a device has something to do even when Danbyte has the version for
+    it already. One that goes back: that can be from before its upgrade, because
+    Danbyte doesn't read that device, or its configuration wasn't put back yet.
+    Any: an own check didn't pass after the install, and only the runner can
+    look again."""
+    return own.wrong_after(row) or bool(job.back_of_id) and (
         not row.before.get("snmp") or bool(row.restore_config))
 
 
@@ -366,14 +369,15 @@ def _collect(job) -> None:
             _look(job, row)
             continue
         run = row.deploy_run
-        news = progress.read(row, progress.text_of(run))
-        if wrong := progress.wrong_file(row):
+        text = progress.text_of(run)
+        news = [progress.read(row, text), own.read(row, text)]
+        if wrong := progress.wrong_file(row) or own.wrong_before(row):
             _wrong_file(run, wrong)
             row.status, row.detail, row.finished_at = "failed", wrong, timezone.now()
             row.save()
             continue
         if run is not None and run.status not in run.FINAL_STATUSES:
-            if news:
+            if any(news):
                 row.detail = ""
                 row.save()
             continue
@@ -428,7 +432,8 @@ def _wrong_file(run, why) -> None:
 
 def on_progress(run_id) -> str:
     """A webhook runner reported lines. Returns the status of its run, which is
-    ``failed`` when it has the wrong file: a runner that listens stops there."""
+    ``failed`` when it has the wrong file, or an own check that isn't good before
+    the install: a runner that listens stops there."""
     from .models import UpgradeDevice
 
     row = (UpgradeDevice.objects.select_related("job", "copy_run__script_run")
@@ -442,8 +447,10 @@ def on_progress(run_id) -> str:
            .filter(deploy_run_id=run_id).first())
     if row is None:
         return "launched"
-    progress.read(row, progress.text_of(row.deploy_run))
-    wrong = progress.wrong_file(row)
+    text = progress.text_of(row.deploy_run)
+    progress.read(row, text)
+    own.read(row, text)
+    wrong = progress.wrong_file(row) or own.wrong_before(row)
     if wrong:
         _wrong_file(row.deploy_run, wrong)
     enqueue_advance(row.job_id, row.job.tenant_id)
@@ -458,11 +465,14 @@ def _look(job, row) -> None:
         row.save()
         return
     row.findings = checks.compare(row, job.version)
+    seen, row.findings = checks.verdict(row.findings), [*row.findings, *own.findings(row)]
     late = now >= row.installed_at + timedelta(minutes=job.settle_minutes)
     # Nothing to compare with is only known once it was asked.
     asked = row.snmp is not None or late
-    if checks.verdict(row.findings) is not False and asked:
-        row.status, row.finished_at = "succeeded", now
+    if seen is not False and asked:
+        # What the runner said of the own checks doesn't turn by waiting.
+        row.status = "failed" if own.wrong_after(row) else "succeeded"
+        row.finished_at = now
         row.detail = checks.sentence(row.findings)
     elif late:
         row.status, row.finished_at = "failed", now
@@ -750,7 +760,9 @@ def _start_batch(job, rows, not_now=None) -> list[tuple]:
             row.save()
             continue
         # Going back is measured against how it was before the first upgrade.
-        known = job.back_of_id and row.before
+        # So is one that only has its own checks done again.
+        again = own.wrong_after(row)
+        known = (job.back_of_id or again) and row.before
         if (job.check_devices or job.backup_config) and not looked and not known:
             row.status, row.phase, row.detail, row.snmp = "running", "before", "", None
             row.before, row.findings = {}, []
@@ -767,6 +779,9 @@ def _start_batch(job, rows, not_now=None) -> list[tuple]:
         # Files on the device: the runner makes the first and puts back the second.
         context["config"] = {"save_as": progress.config_file(row),
                              "restore": row.restore_config}
+        mine_too = own.begin(job, row.own, again)
+        context["checks"] = own.payload(
+            mine_too, not (job.back_of_id or again), job.settle_minutes)
         if found := _code(context):
             row.status, row.finished_at = "failed", now
             row.detail = (f"{found} has {{{{ or {{% in it, which Ansible would run as code. "
@@ -780,7 +795,9 @@ def _start_batch(job, rows, not_now=None) -> list[tuple]:
             result_deadline=now + timedelta(minutes=job.timeout_minutes),
         )
         row.status, row.phase, row.detail, row.snmp = "running", "install", "", None
-        row.from_version = device.software_version
+        if not again:
+            row.from_version = device.software_version
+        row.own = mine_too
         row.image_file, row.image_checksum = image.file_name, image.checksum
         row.steps, row.checksum_found = {}, ""
         row.deploy_run = run
@@ -998,7 +1015,8 @@ def retry(job, user) -> int:
             n += 1
         # Installed, and not on the wrong version: only its check is done again.
         installed = row.phase == "after" and not row.went_back_to and not any(
-            f["key"] == "version" and f["ok"] is False for f in row.findings)
+            f["key"] == "version" and f["ok"] is False for f in row.findings
+        ) and not own.wrong_after(row)
         row.phase = "after" if installed else ""
         row.status, row.detail, row.finished_at = "pending", "", None
         row.findings, row.went_back_to = [], ""

@@ -11,6 +11,9 @@
       "checksum_type": "md5",
       "source_url": "https://files.example.com/cat9k_iosxe.17.09.05.SPA.bin"
     },
-    "config": {"save_as": "danbyte-0123456789ab-1.cfg", "restore": ""}
+    "config": {"save_as": "danbyte-0123456789ab-1.cfg", "restore": ""},
+    "checks": {"before": true, "minutes": 15, "list": [
+      {"id": "1", "name": "No failed parts", "command": "show environment all", "expect": "lacks", "text": "FAILED", "lines": null}
+    ]}
   }
 }

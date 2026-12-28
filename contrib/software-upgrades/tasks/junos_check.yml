@@ -29,3 +29,8 @@
   ansible.builtin.include_tasks: check_server.yml
   vars:
     answer: ""
+
+- name: Look at your own checks
+  ansible.builtin.include_tasks: own.yml
+  vars:
+    moment: ready

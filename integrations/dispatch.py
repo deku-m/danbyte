@@ -385,12 +385,13 @@ def connect() -> None:
         DeployPipelineRun,
         DeployPipelineStep,
         DeployRun,
+        UpgradeCheck,
         UpgradeJob,
         Webhook,
     )
 
     skip = {AutomationTarget, DeployRun, Webhook, DeployPipeline, DeployPipelineRun,
-            DeployPipelineStep, UpgradeJob}
+            DeployPipelineStep, UpgradeCheck, UpgradeJob}
     for slug, entry in _registry().items():
         model = entry["model"]
         if model in skip:

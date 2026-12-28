@@ -454,6 +454,7 @@ _ENTRIES: list[tuple[str, str, str]] = [
     ("integrations.DeployPipeline", "Deploy pipelines", "Integrations"),
     ("integrations.DeployPipelineRun", "Deploy pipeline runs", "Integrations"),
     ("integrations.UpgradeJob", "Software upgrades", "Integrations"),
+    ("integrations.UpgradeCheck", "Upgrade checks", "Integrations"),
     ("integrations.DeviceConfigSnapshot", "Device config snapshots", "Integrations"),
     ("integrations.DeviceConfigState", "Device config state", "Integrations"),
     ("integrations.WindowsServerConnection", "Windows server connections", "Integrations"),

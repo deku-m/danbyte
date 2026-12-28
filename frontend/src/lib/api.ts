@@ -14706,8 +14706,53 @@ export interface LifecycleOverview {
 export type SoftwareImageStatus =
   "recommended" | "allowed" | "deprecated" | "blocked"
 
-/** A file of a platform's software (#395). Danbyte keeps what is known about
- * it, never the file. */
+/** An attached software file, for the clean-up. */
+export interface SoftwareFile {
+  id: string
+  version: string
+  file_name: string
+  platform: string
+  bytes: number
+  /** Why it is still needed; "" when nothing needs it. */
+  needed: string
+  /** The caller may remove it. */
+  removable: boolean
+}
+
+export interface SoftwareFiles {
+  count: number
+  bytes: number
+  /** Null for who can't change an image. */
+  free_bytes: number | null
+  files: SoftwareFile[]
+}
+
+/** A check of the operator's own, before and after an upgrade (#395). */
+export interface UpgradeOwnCheck {
+  id: string
+  platform: { id: string; name: string }
+  name: string
+  command: string
+  expect: "contains" | "lacks" | "lines"
+  expect_display: string
+  text: string
+  enabled: boolean
+  permissions?: { change: boolean; delete: boolean }
+  created_at: string
+  updated_at: string
+}
+
+export interface UpgradeOwnCheckWritePayload {
+  platform_id: string
+  name: string
+  command: string
+  expect: UpgradeOwnCheck["expect"]
+  text: string
+  enabled: boolean
+}
+
+/** A file of a platform's software (#395): what is known about it, and the file
+ * itself when somebody attached it. */
 export interface SoftwareImage {
   id: string
   numid: number | null
@@ -14809,7 +14854,16 @@ export interface UpgradeJob {
 
 /** One thing Danbyte looked at after an upgrade. */
 export interface UpgradeFinding {
-  key: "version" | "checks" | "ports" | "loose" | "neighbors" | "bgp" | "ospf"
+  key:
+    | "version"
+    | "checks"
+    | "ports"
+    | "loose"
+    | "neighbors"
+    | "bgp"
+    | "ospf"
+    | "own"
+    | "own_silent"
   /** Null: Danbyte can't tell, or it is only mentioned. */
   ok: boolean | null
   text: string
@@ -14862,6 +14916,13 @@ export interface UpgradeDevice {
   ready_at: string | null
   /** The devices that back it up, as far as the caller can see them. */
   partners: { id: string; name: string }[]
+  /** The operator's own checks; null while the runner said nothing. */
+  own: {
+    name: string
+    before: "good" | "wrong" | "unknown" | null
+    after: "good" | "wrong" | "unknown" | null
+    said: string
+  }[]
   /** Another upgrade started to put it back on this version since. */
   went_back_to: string
   /** The file on the device with its config from before the upgrade, and the

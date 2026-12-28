@@ -9,6 +9,12 @@
   ansible.builtin.include_tasks: iosxe_restore.yml
   when: runs == wanted and restore != ''
 
+- name: Look at your own checks again
+  ansible.builtin.include_tasks: own.yml
+  vars:
+    moment: after
+  when: runs == wanted and not copy_only
+
 - name: Stop here when it runs the version already
   ansible.builtin.meta: end_host
   when: runs == wanted
@@ -65,6 +71,12 @@
   ansible.builtin.meta: end_host
   when: copy_only
 
+- name: Look at your own checks before it
+  ansible.builtin.include_tasks: own.yml
+  vars:
+    moment: before
+  when: own.before | default(false)
+
 - name: Save the config on the device, to go back to
   when: save_as != ''
   block:
@@ -116,3 +128,8 @@
 - name: Put the config back
   ansible.builtin.include_tasks: iosxe_restore.yml
   when: restore != ''
+
+- name: Look at your own checks after it
+  ansible.builtin.include_tasks: own.yml
+  vars:
+    moment: after
