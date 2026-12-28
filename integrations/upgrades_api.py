@@ -494,6 +494,10 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
                 or instance.devices.filter(
                     Q(status="running") | Q(copy_state="running")).exists()):
             raise ValidationError({"detail": "This upgrade is still going. Cancel it first."})
+        # That one still needs to know what it goes back from.
+        if instance.went_back.exclude(status__in=UpgradeJob.FINAL).exists():
+            raise ValidationError({"detail": "Devices still go back from this upgrade. Finish or "
+                                             "cancel that upgrade first."})
         super().perform_destroy(instance)
 
     def _act(self, request, when, check, do):

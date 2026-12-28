@@ -68,6 +68,10 @@ def _sort(job, user, which) -> tuple[dict, list[dict]]:
 
     seen, mine = may("view"), may("change")
     busy, stack = upgrades.busy_devices(ids), upgrades.stacked(mine.values())
+    since = upgrades.upgraded_since(job, rows)
+    back = dict(UpgradeDevice.objects.filter(
+        job__back_of=job, device_id__in=ids, status="succeeded").order_by("finished_at")
+        .values_list("device_id", "finished_at"))
     images, groups, skipped = {}, {}, []
     for row in rows:
         version, device = row.from_version, mine.get(row.device_id)
@@ -76,6 +80,10 @@ def _sort(job, user, which) -> tuple[dict, list[dict]]:
         unsure = not row.before.get("snmp")
         if device is None:
             why = "You may not change this device."
+        elif device.pk in since:
+            why = f"It was upgraded later, in {since[device.pk].name}. Go back from there."
+        elif device.pk in back and back[device.pk] > row.started_at:
+            why = "It went back already."
         elif device.software_version == version and not unsure:
             why = f"Danbyte last read {version} on it, so there is nothing to go back from."
         else:
@@ -134,9 +142,6 @@ def go_back(job, user, which) -> tuple[list, list[dict]]:
         for row in rows:
             row.before = before[row.device_id]
         UpgradeDevice.objects.bulk_update(rows, ["before"])
-        for row, _device in pairs:
-            row.went_back_to = version
-            row.save(update_fields=["went_back_to", "updated_at"])
         if ok:
             if not upgrades.solo(job.tenant):
                 new.approved_by, new.approved_at = job.approved_by, timezone.now()

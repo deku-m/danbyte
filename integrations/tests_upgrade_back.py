@@ -124,6 +124,53 @@ class GoBack(_Old, _Base):
         self.as_(far, self.other)
         self.assertEqual(self.client.post(f"{URL}{job.pk}/go-back/").status_code, 404)
 
+    def test_not_from_before_a_later_upgrade(self):
+        job = self.done("successful", "failed")
+        SoftwareImage.objects.create(
+            tenant=self.tenant, platform=self.platform, version="3", file_name="three.bin",
+            checksum="e" * 64, status="allowed")
+        Device.objects.filter(pk__in=[d.pk for d in self.devs[:2]]).update(software_version="2")
+        later = self.go(self.devs[:2], version="3", first_devices=0, check_devices=False,
+                        name="Later")
+        self.end(later)
+        Device.objects.filter(pk__in=[d.pk for d in self.devs[:2]]).update(software_version="3")
+        self.assertIn("upgraded later, in Later", str(self.back(job, "all", code=400)))
+        n = len(self.launch)
+        self.act(job, "retry")
+        self.assertEqual(len(self.launch), n)
+        self.assertIn("upgraded later, in Later", job.devices.get(status="failed").detail)
+
+    def test_only_once(self):
+        job = self.done("failed", devices=1)
+        self.end(self.new(self.back(job)))
+        self.assertIn("went back already", str(self.back(job, code=400)))
+
+    def test_one_that_waits_has_not_gone_back(self):
+        job = self.done("failed", devices=1)
+        self.old.source_url = "https://files.example/moved/one.bin"
+        self.old.save()
+        new = self.new(self.back(job))
+        self.assertEqual(job.devices.get().went_back_to, "")
+        self.as_(self.maker)
+        grant(self.maker, self.tenant, "upgradejob", ["view", "change", "delete", "run"])
+        r = self.client.delete(f"{URL}{job.pk}/")
+        self.assertEqual(r.status_code, 400, r.content)
+        self.act(new, "cancel")
+        self.assertEqual(job.devices.get().went_back_to, "")
+        self.assertEqual(self.client.delete(f"{URL}{job.pk}/").status_code, 204)
+
+    def test_changing_it_keeps_how_it_was(self):
+        job = self.done("failed", devices=1)
+        job.devices.update(before={"snmp": True, "ports": []})
+        Device.objects.filter(pk=self.devs[0].pk).update(software_version="2")
+        self.old.source_url = "https://files.example/moved/one.bin"
+        self.old.save()
+        new = self.new(self.back(job))
+        self.as_(self.maker)
+        r = self.client.patch(f"{URL}{new.pk}/", {"description": "x"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(new.devices.get().before, {"snmp": True, "ports": []})
+
     def test_a_retry_installs_again(self):
         job = self.done("failed")
         new = self.new(self.back(job))

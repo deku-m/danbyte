@@ -52,6 +52,9 @@ AWX_OK = "successful"
 AWX_BAD = ("failed", "error", "canceled")
 #: AWX jobs asked about in one tick.
 POLL_LIMIT = 200
+#: One that couldn't start within this after its start time, because Danbyte was
+#: down, doesn't start by itself anymore: people may be at work by then.
+TOO_LATE = timedelta(hours=1)
 
 
 # ── what may be upgraded ─────────────────────────────────────────────────────
@@ -123,6 +126,19 @@ def busy_devices(device_ids, but=None, running=False) -> dict:
     return {r.device_id: r.job for r in rows}
 
 
+def upgraded_since(job, rows) -> dict:
+    """``{device id: job}`` of the devices that a later upgrade had its hands on,
+    so what this one knows of them is old. Going back from ``job`` isn't one."""
+    from .models import UpgradeDevice
+
+    since = {r.device_id: r.started_at for r in rows if r.device_id and r.started_at}
+    later = (UpgradeDevice.objects.filter(
+        device_id__in=since, phase__in=("install", "after"), started_at__isnull=False)
+        .exclude(job_id=job.pk).exclude(job__back_of_id=job.pk)
+        .select_related("job").order_by("started_at"))
+    return {r.device_id: r.job for r in later if r.started_at > since[r.device_id]}
+
+
 def stacked(devices) -> dict:
     """``{device id: stack name}`` of the members of a stack that aren't its
     master. A stack is upgraded as one, through its master."""
@@ -171,13 +187,16 @@ def why_not_device(device, platform_id, version, images, busy, stack, unsure=Fal
 
 
 def lay_out(job, devices) -> None:
-    """The rows of a job that hasn't started: ``devices`` in order, in batches."""
+    """The rows of a job that hasn't started: ``devices`` in order, in batches.
+    One that goes back keeps how a device was before the first upgrade."""
     from .models import UpgradeDevice
 
+    before = dict(job.devices.values_list("device_id", "before")) if job.back_of_id else {}
     job.devices.all().delete()
     UpgradeDevice.objects.bulk_create([
         UpgradeDevice(job=job, device=d, device_name=d.name or str(d.pk), position=n,
-                      batch=batch_of(job, n), from_version=d.software_version)
+                      batch=batch_of(job, n), from_version=d.software_version,
+                      before=before.get(d.pk) or {})
         for n, d in enumerate(devices)
     ])
 
@@ -574,6 +593,12 @@ def _may_go(job) -> bool:
     if why := _why_stop(job) or never:
         _set(job, job.Status.PAUSED, why)
         return False
+    # A maintenance says itself until when.
+    if (may and job.status == job.Status.SCHEDULED and job.start_at and not job.in_window
+            and timezone.now() > job.start_at + TOO_LATE):
+        _set(job, job.Status.PAUSED, "Danbyte wasn't running at its start time, more than an hour "
+                                     "ago. Continue to start it now.")
+        return False
     if not may and job.status != job.Status.SCHEDULED:
         _set(job, job.Status.SCHEDULED)
     return may
@@ -659,6 +684,7 @@ def _start_batch(job, rows) -> list[tuple]:
     images = images_of(job.platform_id, job.version)
     busy = busy_devices(ids, but=job.pk, running=True)
     stack = stacked(devices.values())
+    since = upgraded_since(job, [r for r in rows if r.status != "running"])
     starts = []
     for row in rows:
         device = devices.get(row.device_id)
@@ -670,6 +696,8 @@ def _start_batch(job, rows) -> list[tuple]:
             why = "The device was deleted."
         elif device.pk not in mine:
             why = f"{job.started_by.get_username()} may not change this device."
+        elif device.pk in since:
+            why = f"It was upgraded later, in {since[device.pk].name}."
         elif row.phase == "after":
             # It was installed and only the check after it failed: check again.
             row.status, row.detail, row.installed_at, row.snmp = "running", "", now, None
@@ -727,6 +755,8 @@ def _start_batch(job, rows) -> list[tuple]:
         row.steps, row.checksum_found = {}, ""
         row.deploy_run = run
         row.save()
+        if job.back_of_id:
+            job.back_of.devices.filter(device=device).update(went_back_to=job.version)
         starts.append((str(run.pk), str(job.target_id), str(device.pk),
                        {EVENT: context}, str(job.started_by_id)))
     return starts

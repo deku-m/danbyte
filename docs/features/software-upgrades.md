@@ -80,6 +80,9 @@ Start are still allowed to do this, that the image isn't blocked, and that the d
 Fill in **Start at** and have the upgrade approved. Then press **Schedule**: it becomes *Scheduled*, and starts by itself
 within a minute of that time. You don't have to be there.
 
+If Danbyte itself was down at that time, it still starts when it is back within an hour. After that it pauses and tells you,
+so that nothing restarts while people work. With a maintenance, that decides until when.
+
 It never starts when nobody pressed **Schedule**. If the time passes while it still waits for that or for approval, whoever
 works on it gets a [message](#messages). It then starts as soon as somebody presses **Start**.
 
@@ -236,7 +239,9 @@ maintenance, so think of your alerts. After it, the device is compared with how 
   says whether it is, so look at that before you start.
 - It needs no new approval: who approved the upgrade approved the way back with it. When the image of the old version was
   changed or added after that, somebody else must approve first.
-- A device on which Danbyte still reads the old version is left out.
+- A device on which Danbyte still reads the old version is left out. So is one that went back already, or that a later upgrade had: go back
+  from that one.
+- You can't delete the first upgrade while devices still go back from it.
 
 !!! warning
     The configuration isn't put back. An older version can refuse or drop settings that the newer one wrote. Take the

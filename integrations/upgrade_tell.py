@@ -1,6 +1,6 @@
 """Who hears of a software upgrade, and when (#395): it waits for approval, it is
-approved, an image could not be copied ahead, it should have started, it paused by itself, or it is over. What a person does to it (pause,
-cancel) tells nobody.
+approved, an image could not be copied ahead, it should have started, it paused by
+itself, or it is over. What a person does to it (pause, cancel) tells nobody.
 
 * The people: a line in the bell, and a mail unless they turned that off
   (``notify_upgrades``). For an approval those who can give it, otherwise who

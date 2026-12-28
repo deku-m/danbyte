@@ -403,6 +403,15 @@ class StartAt(_Base):
         self.tick(job)
         self.assertEqual((job.status, self.rows(job)), ("running", "r"))
 
+    def test_not_hours_too_late(self):
+        job = self.go(self.devs[:1], start_at=self.at(hours=2))
+        UpgradeJob.objects.update(start_at=timezone.now() - timedelta(hours=3))
+        self.tick(job)
+        self.assertEqual((job.status, self.launch), ("paused", []))
+        self.assertIn("wasn't running", job.detail)
+        self.act(job, "start")
+        self.assertEqual((job.status, self.rows(job)), ("running", "r"))
+
     def test_not_without_start(self):
         job = self.make(self.devs[:1], start_at=self.at(hours=2))
         self.act(job, "approve", self.boss)

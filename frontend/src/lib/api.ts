@@ -14803,7 +14803,7 @@ export interface UpgradeDevice {
   /** Its image, copied ahead of the maintenance. */
   copy_state: "" | "running" | "done" | "failed"
   copy_detail: string
-  /** It was put back on this version since. */
+  /** Another upgrade started to put it back on this version since. */
   went_back_to: string
   attempt: number
   started_at: string | null
