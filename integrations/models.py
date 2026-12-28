@@ -446,6 +446,10 @@ class UpgradeJob(NumIdMixin, TimestampedModel):
     #: How long a device may take to be as it was, once the runner is done.
     settle_minutes = models.PositiveIntegerField(default=15, db_default=15)
 
+    #: No device starts before this, once somebody pressed Start.
+    start_at = models.DateTimeField(null=True, blank=True)
+    #: Somebody was told that ``start_at`` passed and nobody had pressed Start.
+    late_told = models.BooleanField(default=False, db_default=False)
     #: Devices start only while this maintenance is on. ``in_window`` stays
     #: when it is deleted, so that the job doesn't start at any time instead.
     maintenance = models.ForeignKey(

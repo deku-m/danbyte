@@ -11,6 +11,7 @@ import uuid
 
 from django.db import transaction
 from django.db.models import Count, Q
+from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -159,6 +160,7 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
         fields = [
             "id", "name", "description", "platform", "platform_id", "version",
             "target", "target_id", "maintenance", "maintenance_id", "in_window",
+            "start_at",
             "notify_channels", "notify_channel_ids",
             "copy_ahead", "backup_config", "device_ids", "first_devices", "pause_after_first", "batch_size",
             "max_failures", "timeout_minutes", "check_devices", "settle_minutes", "status", "status_display", "detail",
@@ -260,10 +262,21 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
                     {"maintenance_id": "Choose a maintenance, not an outage."})
             if why := upgrades.window(UpgradeJob(in_window=True, maintenance=event))[1]:
                 raise serializers.ValidationError({"maintenance_id": why})
+        start = attrs.get("start_at")
+        if start is not None and start != getattr(now, "start_at", None) and (
+                start <= timezone.now()):
+            raise serializers.ValidationError({"start_at": "Choose a time in the future."})
+        start = attrs["start_at"] if "start_at" in attrs else getattr(now, "start_at", None)
         window = attrs["maintenance"] if "maintenance" in attrs else getattr(now, "maintenance", None)
-        if attrs.get("copy_ahead", getattr(now, "copy_ahead", False)) and window is None:
+        if attrs.get("copy_ahead", getattr(now, "copy_ahead", False)) and (
+                window is None and start is None):
             raise serializers.ValidationError(
-                {"copy_ahead": "Choose a maintenance: the image is copied while it waits for that."})
+                {"copy_ahead": "Choose a start time or a maintenance: the image is copied while it "
+                               "waits for that."})
+        if window is not None and start is not None and upgrades.window(
+                UpgradeJob(in_window=True, maintenance=window), start)[1]:
+            raise serializers.ValidationError(
+                {"start_at": f"The maintenance {window.name} is over by then."})
         busy = upgrades.busy_devices([d.pk for d in devices], but=now and now.pk)
         stack = upgrades.stacked(devices)
         wrong = [f"{d.name}: {why}" for d in devices if (why := upgrades.why_not_device(
@@ -287,7 +300,8 @@ class UpgradeJobSerializer(ObjectPermsSerializerMixin, NumIdModelSerializer):
             data["in_window"] = data["maintenance"] is not None
         # Any change needs a new look.
         data.update(status=UpgradeJob.Status.WAITING, approved_by=None, approved_at=None,
-                    approved_images="", approved_back={}, changed_by=self.context["request"].user)
+                    approved_images="", approved_back={}, late_told=False,
+                    changed_by=self.context["request"].user)
         return devices
 
     @transaction.atomic

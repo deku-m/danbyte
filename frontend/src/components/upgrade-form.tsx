@@ -25,6 +25,7 @@ import {
   FormColumn,
   FormColumns,
   FormCombobox,
+  FormDateTime,
   FormFooter,
   FormSection,
   FormText,
@@ -78,6 +79,7 @@ export function UpgradeForm({
   const [check, setCheck] = useState(job?.check_devices ?? true)
   const [settle, setSettle] = useState(String(job?.settle_minutes ?? 15))
 
+  const [startAt, setStartAt] = useState(job?.start_at ?? "")
   const [backup, setBackup] = useState(job?.backup_config ?? false)
   const [copyAhead, setCopyAhead] = useState(job?.copy_ahead ?? false)
   const [channels, setChannels] = useState<string[]>(
@@ -141,6 +143,7 @@ export function UpgradeForm({
         version: version ?? "",
         target_id: targetId ?? "",
         maintenance_id: maintenanceId,
+        start_at: startAt || null,
         device_ids: [...devices],
         first_devices: Number(first),
         pause_after_first: pause,
@@ -150,7 +153,7 @@ export function UpgradeForm({
         check_devices: check,
         settle_minutes: Number(settle),
         backup_config: backup,
-        copy_ahead: copyAhead && !!maintenanceId,
+        copy_ahead: copyAhead && (!!maintenanceId || !!startAt),
         // Left as they are by somebody who can't see them.
         ...(seesChannels ? { notify_channel_ids: channels } : {}),
       }
@@ -268,6 +271,14 @@ export function UpgradeForm({
         </FormColumn>
         <FormColumn>
           <FormSection title="How it goes" card>
+            <FormDateTime
+              label="Start at"
+              value={startAt}
+              onChange={setStartAt}
+              clearable
+              info="Somebody presses Schedule before that. Empty: it starts when you press Start, or with the maintenance."
+              error={fieldErrors.start_at}
+            />
             <FormCombobox
               label="Maintenance"
               value={maintenanceId}
@@ -278,18 +289,18 @@ export function UpgradeForm({
                   ? `${e.name} (${e.recurrence_summary})`
                   : e.name,
               }))}
-              placeholder="None, starts when you press Start"
+              placeholder="None"
               searchPlaceholder="Search maintenance…"
               emptyText="No open maintenance."
               info="Devices start only while it is on. A device that is busy when it ends still finishes."
               error={fieldErrors.maintenance_id}
             />
-            {maintenanceId && (
+            {(maintenanceId || startAt) && (
               <FormCheckbox
-                label="Copy the image before the maintenance"
+                label="Copy the image ahead"
                 checked={copyAhead}
                 onChange={setCopyAhead}
-                hint="Begins when you press Start. Your automation must know how to only copy"
+                hint="Begins when you press Schedule. Your automation must know how to only copy"
               />
             )}
             <FormText

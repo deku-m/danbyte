@@ -14722,6 +14722,8 @@ export interface UpgradeJob {
     starts_at?: string | null
     ends_at?: string | null
   } | null
+  /** No device starts before this. */
+  start_at: string | null
   first_devices: number
   pause_after_first: boolean
   batch_size: number
@@ -14861,6 +14863,7 @@ export interface UpgradeJobWritePayload {
   version: string
   target_id: string
   maintenance_id: string | null
+  start_at: string | null
   device_ids: string[]
   first_devices: number
   pause_after_first: boolean

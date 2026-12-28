@@ -50,8 +50,9 @@ There are [example playbooks](#playbooks) to start from.
 
 | Field | |
 |---|---|
+| **Start at** | No device starts before this date and time, in your own time zone. See [Schedule it](#schedule) |
 | **Maintenance** | Devices start only while this [maintenance](maintenance.md) is on, and has a status that mutes alerts, such as *Confirmed*. A repeating one works too: the rest continues the next time. A device that is busy when it ends still finishes |
-| **Copy the image before the maintenance** | See [Copy the image ahead](#copy-ahead) |
+| **Copy the image ahead** | See [Copy the image ahead](#copy-ahead) |
 | **Devices that go first** | They go alone. When one of them fails, the upgrade stops. With 0 there is no first batch |
 | **Wait for me after the first** | The rest starts when somebody presses **Continue** |
 | **Devices at the same time after that** | The next batch starts when all of the one before are done |
@@ -74,24 +75,38 @@ that already started pauses then. To do without, turn on **Upgrades without appr
 Then press **Start**. Before each batch, Danbyte checks again that the integration, the target and the person who pressed
 Start are still allowed to do this, that the image isn't blocked, and that the device doesn't run the version already.
 
+## Schedule it {#schedule}
+
+Fill in **Start at** and have the upgrade approved. Then press **Schedule**: it becomes *Scheduled*, and starts by itself
+within a minute of that time. You don't have to be there.
+
+It never starts when nobody pressed **Schedule**. If the time passes while it still waits for that or for approval, whoever
+works on it gets a [message](#messages). It then starts as soon as somebody presses **Start**.
+
+With a [maintenance](maintenance.md) too, a device needs both: the time has passed and the maintenance is on. Without one,
+nothing mutes the alerts of the devices that restart. **Wait for me after the first** also counts for a scheduled upgrade: the rest waits
+until somebody presses **Continue**. Turn it off if the whole upgrade must run on its own.
+
+To choose another time once it is scheduled, cancel it and plan a new one.
+
 ## Copy the image ahead {#copy-ahead}
 
-Copying an image can take longer than installing it. With **Copy the image before the maintenance**, Danbyte has your job
-copy the image to the devices as soon as somebody presses **Start**, while the upgrade waits for its maintenance. It does as
-many at the same time as in a batch. Nothing is installed and no device restarts before the maintenance.
+Copying an image can take longer than installing it. With **Copy the image ahead**, Danbyte has your job copy the image
+to the devices as soon as somebody presses **Schedule** or **Start**, while the upgrade waits for its start time or its
+maintenance. It does as many at the same time as in a batch. Nothing is installed and no device restarts before that.
 
 Under **Progress** a device says *Copying the image*, *Image copied* or *Not copied yet*. Press it for the log. A copy that
 fails holds nothing up: the upgrade copies the image itself then. You get a [message](#messages) when it happens. To try it
-again before the maintenance, press **Pause** and then **Continue**.
+again before it starts, press **Pause** and then **Continue**.
 
-During the maintenance your job checks the file again, so a file that was changed or removed is copied once more. When a
-copy is still busy as the maintenance begins, its device waits for that.
+When the device is upgraded, your job checks the file again, so a file that was changed or removed is copied once more. A
+device whose copy is still busy waits for that.
 
 Your job must know how to [only copy](#payload). The example playbooks do for Cisco IOS XE, NX-OS and Arista EOS. For Junos
 the image goes to the device with the install, so there is nothing to copy ahead.
 
 !!! note
-    Copying uses the network and the device outside the maintenance. The devices need room for the image.
+    Copying uses the network and the device while people work. The devices need room for the image.
 
 ## Back up the config {#backup}
 
@@ -112,6 +127,7 @@ You don't have to keep the page open. Danbyte tells people with the bell and an 
 |---|---|
 | It waits for approval, also again after a change | Who can approve it. If nobody has that right, the superusers |
 | An image couldn't be [copied ahead](#copy-ahead) | Who made, changed or started it |
+| Its start time passed and nobody started it | The same |
 | It is approved | Who made, changed or started it |
 | It pauses by itself: after the first devices, after a failure, or when something is no longer allowed | The same |
 | All devices are done | The same |
@@ -191,7 +207,7 @@ job didn't say it, or measured another kind, such as MD5 where the image has SHA
 | Status | |
 |---|---|
 | *Waiting for approval*, *Ready* | Nothing started. You can still change it |
-| *Scheduled* | It waits for the maintenance |
+| *Scheduled* | It waits for its start time or the maintenance |
 | *Running* | Devices are being upgraded |
 | *Paused* | No more devices start. The page says why. **Continue** goes on |
 | *Succeeded*, *Failed* | All devices are done. *Failed* means at least one failed |

@@ -251,16 +251,21 @@ def why_not_run(job, user) -> str:
     return ""
 
 
-# ── the maintenance ──────────────────────────────────────────────────────────
+# ── when it may start ────────────────────────────────────────────────────────
 
 
 def window(job, now=None) -> tuple[bool, str]:
-    """``(may start now, why it never will)``. Closed with no reason means:
-    not yet."""
+    """``(may start now, why it never will)``: the start time, and the
+    maintenance. Closed with no reason means: not yet."""
+    now = now or timezone.now()
+    may, never = _maintenance(job, now)
+    return may and (job.start_at is None or job.start_at <= now), never
+
+
+def _maintenance(job, now) -> tuple[bool, str]:
     if not job.in_window:
         return True, ""
     event = job.maintenance
-    now = now or timezone.now()
     if event is None:
         return False, "The maintenance was deleted."
     if not event.is_open:
@@ -279,9 +284,14 @@ def window(job, now=None) -> tuple[bool, str]:
 
 def waits_for(job, now=None) -> str:
     """Why a scheduled job doesn't start yet, in a sentence."""
-    event = job.maintenance
-    if job.status != job.Status.SCHEDULED or event is None or window(job, now)[0]:
+    event, now = job.maintenance, now or timezone.now()
+    if job.status != job.Status.SCHEDULED or window(job, now)[0]:
         return ""
+    if event is None or event.status.suppresses_alerts and (
+            job.start_at is not None and job.start_at > now):
+        return "" if job.start_at is None else (
+            f"It starts at {job.start_at:%Y-%m-%d %H:%M} UTC"
+            + (f", with the maintenance {event.name}." if event is not None else "."))
     if not event.status.suppresses_alerts:
         return (f"The maintenance {event.name} is {event.status.name}. It must have a status "
                 "that mutes alerts.")
@@ -625,7 +635,7 @@ def _copy_ahead(job, pending, ended) -> list[tuple]:
     if ended and not left and failed:
         messages.tell(job, messages.NOT_COPIED, (
             f"The image could not be copied to {'1 device' if failed == 1 else f'{failed} devices'} "
-            "ahead of the maintenance. The upgrade tries it again."))
+            "ahead of the upgrade. The upgrade tries it again."))
     return starts
 
 
@@ -1039,6 +1049,16 @@ def poll_awx() -> int:
     return len(closed)
 
 
+def _late(now) -> None:
+    """Tell of the ones that were to start by now, and that nobody started."""
+    from .models import UpgradeJob
+
+    for job in UpgradeJob.objects.filter(
+            status__in=UpgradeJob.EDITABLE, start_at__lte=now, late_told=False):
+        if UpgradeJob.objects.filter(pk=job.pk, late_told=False).update(late_told=True):
+            messages.tell(job, messages.LATE)
+
+
 def tick(now=None) -> None:
     """Every minute: results from AWX, dispatches that never left the queue, and
     every job that may go on."""
@@ -1054,6 +1074,7 @@ def tick(now=None) -> None:
         event__in=UPGRADES, status="queued", result_deadline__lt=now
     ).values_list("pk", flat=True):
         finalise(pk, "failed", "It was never sent to the runner. Is a worker running?")
+    _late(now)
     due = UpgradeJob.objects.filter(
         Q(status__in=UpgradeJob.ACTIVE) | Q(devices__status="running")
         | Q(devices__copy_state="running"))

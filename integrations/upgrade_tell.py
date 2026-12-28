@@ -1,5 +1,5 @@
 """Who hears of a software upgrade, and when (#395): it waits for approval, it is
-approved, an image could not be copied ahead, it paused by itself, or it is over. What a person does to it (pause,
+approved, an image could not be copied ahead, it should have started, it paused by itself, or it is over. What a person does to it (pause,
 cancel) tells nobody.
 
 * The people: a line in the bell, and a mail unless they turned that off
@@ -21,7 +21,7 @@ logger = logging.getLogger("danbyte.deploy")
 
 PREF = "notify_upgrades"
 ASK, APPROVED, PAUSED, SUCCEEDED, FAILED = "ask", "approved", "paused", "succeeded", "failed"
-NOT_COPIED = "not_copied"
+NOT_COPIED, LATE = "not_copied", "late"
 #: No second mail to the same person that asks for the same approval within this.
 ASKED_AGAIN = 10 * 60
 
@@ -29,11 +29,12 @@ _TITLE = {
     ASK: "Approve the software upgrade: {}",
     APPROVED: "Software upgrade approved: {}",
     PAUSED: "Software upgrade paused: {}",
+    LATE: "Software upgrade not started: {}",
     NOT_COPIED: "Image not copied yet: {}",
     SUCCEEDED: "Software upgrade succeeded: {}",
     FAILED: "Software upgrade failed: {}",
 }
-_SEVERITY = {ASK: "info", APPROVED: "info", PAUSED: "warning", NOT_COPIED: "warning",
+_SEVERITY = {ASK: "info", APPROVED: "info", PAUSED: "warning", NOT_COPIED: "warning", LATE: "warning",
              SUCCEEDED: "info",
              FAILED: "critical"}
 
@@ -77,12 +78,17 @@ def workers(job) -> list:
 
 
 def _words(job, what, detail) -> str:
+    from .upgrades import needs_approval
+
     devices = job.devices.count()
     n = "1 device" if devices == 1 else f"{devices} devices"
     if what == ASK:
         return detail or f"{n} to {job.version}. Look at it and approve it."
     if what == APPROVED:
         return f"{n} to {job.version}. It can be started."
+    if what == LATE:
+        return ("Its start time has passed, but it still waits for approval." if needs_approval(job)
+                else "Its start time has passed, but nobody pressed Start.")
     if what == SUCCEEDED:
         return f"{n} to {job.version}: all done."
     return detail or "Open it to see why."
@@ -149,7 +155,7 @@ def _channels(job, what, title, body) -> None:
 
     for channel in job.notify_channels.filter(enabled=True, tenant_id=job.tenant_id):
         # An incident is for what went wrong; that it is all done closes it.
-        if channel.kind == "pagerduty" and what in (ASK, APPROVED, NOT_COPIED):
+        if channel.kind == "pagerduty" and what in (ASK, APPROVED, NOT_COPIED, LATE):
             continue
         notify_plain(channel, title, body, {
             "kind": "software_upgrade", "kicker": "Software upgrades", "upgrade": str(job.pk),

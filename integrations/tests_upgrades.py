@@ -390,6 +390,73 @@ class CopyAhead(_Base):
         self.assertEqual(r.json()["log"], "copying")
 
 
+class StartAt(_Base):
+    def at(self, **kw):
+        return (timezone.now() + timedelta(**kw)).isoformat()
+
+    def test_starts_at_its_time(self):
+        job = self.go(self.devs[:1], start_at=self.at(hours=2))
+        self.tick(job)
+        self.assertEqual((job.status, self.launch), ("scheduled", []))
+        self.assertIn("It starts at 2", self.client.get(f"{URL}{job.pk}/").json()["waits_for"])
+        UpgradeJob.objects.update(start_at=timezone.now())
+        self.tick(job)
+        self.assertEqual((job.status, self.rows(job)), ("running", "r"))
+
+    def test_not_without_start(self):
+        job = self.make(self.devs[:1], start_at=self.at(hours=2))
+        self.act(job, "approve", self.boss)
+        UpgradeJob.objects.update(start_at=timezone.now())
+        with mock.patch("integrations.upgrade_tell.deliver") as told:
+            self.tick(job)
+            self.tick(job)
+        self.assertEqual([c.args[1] for c in told.call_args_list], ["late"])
+        self.assertEqual((job.status, self.launch), ("ready", []))
+        self.act(job, "start")
+        self.assertEqual(self.rows(job), "r")
+
+    def test_with_a_maintenance_it_needs_both(self):
+        status = Status.objects.create(
+            tenant=self.tenant, name="Sure", slug="sure", available_to=["maintenanceevent"],
+            suppresses_alerts=True)
+        ev = MaintenanceEvent.objects.create(
+            tenant=self.tenant, name="Night", kind="maintenance", status=status,
+            starts_at=timezone.now() - timedelta(hours=1),
+            ends_at=timezone.now() + timedelta(hours=3))
+        self.as_(self.maker)
+        r = self.client.post(URL, self.body(maintenance_id=str(ev.pk), start_at=self.at(hours=4)),
+                             format="json")
+        self.assertEqual((r.status_code, list(r.json())), (400, ["start_at"]))
+        job = self.go(self.devs[:1], maintenance_id=str(ev.pk), start_at=self.at(hours=2))
+        self.assertEqual(job.status, "scheduled")
+        self.assertIn("with the maintenance Night",
+                      self.client.get(f"{URL}{job.pk}/").json()["waits_for"])
+        UpgradeJob.objects.update(start_at=timezone.now())
+        MaintenanceEvent.objects.update(starts_at=timezone.now() + timedelta(hours=1))
+        self.tick(job)
+        self.assertEqual(job.status, "scheduled")
+        MaintenanceEvent.objects.update(starts_at=timezone.now())
+        self.tick(job)
+        self.assertEqual(job.status, "running")
+
+    def test_only_in_the_future(self):
+        self.as_(self.maker)
+        r = self.client.post(URL, self.body(start_at=self.at(hours=-1)), format="json")
+        self.assertEqual((r.status_code, list(r.json())), (400, ["start_at"]))
+        # One whose time has passed can still be changed otherwise.
+        job = self.make(start_at=self.at(hours=1))
+        past = timezone.now() - timedelta(minutes=5)
+        UpgradeJob.objects.update(start_at=past)
+        r = self.client.patch(f"{URL}{job.pk}/", {
+            "description": "x", "start_at": past.isoformat()}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def test_copies_ahead_of_it(self):
+        job = self.go(self.devs[:1], start_at=self.at(hours=2), copy_ahead=True)
+        self.assertEqual(self.launch[0]["extra_vars"]["event"], "upgrade_copy")
+        self.assertEqual(job.status, "scheduled")
+
+
 class Results(_Base):
     def test_no_answer_in_time(self):
         job = self.go(timeout_minutes=5)

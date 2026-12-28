@@ -6,6 +6,7 @@ import { useCallback, useMemo, useState } from "react"
 import { api } from "@/lib/api"
 import type { UpgradeJob, UpgradeJobDetail } from "@/lib/api"
 import { apiErrorToast } from "@/lib/api-toast"
+import { useDateFormat } from "@/lib/datetime"
 import { useMe } from "@/lib/use-me"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { DeleteButton, EditButton } from "@/components/action-ribbon"
@@ -58,14 +59,28 @@ function UpgradePage() {
   return <Body job={q.data} />
 }
 
+/** Whether its start time is still to come. */
+const isPlanned = (j: UpgradeJobDetail) =>
+  !!j.start_at && new Date(j.start_at).getTime() > Date.now()
+
 const plural = (n: number) => (n === 1 ? "1 device" : `${n} devices`)
 
 /** What pressing the button does, before it does it. */
-function confirmText(act: Act, j: UpgradeJobDetail) {
+function confirmText(
+  act: Act,
+  j: UpgradeJobDetail,
+  at: (iso: string | null) => string
+) {
   const left = j.counts.pending
-  const when = j.maintenance
-    ? `They start while the maintenance ${j.maintenance.name} is on.`
-    : "This starts right away."
+  const during = j.maintenance
+    ? ` while the maintenance ${j.maintenance.name} is on`
+    : ""
+  const planned = isPlanned(j)
+  const when = planned
+    ? `They start from ${at(j.start_at)}${during}.`
+    : during
+      ? `They start${during}.`
+      : "This starts right away."
   if (act === "cancel")
     return {
       title: `Cancel ${j.name}?`,
@@ -81,16 +96,19 @@ function confirmText(act: Act, j: UpgradeJobDetail) {
       pending: "Starting…",
     }
   const go = j.status === "paused"
+  const verb = planned ? "Schedule" : "Start"
   return {
-    title: go ? `Continue ${j.name}?` : `Start ${j.name}?`,
+    title: go ? `Continue ${j.name}?` : `${verb} ${j.name}?`,
     description: `${plural(left)} go to ${j.version} with ${j.target.name}. ${when} A device may restart.${j.copy_ahead ? " Until then, the image is copied to them." : ""}`,
-    label: go ? "Continue" : "Start",
-    pending: "Starting…",
+    label: go ? "Continue" : verb,
+    pending: planned ? "Scheduling…" : "Starting…",
   }
 }
 
 /** The one thing to know now: why it waits or stopped, or what to do. */
-function note(j: UpgradeJobDetail): string {
+function note(j: UpgradeJobDetail, at: (iso: string | null) => string): string {
+  if (j.waits_for && isPlanned(j))
+    return `It starts at ${at(j.start_at)}${j.maintenance ? `, with the maintenance ${j.maintenance.name}` : ""}.`
   if (j.waits_for) return j.waits_for
   if (j.detail) return j.detail
   if (j.status !== "waiting" && j.status !== "ready") return ""
@@ -106,6 +124,7 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
   const nav = useNavigate()
   const qc = useQueryClient()
   const { canDo } = useMe()
+  const { formatDateTime } = useDateFormat()
   const [asking, setAsking] = useState<Act | null>(null)
   const [deleting, setDeleting] = useState<UpgradeJob | null>(null)
   const goBack = useCallback(() => nav({ to: "/upgrades" }), [nav])
@@ -136,12 +155,12 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
   const canRun = canDo("upgradejob", "run")
   const mayStart = canRun && !j.why_not_run
   const active = j.status === "running" || j.status === "scheduled"
-  const message = note(j)
+  const message = note(j, formatDateTime)
   const columns = useMemo(
     () => buildUpgradeDeviceColumns(j.version, j.id),
     [j.version, j.id]
   )
-  const text = confirmText(asking ?? "start", j)
+  const text = confirmText(asking ?? "start", j, formatDateTime)
 
   const what: KvRow[] = [
     {
@@ -199,6 +218,10 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
       ),
     },
     {
+      label: "Start at",
+      value: j.start_at ? formatDateTime(j.start_at) : dash,
+    },
+    {
       label: "Maintenance",
       value: j.maintenance?.id ? (
         <Link
@@ -212,13 +235,11 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
         (j.maintenance?.name ?? "None")
       ),
     },
-    ...(j.maintenance
+    ...(j.maintenance || j.start_at
       ? [
           {
             label: "Image",
-            value: j.copy_ahead
-              ? "Copied before the maintenance"
-              : "Copied during the maintenance",
+            value: j.copy_ahead ? "Copied ahead" : "Copied during the upgrade",
           },
         ]
       : []),
@@ -404,7 +425,11 @@ function Body({ job: j }: { job: UpgradeJobDetail }) {
               disabled={act.isPending}
             >
               <Play className="h-3.5 w-3.5" />
-              {j.status === "paused" ? "Continue" : "Start"}
+              {j.status === "paused"
+                ? "Continue"
+                : isPlanned(j)
+                  ? "Schedule"
+                  : "Start"}
             </Button>
           )}
         </>
