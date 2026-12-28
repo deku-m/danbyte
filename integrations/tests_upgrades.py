@@ -49,6 +49,8 @@ class _Resp:
 
 
 class _Base(APITestCase):
+    #: These devices have no monitoring to compare with.
+    checks = False
     kind = "awx"
 
     def setUp(self):
@@ -127,7 +129,8 @@ class _Base(APITestCase):
     def body(self, devices=None, **kw):
         return {"name": "Go", "platform_id": str(self.platform.pk), "version": "2",
                 "target_id": str(self.target.pk), "batch_size": 2,
-                "device_ids": [str(d.pk) for d in devices or self.devs], **kw}
+                "device_ids": [str(d.pk) for d in devices or self.devs],
+                "check_devices": self.checks, **kw}
 
     def make(self, devices=None, **kw):
         self.as_(self.maker)

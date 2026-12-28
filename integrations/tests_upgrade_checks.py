@@ -25,6 +25,8 @@ class _Seen(_Base):
     """One device with a ping check, two ports with a link and a neighbour.
     ``self.now`` is what the device answers when it is asked."""
 
+    checks = True
+
     def setUp(self):
         super().setUp()
         self.dev = self.devs[0]
@@ -103,7 +105,7 @@ class Before(_Seen):
         self.now |= {"status": "down", "reachable": False}
         job, row = self.one()
         self.assertEqual((job.status, row.status, self.launch), ("failed", "failed", []))
-        self.assertIn("nothing was installed", row.detail)
+        self.assertIn("Nothing was installed", row.detail)
 
     def test_waits_for_the_reading_but_not_forever(self):
         self.now["silent"] = True
@@ -111,10 +113,22 @@ class Before(_Seen):
         self.assertEqual((row.phase, self.launch), ("before", []))
         self.tick(job)
         self.assertEqual(self.launch, [])
-        # The check was up not long ago, so it isn't known to be down.
+        # The check was up before it was asked: that says nothing about now.
         UpgradeDevice.objects.update(started_at=timezone.now() - timedelta(minutes=6))
+        CheckState.objects.update(last_checked=timezone.now() - timedelta(minutes=7))
         self.tick(job)
-        self.assertEqual((job.devices.get().phase, len(self.launch)), ("install", 1))
+        row = job.devices.get()
+        self.assertEqual((row.status, self.launch), ("failed", []))
+        self.assertIn("didn't answer SNMP", row.detail)
+
+    def test_an_old_result_of_a_check_is_no_reading(self):
+        self.now["silent"] = True
+        job, _row = self.one()
+        UpgradeDevice.objects.update(started_at=timezone.now() - timedelta(minutes=6), snmp=False)
+        CheckState.objects.update(last_checked=timezone.now() - timedelta(minutes=7))
+        self.tick(job)
+        self.assertIn("no new result", job.devices.get().detail)
+        self.assertEqual(self.launch, [])
 
     def test_pause_and_cancel_put_it_back(self):
         self.now["silent"] = True
@@ -279,12 +293,11 @@ class After(_Seen):
 
 
 class Reading(_Base):
-    def test_nothing_known_is_said(self):
-        job = self.go(self.devs[:1])
-        self.end(job)
+    def test_one_without_monitoring_is_left_alone(self):
+        job = self.go(self.devs[:1], check_devices=True)
         row = job.devices.get()
-        self.assertEqual(row.status, "succeeded")
-        self.assertIn("Not checked", row.detail)
+        self.assertEqual((row.status, self.launch), ("failed", []))
+        self.assertIn("doesn't monitor this device", row.detail)
 
     def test_versions(self):
         for reported, wanted, same in (("17.9.5", "17.9.5", True), ("17.09.05", "17.9.5", True),

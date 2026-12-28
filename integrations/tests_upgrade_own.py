@@ -82,6 +82,8 @@ class Api(_Base):
 
 
 class _Own(_Base):
+    checks = True
+
     def setUp(self):
         super().setUp()
         self.dev = self.devs[0]

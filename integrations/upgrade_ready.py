@@ -137,7 +137,7 @@ def _findings(job, rows) -> dict:
     from api.software_target import image_for
     from oxidized.fresh import links_of
 
-    from . import upgrades
+    from . import upgrade_own, upgrades
     from .toggles import integration_enabled
     from .upgrade_pairs import partners_of, seems_down
 
@@ -170,7 +170,12 @@ def _findings(job, rows) -> dict:
             said.append(finding("answers", False, "It doesn't answer."))
         else:
             known = _known(device)
-            said.append(finding("answers", known or None, "It answers." if known else
+            # Without a reading the check before the upgrade stops it.
+            stops = job.check_devices and not upgrade_own.checks_of(job)
+            said.append(finding("answers", known or (False if stops else None),
+                                "It answers." if known else
+                                "Danbyte doesn't monitor it, so it can't check it before and after."
+                                if stops else
                                 "Danbyte doesn't monitor it, so it can't tell whether it answers."))
         if pair := pairs.get(row.device_id):
             bad = pair & down

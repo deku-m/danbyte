@@ -102,7 +102,7 @@ changed, so it needs no approval. Look under **Readiness** for the result, and p
 |---|---|
 | The device can go to the version | It has no usable image, or is in another upgrade |
 | It has a primary IP address | It has none |
-| It answers | All that monitors it says that it is down. Without monitoring this is only mentioned |
+| It answers | All that monitors it says that it is down. Without monitoring too, when the device is checked before and after |
 | What [backs it up](#pairs) answers | One of those is down |
 | The image is on its server | The server says that there is no such file, or it has another size. When Danbyte can't reach the server that is only mentioned |
 | Oxidized has its config | It hasn't, and the upgrade makes a [backup](#backup) |
@@ -212,8 +212,9 @@ PagerDuty only hears that it paused, failed or succeeded.
 Danbyte looks at each device itself, from the outside. It uses what [monitoring](monitoring.md) and
 [SNMP](snmp-discovery.md) know, and has both read the device again at that moment.
 
-**Before**, a device that doesn't answer is left alone: nothing is installed, and it counts as failed. A device without
-monitoring and without SNMP isn't held back.
+**Before**, Danbyte needs a new reading. A device that doesn't answer is left alone: nothing is installed, and it counts as failed.
+So does one that gives no new result within 5 minutes, doesn't answer SNMP while Danbyte has a login for it, or isn't monitored
+at all while its platform has no [checks of your own](#own-checks). To upgrade devices that Danbyte doesn't monitor, turn off **Check each device before and after**.
 
 **After** your job says it is done, the device must be as it was within **Minutes to be as it was**:
 

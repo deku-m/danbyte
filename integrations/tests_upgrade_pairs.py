@@ -124,7 +124,8 @@ class NotTogether(_Pairs):
         self.assertEqual(self.rows(self.go4(keep_pairs=False)), "rrr")
 
     def test_with_the_checks_before(self):
-        self.assertEqual(self.rows(self.go4(check_devices=True)), "rpr")
+        with mock.patch("integrations.upgrade_checks.snapshot", return_value=({}, "")):
+            self.assertEqual(self.rows(self.go4(check_devices=True)), "rpr")
 
     def test_over_two_upgrades(self):
         one = self.go4([self.pair[0]])

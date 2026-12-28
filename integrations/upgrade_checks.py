@@ -3,7 +3,7 @@
 Nothing here signs in to a device. It compares what monitoring and SNMP already
 read, and asks both for a new reading (:func:`probe`):
 
-* **before**: a device that doesn't answer is left alone. Of one that does,
+* **before**: a device without a new reading is left alone. Of one with it,
   :func:`snapshot` keeps which checks are up, which ports have a link and which
   switches and access points it sees;
 * **after** the runner said it is done: :func:`compare` wants a reading from
@@ -11,8 +11,8 @@ read, and asks both for a new reading (:func:`probe`):
   back, the BGP and OSPF neighbours too. A port that isn't cabled in Danbyte and
   is down is only mentioned: a laptop may have gone home.
 
-What Danbyte can't know (no monitoring, no SNMP, a version it can't read) is
-said, and never counts as a failure.
+What Danbyte can't know after it (no SNMP, a version it can't read) is said, and
+never counts as a failure.
 """
 from __future__ import annotations
 
@@ -24,7 +24,8 @@ from django.utils import timezone
 
 logger = logging.getLogger("danbyte.deploy")
 
-#: How long a device waits for its reading before it starts without.
+NOTHING = "Nothing was installed."
+#: How long a device waits for its reading. Without one it isn't upgraded.
 BEFORE_MINUTES = 5
 #: Not asked again within this time.
 PROBE_SECONDS = 50
@@ -172,13 +173,26 @@ def gathered(row, now=None) -> bool:
 
 def snapshot(row) -> tuple[dict, str]:
     """``(what there is before, why not to start)``."""
+    from .upgrade_own import checks_of
+
     device, since = row.device, row.started_at
     states = list(check_states(device))
-    up = [s for s in states if s.status in ("up", "degraded")]
+    # One from before it was asked says nothing about now.
+    fresh = [s for s in states if s.last_checked and s.last_checked >= since]
+    up = [s for s in fresh if s.status in ("up", "degraded")]
     snmp = snmp_state(device)
     reads = _answers(snmp, since)
-    if (states or row.snmp) and not up and not reads:
-        return {}, "The device didn't answer before the upgrade, so nothing was installed."
+    # Checks of the operator's own are done by the runner, before and after.
+    if not states and not row.snmp and not checks_of(row.job):
+        return {}, (f"Danbyte doesn't monitor this device, so there is nothing to compare it with "
+                    f"after the upgrade. {NOTHING} Add a check or SNMP, or turn off the check "
+                    "before and after for this upgrade.")
+    if row.snmp and not reads:
+        return {}, f"The device didn't answer SNMP before the upgrade. {NOTHING}"
+    if states and not fresh:
+        return {}, f"The checks of the device gave no new result before the upgrade. {NOTHING}"
+    if states and not up and not reads:
+        return {}, f"The device didn't answer before the upgrade. {NOTHING}"
     before = {"checks": [str(s.pk) for s in up], "snmp": reads, "ports": [], "loose": [],
               "neighbors": [], "bgp": [], "ospf": []}
     if reads:
