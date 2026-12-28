@@ -52,11 +52,12 @@ else:
     errorlog = "-"
 
 
-class _NoCalendarKey(logging.Filter):
-    """The calendar link of on-call has its key in the address (#245). It is in
-    neither log, also when a request fails."""
+class _NoKeys(logging.Filter):
+    """The calendar link of on-call (#245) and the link of a software image for a
+    device have their key in the address. It is in neither log, also when a request
+    fails."""
 
-    key = re.compile(r"(/api/oncall/calendar\.ics\?)[^\s\"']+")
+    key = re.compile(r"(/api/oncall/calendar\.ics\?|/api/software-files/)[^\s\"']+")
 
     def filter(self, record: logging.LogRecord) -> bool:
         said = record.getMessage()
@@ -66,7 +67,7 @@ class _NoCalendarKey(logging.Filter):
 
 
 for _name in ("gunicorn.access", "gunicorn.error"):
-    logging.getLogger(_name).addFilter(_NoCalendarKey())
+    logging.getLogger(_name).addFilter(_NoKeys())
 proc_name = "danbyte-web"
 # Gunicorn 24+ opens a control socket in $XDG_RUNTIME_DIR (else ~/.gunicorn/)
 # that Danbyte never uses. Under the unit sandbox those are read-only, and

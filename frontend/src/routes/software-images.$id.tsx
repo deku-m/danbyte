@@ -1,6 +1,6 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router"
 import { useQuery } from "@tanstack/react-query"
-import { ExternalLink } from "lucide-react"
+import { Download, ExternalLink } from "lucide-react"
 import { useCallback, useState } from "react"
 
 import { api, formatBytes } from "@/lib/api"
@@ -140,6 +140,20 @@ function Body({ image: i }: { image: SoftwareImage }) {
         dash
       ),
       copy: i.checksum || undefined,
+    },
+    {
+      label: "Attached file",
+      value: i.has_file ? (
+        <a
+          href={`/api/software-images/${i.id}/file/`}
+          className="link inline-flex items-center gap-1"
+        >
+          Download
+          <Download className="h-3 w-3 shrink-0 text-muted-foreground" />
+        </a>
+      ) : (
+        "None"
+      ),
     },
     {
       label: "Where it is kept",

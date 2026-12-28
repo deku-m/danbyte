@@ -279,7 +279,7 @@ from .search_views import search as search_view
 from .site_map_outlines import SiteMapOutlineViewSet
 from .site_map_views import site_map, site_map_cables, site_map_connections
 from .software_versions_api import software_versions_summary
-from .software_images_api import SoftwareImageViewSet, SoftwareTargetViewSet
+from .software_images_api import SoftwareImageViewSet, SoftwareTargetViewSet, software_file
 from .support_coverage_api import SupportContractViewSet, SupportCoverageViewSet
 from .terraform_views import vm_render_view
 from .topology_export import topology_pdf_file_view, topology_pdf_view
@@ -1118,5 +1118,6 @@ urlpatterns = [
     # Signed by the target's secret, not a session: see integrations.script_targets.
     path("deploy-runs/<uuid:run_id>/result/", DeployResultView.as_view(),
          name="deploy-run-result"),
+    path("software-files/<str:token>/<str:name>", software_file, name="software-file"),
     *router.urls,
 ]

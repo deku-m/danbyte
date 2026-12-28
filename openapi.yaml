@@ -95060,6 +95060,33 @@ paths:
           description: One row per site the caller may view, worst `risk` first. A
             number is null where the caller may not view what it counts. `linked`
             names the numbers the matching filtered list shows too.
+  /api/software-files/{token}/{name}:
+    get:
+      operationId: software_files_retrieve
+      description: The attached file of an image, for a device in a software upgrade.
+      parameters:
+      - in: path
+        name: name
+        schema:
+          type: string
+        required: true
+      - in: path
+        name: token
+        schema:
+          type: string
+        required: true
+      tags:
+      - software-files
+      security:
+      - {}
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: string
+                format: binary
+          description: ''
   /api/software-images/:
     get:
       operationId: software_images_list
@@ -95261,6 +95288,81 @@ paths:
       description: |-
         A single delete refuses what the bulk delete keeps, with the
         same reason: 409 ``{"detail": "In use: 2 BGP sessions."}``.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software image.
+        required: true
+      tags:
+      - software-images
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '204':
+          description: No response body
+  /api/software-images/{id}/file/:
+    get:
+      operationId: software_images_file_retrieve
+      description: The attached file.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software image.
+        required: true
+      tags:
+      - software-images
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: string
+                format: binary
+          description: ''
+    post:
+      operationId: software_images_file_create
+      description: |-
+        Attach the file, in place of the last one. Danbyte measures its size and
+        checksum. The name of an image that has none is that of the file.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: string
+          format: uuid
+        description: A UUID string identifying this software image.
+        required: true
+      tags:
+      - software-images
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SoftwareImageFileRequest'
+        required: true
+      security:
+      - apiToken: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SoftwareImage'
+          description: ''
+    delete:
+      operationId: software_images_file_destroy
+      description: Remove the attached file. What is known of it stays.
       parameters:
       - in: path
         name: id
@@ -178185,6 +178287,9 @@ components:
           description: 'Where the file is kept: an http, https, scp, sftp, ftp or
             tftp address.'
           maxLength: 500
+        has_file:
+          type: boolean
+          readOnly: true
         release_notes_url:
           oneOf:
           - type: string
@@ -178230,6 +178335,7 @@ components:
       - created_at
       - device_count
       - device_types
+      - has_file
       - id
       - numid
       - permissions
@@ -178249,6 +178355,18 @@ components:
       required:
       - id
       - name
+    SoftwareImageFileRequest:
+      type: object
+      properties:
+        file:
+          type: string
+          format: binary
+        checksum:
+          type: string
+          minLength: 1
+          description: What the vendor says it is. Another file is refused.
+      required:
+      - file
     SoftwareImageRequest:
       type: object
       description: |-

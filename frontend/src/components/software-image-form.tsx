@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { X } from "lucide-react"
 import { toast } from "sonner"
 
-import { formatBytes } from "@/lib/api"
+import { ApiError, api, apiUpload, formatBytes } from "@/lib/api"
 import type {
   Platform,
   SoftwareImage,
@@ -14,6 +14,7 @@ import { apiAll } from "@/lib/api-all"
 import { useSaveObject } from "@/lib/save-object"
 import { SOFTWARE_IMAGE_STATUSES } from "@/components/cells/software-image-status"
 import { CustomFieldInputs } from "@/components/custom-field-inputs"
+import { SoftwareFileField } from "@/components/software-file-field"
 import { DeviceTypePicker } from "@/components/device-type-picker"
 import {
   FormColumn,
@@ -44,6 +45,11 @@ export function SoftwareImageForm({
 }) {
   const qc = useQueryClient()
   const { fieldErrors, handleApiError } = useFieldErrors()
+  // Made, but its file wasn't sent: saving again goes on with this one.
+  const [made, setMade] = useState<SoftwareImage | null>(null)
+  const [file, setFile] = useState<File | null>(null)
+  const [attached, setAttached] = useState(image?.has_file ?? false)
+  const [sent, setSent] = useState<number | null>(null)
   const saveObject = useSaveObject()
 
   const [platformId, setPlatformId] = useState<string | null>(
@@ -77,28 +83,53 @@ export function SoftwareImageForm({
   })
 
   const save = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
+      let now = made ?? image
+      // Removed: then the size and checksum can be changed again.
+      if (now?.has_file && !attached && !file) {
+        now = await api<SoftwareImage>(`/api/software-images/${now.id}/file/`, {
+          method: "DELETE",
+        })
+        setMade(now)
+      }
+      const measured = !!file || (attached && !!now)
       const payload: SoftwareImageWritePayload = {
         platform_id: platformId ?? "",
         version: version.trim(),
         status: status as SoftwareImageStatus,
         device_type_ids: types.map((t) => t.id),
         file_name: fileName.trim(),
-        size_bytes: size.trim() === "" ? null : Number(size),
-        checksum: checksum.trim(),
+        // Danbyte measures these on an attached file.
+        ...(measured
+          ? {}
+          : {
+              size_bytes: size.trim() === "" ? null : Number(size),
+              checksum: checksum.trim(),
+            }),
         source_url: sourceUrl.trim(),
         release_notes_url: notesUrl.trim(),
         description: description.trim(),
         tag_ids: tagIds,
         custom_fields: customFields,
       }
-      return saveObject<SoftwareImage>({
+      const saved = await saveObject<SoftwareImage>({
         objectType: "api.softwareimage",
         endpoint: "/api/software-images/",
-        id: image?.id,
-        base: image,
+        id: now?.id,
+        base: now,
         payload,
       })
+      if (!file) return saved
+      setMade(saved)
+      const body = new FormData()
+      if (checksum.trim()) body.set("checksum", checksum.trim())
+      body.set("file", file, file.name)
+      setSent(0)
+      return apiUpload<SoftwareImage>(
+        `/api/software-images/${saved.id}/file/`,
+        body,
+        setSent
+      ).finally(() => setSent(null))
     },
     onSuccess: (saved) => {
       qc.invalidateQueries({ queryKey: ["software-images"] })
@@ -109,6 +140,12 @@ export function SoftwareImageForm({
       onSaved(saved)
     },
     onError: (err) => {
+      if (err instanceof ApiError && err.status === 413) {
+        toast.error(
+          "The web server in front of Danbyte refuses a file this large. The page Software images in the docs says what to change."
+        )
+        return
+      }
       const msg = handleApiError(err)
       if (msg) toast.error(msg)
     },
@@ -199,6 +236,22 @@ export function SoftwareImageForm({
         </FormColumn>
         <FormColumn>
           <FormSection title="File" card>
+            <SoftwareFileField
+              file={file}
+              attached={
+                attached ? (made ?? image)?.file_name || "the file" : null
+              }
+              sent={sent}
+              onPick={(f) => {
+                setFile(f)
+                if (!f) return
+                setFileName(f.name)
+                // Of the last file, so it says nothing of this one.
+                if (attached) setChecksum("")
+              }}
+              onRemove={() => setAttached(false)}
+              error={fieldErrors.file}
+            />
             <FormText
               label="File name"
               mono
@@ -207,21 +260,30 @@ export function SoftwareImageForm({
               placeholder="cat9k_iosxe.17.09.05.SPA.bin"
               error={fieldErrors.file_name}
             />
-            <FormText
-              label="Size in bytes"
-              type="number"
-              inputMode="numeric"
-              min={0}
-              value={size}
-              onChange={setSize}
-              hint={formatBytes(Number(size)) || undefined}
-              error={fieldErrors.size_bytes}
-            />
+            {!file && (
+              <FormText
+                label="Size in bytes"
+                type="number"
+                inputMode="numeric"
+                min={0}
+                value={size}
+                onChange={setSize}
+                disabled={attached}
+                hint={formatBytes(Number(size)) || undefined}
+                error={fieldErrors.size_bytes}
+              />
+            )}
             <FormText
               label="Checksum"
               mono
               value={checksum}
               onChange={setChecksum}
+              disabled={attached && !file}
+              hint={
+                file
+                  ? "Paste the one of the vendor, and Danbyte refuses another file. Empty: Danbyte measures it"
+                  : undefined
+              }
               info="MD5, SHA-1, SHA-256, SHA-384 or SHA-512. Danbyte sees which one it is."
               error={fieldErrors.checksum}
             />
@@ -231,7 +293,7 @@ export function SoftwareImageForm({
               value={sourceUrl}
               onChange={setSourceUrl}
               placeholder="https://files.example.com/cat9k.bin"
-              info="The address in your own file store, without a password. Danbyte doesn't download it."
+              info="The address in your own file store, without a password. When it is filled in, devices fetch the file there, also when a file is attached here."
               error={fieldErrors.source_url}
             />
             <FormText

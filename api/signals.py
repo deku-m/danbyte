@@ -137,6 +137,18 @@ def delete_base_map_file(sender, instance, **kwargs):
         transaction.on_commit(lambda: delete_unnamed([name]))
 
 
+@receiver(post_delete, sender="api.SoftwareImage", dispatch_uid="api.software_image_file")
+def delete_software_image_file(sender, instance, **kwargs):
+    """An attached file goes with its image, also when a platform takes it along."""
+    from django.db import transaction
+
+    from core.stored_files import delete_unnamed
+
+    name = instance.file.name if instance.file else ""
+    if name:
+        transaction.on_commit(lambda: delete_unnamed([name]))
+
+
 @receiver(post_save, sender="api.Prefix", dispatch_uid="api.dashboard_prefix_saved")
 @receiver(post_delete, sender="api.Prefix", dispatch_uid="api.dashboard_prefix_deleted")
 @receiver(post_save, sender="api.IPAddress", dispatch_uid="api.dashboard_ip_saved")

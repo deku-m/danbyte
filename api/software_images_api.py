@@ -6,16 +6,21 @@
 * ``/api/software-targets/`` - the version some devices or VMs of a platform
   should run (:mod:`api.software_target`), ``?platform=`` and ``?site=``.
 
-Danbyte keeps what is known about an image, never the file, and changes
-nothing on a device. An image belongs where its platform does; a target for a
+* ``/api/software-images/<id>/file/`` - attach the file itself, download or
+  remove it, and ``/api/software-files/<link>/<name>`` for a device in an
+  upgrade (:mod:`api.software_files`).
+
+This changes nothing on a device. An image belongs where its platform does; a target for a
 site is that site's, one without a site is the tenant's.
 """
 from __future__ import annotations
 
 import uuid
 
+from django.db import transaction
 from django.db.models import Count, Exists, F, OuterRef, Q
 from django.db.models.functions import Coalesce
+from django.http import Http404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import (
     OpenApiParameter,
@@ -24,12 +29,22 @@ from drf_spectacular.utils import (
     inline_serializer,
 )
 from rest_framework import serializers
+from rest_framework.decorators import (
+    action,
+    api_view,
+    authentication_classes,
+    permission_classes,
+)
 from rest_framework.exceptions import ValidationError
+from rest_framework.parsers import MultiPartParser
+from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
 
 from core.models import Tag
+from core.stored_files import delete_unnamed
 from core.tags import TAGS
 
-from . import software_target
+from . import software_files, software_target
 from .bulk_delete import SafeBulkDeleteMixin
 from .bulk_edit import BulkEditMixin, BulkEditSpec
 from .cf_search import cf_text_q
@@ -128,6 +143,8 @@ class SoftwareImageSerializer(
         write_only=True, required=False, many=True,
     )
     checksum_type = serializers.SerializerMethodField()
+    #: The file itself is attached.
+    has_file = serializers.SerializerMethodField()
     device_count = serializers.SerializerMethodField()
     vm_count = serializers.SerializerMethodField()
     tags = TagSerializer(many=True, read_only=True)
@@ -140,7 +157,7 @@ class SoftwareImageSerializer(
         model = SoftwareImage
         fields = [
             "id", "platform", "platform_id", "version", "status", "file_name",
-            "size_bytes", "checksum", "checksum_type", "source_url",
+            "size_bytes", "checksum", "checksum_type", "source_url", "has_file",
             "release_notes_url", "device_types", "device_type_ids", "device_count",
             "vm_count", "description", "tags", "tag_ids", "custom_fields",
             "permissions", "created_at", "updated_at",
@@ -161,6 +178,9 @@ class SoftwareImageSerializer(
 
     def get_checksum_type(self, obj) -> str:
         return software_target.CHECKSUMS.get(len(obj.checksum), "")
+
+    def get_has_file(self, obj) -> bool:
+        return bool(obj.file)
 
     def _count(self, obj, key) -> int:
         """How many run the version, of the image's device types only. A VM has
@@ -201,6 +221,12 @@ class SoftwareImageSerializer(
         platform, version, file_name = (
             attrs.get(k, getattr(self.instance, k, "")) for k in ("platform", "version", "file_name")
         )
+        if self.instance is not None and self.instance.file:
+            for field in ("checksum", "size_bytes"):
+                if field in attrs and attrs[field] != getattr(self.instance, field):
+                    raise serializers.ValidationError({
+                        field: "This was measured on the attached file. Attach another file, or "
+                               "remove it first."})
         if platform:
             clash = SoftwareImage.objects.filter(
                 platform=platform, version=version, file_name=file_name or "")
@@ -299,6 +325,8 @@ class SoftwareImageViewSet(BulkEditMixin, TenantScopedViewSet):
     )
     serializer_class = SoftwareImageSerializer
     bulk_edit = BulkEditSpec(fields=("status", "description"), custom_fields=True)
+    rbac_action_map = {**BulkEditMixin.rbac_action_map, "file": "view",
+                       "attach": "change", "detach": "change"}
 
     @extend_schema(parameters=[
         OpenApiParameter("platform", OpenApiTypes.UUID, OpenApiParameter.QUERY),
@@ -336,6 +364,90 @@ class SoftwareImageViewSet(BulkEditMixin, TenantScopedViewSet):
                     {"status": f"One of {', '.join(SoftwareImageStatus.values)}."})
             qs = qs.filter(status=status)
         return qs
+
+
+    @extend_schema(responses={200: OpenApiTypes.BINARY})
+    @action(detail=True, methods=["get"], url_path="file", parser_classes=[MultiPartParser])
+    def file(self, request, pk=None):
+        """The attached file."""
+        image = self.get_object()
+        if not image.file:
+            raise Http404
+        return software_files.response(image)
+
+    @extend_schema(
+        request={"multipart/form-data": inline_serializer("SoftwareImageFile", {
+            "file": serializers.FileField(),
+            "checksum": serializers.CharField(required=False, help_text=(
+                "What the vendor says it is. Another file is refused.")),
+        })},
+        responses=SoftwareImageSerializer)
+    @file.mapping.post
+    def attach(self, request, pk=None):
+        """Attach the file, in place of the last one. Danbyte measures its size and
+        checksum. The name of an image that has none is that of the file."""
+        image = self.get_object()
+        upload = request.FILES.get("file")
+        if upload is None:
+            raise ValidationError({"file": "Choose a file."})
+        if why := software_files.too_big(upload.size):
+            raise ValidationError({"file": why})
+        try:
+            name = software_files.clean_name(upload.name)
+        except ValueError as exc:
+            raise ValidationError({"file": str(exc)}) from None
+        try:
+            expected = software_target.clean_checksum(request.data.get("checksum") or "")
+            checksum = software_files.measure(upload, expected)
+        except ValueError as exc:
+            raise ValidationError({"checksum": str(exc)}) from None
+        return self._keep(request, image, upload, checksum=checksum, size_bytes=upload.size,
+                          file_name=image.file_name or name)
+
+    @extend_schema(request=None, responses=SoftwareImageSerializer)
+    @file.mapping.delete
+    def detach(self, request, pk=None):
+        """Remove the attached file. What is known of it stays."""
+        return self._keep(request, self.get_object(), "")
+
+    def _keep(self, request, image, upload, **values):
+        stored = ""
+        try:
+            with transaction.atomic():
+                row = self.get_queryset().model.objects.select_for_update().get(pk=image.pk)
+                old = row.file.name if row.file else ""
+                for field, value in values.items():
+                    setattr(row, field, value)
+                if row.file_name != image.file_name and SoftwareImage.objects.filter(
+                        platform=row.platform_id, version=row.version,
+                        file_name=row.file_name).exclude(pk=row.pk).exists():
+                    raise ValidationError({"file": "This platform already has that image."})
+                if upload:
+                    upload.seek(0)
+                    row.file.save(upload.name, upload, save=False)
+                    stored = row.file.name
+                else:
+                    row.file = ""
+                row.save()
+                transaction.on_commit(lambda: delete_unnamed([old]))
+        except Exception:
+            if stored:
+                delete_unnamed([stored])
+            raise
+        return Response(self.get_serializer(self.get_object()).data)
+
+
+@extend_schema(responses={200: OpenApiTypes.BINARY})
+@api_view(["GET", "HEAD"])
+@authentication_classes([])
+# A device can't sign in: the link is signed, for one file and not for long.
+@permission_classes([AllowAny])
+def software_file(request, token, name):
+    """The attached file of an image, for a device in a software upgrade."""
+    image = software_files.image_of(token)
+    if image is None or name != (image.file_name or "image"):
+        raise Http404
+    return software_files.response(image, request.method)
 
 
 class SoftwareTargetViewSet(SafeBulkDeleteMixin, TenantScopedViewSet):

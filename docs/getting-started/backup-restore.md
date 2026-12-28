@@ -82,6 +82,8 @@ danbyte backup list
 danbyte backup restore <id> --yes
 ```
 
+The files attached to [software images](../features/software-images.md#file) are not in a backup. A restore on the same server keeps them.
+
 ## Your own nginx {#reverse-proxy}
 
 The installer's nginx site has this already. A site of your own needs it before its `/api/`, with `^~` if that one is a regular expression:

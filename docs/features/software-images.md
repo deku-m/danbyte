@@ -7,7 +7,7 @@ icon: lucide/file-down
 Keep a list of the software versions you use, with their file, checksum and whether they may still be used. And say which
 version each device should run, also when that isn't the same everywhere.
 
-Danbyte only writes this down. It doesn't download a file, and it changes nothing on a device. To bring devices to a version with your own automation, see [Software upgrades](software-upgrades.md).
+Danbyte only writes this down, and can [keep the file](#file) for you. It changes nothing on a device. To bring devices to a version with your own automation, see [Software upgrades](software-upgrades.md).
 
 ## Add an image {#images}
 
@@ -25,6 +25,7 @@ Danbyte only writes this down. It doesn't download a file, and it changes nothin
 
 | Field | |
 |---|---|
+| **File on this computer** | See [Attach the file](#file) |
 | **Device types** | Only for these. Empty means every device type of the platform |
 | **Checksum** | MD5, SHA-1, SHA-256, SHA-384 or SHA-512. Danbyte sees which one it is. Needed for a [software upgrade](software-upgrades.md) |
 | **Where it is kept** | The address in your own file store: `http`, `https`, `scp`, `sftp`, `ftp` or `tftp`. Without a password, because everybody who may see the image can read it |
@@ -33,6 +34,48 @@ If a version comes as several files, add an image for each. The list shows how m
 the number to see them. You only count what you may see.
 
 Tick several images to change their status with **Edit**.
+
+## Attach the file {#file}
+
+You need no file server of your own: Danbyte can keep the file.
+
+1. Press **Browse…** under **File** and choose the image, for example in your *Downloads* folder. The file name is filled in.
+2. Paste the **Checksum** from the site of the vendor. Danbyte refuses a file that has another one. Leave it empty and Danbyte
+   measures the SHA-512 itself, but then nobody knows whether the file was damaged on its way to you.
+3. Save. The bar shows how much was sent. Keep the page open until it is done.
+
+On the page of the image, **Download** gives the file back. To take it away, edit the image, press the cross next to the file
+and save. It also goes when you delete the image. A file has at most 8 GB, and Danbyte keeps 2 GB free on its disk.
+
+In a [software upgrade](software-upgrades.md) each device gets a link to fetch it, which ends by itself: after the minutes per
+device and one more hour. Whoever has the link can fetch that one file until then. For this:
+
+- set the [address of Danbyte](../reference/app-settings.md#network-address) under **Settings → Network**, and let the devices reach it;
+- with `https://`, the devices must trust the certificate of Danbyte.
+
+When **Where it is kept** is filled in too, the devices fetch the file there. That is better for many devices at a far site: put
+the file on a server close to them.
+
+!!! note
+    Attached files are not in the [backups](../getting-started/backup-restore.md) of Danbyte, because they are so large. A restore on
+    the same server keeps them. On a new server, attach them again. Until then an upgrade says that the file is gone.
+
+With an nginx of your own, add this before its `/api/`. The site of the installer and the Docker image have it:
+
+```nginx
+location ~ ^/api/(software-images/[^/]+/file/$|software-files/) {
+    access_log off;                    # the link of a device is in the address
+    proxy_pass http://127.0.0.1:8000;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_request_buffering on;
+    proxy_max_temp_file_size 10240m;
+    proxy_read_timeout 600s;
+    client_max_body_size 8g;
+}
+```
 
 ## Say which version a device should run {#targets}
 
@@ -65,6 +108,8 @@ The lists of devices and VMs have the columns **Software version** and **Target*
 | To | You need |
 |---|---|
 | See, make, change, delete images | *view*, *add*, *change*, *delete* on software images |
+| Download the attached file | *view* on software images |
+| Attach or remove a file | *change* on software images |
 | The same for targets | *view*, *add*, *change*, *delete* on software targets |
 
 A permission for some sites only covers the targets that name one of those sites. The roles made for a site don't include

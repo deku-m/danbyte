@@ -50,7 +50,8 @@ Danbyte then looks at it from the outside: monitoring, ports and neighbours.
 Two more extra variables: `upgrade_disk` is `bootflash:` on most IOS XE routers, and `upgrade_vrf` is the VRF in which a
 Nexus fetches the image, `management` by default.
 
-Give the image a **File name**, a **Checksum** (MD5 or SHA-512) and a **Source URL** without a password in it.
+Give the image a **File name**, a **Checksum** (MD5 or SHA-512) and a **Source URL** without a password in it, or attach the file in
+Danbyte: then the device fetches it there, with a link that ends by itself.
 
 ## By hand
 

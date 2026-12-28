@@ -232,6 +232,31 @@ class Ready(_Pairs):
         with mock.patch("core.ssrf.safe_request", side_effect=ValueError("private")):
             self.assertIsNone(self.found(self.check())["image"])
 
+    def test_an_attached_file(self):
+        """A device can't sign in, so it gets a link that ends by itself."""
+        from core.models import DeploymentSettings
+
+        type(self.image).objects.update(source_url="", file="software-images/x")
+        with mock.patch("django.core.files.storage.FileSystemStorage.exists", return_value=True):
+            ds = DeploymentSettings.load()
+            ds.public_base_url = "https://danbyte.example"
+            ds.save()
+            job = self.check()
+            self.assertIs(self.found(job)["image"], True)
+            # Taken away after the planning: the check says so.
+            ds.public_base_url = ""
+            ds.save()
+            job.refresh_from_db()
+            self.act(job, "ready")
+            why = job.devices.get().ready[0]
+            self.assertIs(why["ok"], False)
+            self.assertIn("address of Danbyte is not set", why["text"])
+            ds.public_base_url = "https://danbyte.example"
+            ds.save()
+            self.go([self.devs[1]], check_devices=False)
+        self.assertRegex(self.launch[-1]["extra_vars"]["upgrade"]["image"]["source_url"],
+                         r"^https://danbyte\.example/api/software-files/[\w-]{48}/two\.bin$")
+
     def test_the_runner_looks_too(self):
         self.address(self.dev)
         self.address(self.devs[1])

@@ -211,6 +211,41 @@ export async function apiStatus<T>(
   return { data, status: res.status }
 }
 
+/** Send a large file, and hear how far it is: `fetch` can't tell. Never into a
+ * change set, that can't hold a file. */
+export async function apiUpload<T>(
+  path: string,
+  body: FormData,
+  onProgress: (sent: number) => void,
+  asked = false
+): Promise<T> {
+  const xhr = await new Promise<XMLHttpRequest>((resolve, reject) => {
+    const x = new XMLHttpRequest()
+    x.open("POST", path)
+    x.setRequestHeader("Accept", "application/json")
+    x.setRequestHeader("X-CSRFToken", getCsrf())
+    if (isActive()) x.setRequestHeader(ACTIVE_HEADER, "1")
+    x.upload.onprogress = (e) => onProgress(e.loaded)
+    x.onload = () => resolve(x)
+    x.onerror = () =>
+      reject(new Error("The connection was lost before the file was sent."))
+    x.send(body)
+  })
+  if (xhr.status === 401) onUnauthorized?.()
+  if (xhr.status >= 200 && xhr.status < 300)
+    return JSON.parse(xhr.responseText) as T
+  const err = await apiErrorOf(
+    new Response(xhr.responseText, { status: xhr.status }),
+    path
+  )
+  if (!asked && onProof && wantsProof(err)) {
+    await onProof(err.body as ProofReason)
+    return apiUpload<T>(path, body, onProgress, true)
+  }
+  noteAnswer(xhr.status, err.body)
+  throw err
+}
+
 // Large list pages (#452). The server lets one user have two pages above
 // 1,000 rows in flight (API_LARGE_PAGE_THRESHOLD) and answers the next with
 // 429 and Retry-After. The web app reads at most 1,000 a request, so it never
@@ -14685,6 +14720,8 @@ export interface SoftwareImage {
   /** "SHA-512", read from the checksum's length; "" without one. */
   checksum_type: string
   source_url: string
+  /** The file itself is attached in Danbyte. */
+  has_file: boolean
   release_notes_url: string
   /** The device types it is for; empty = every type of the platform. */
   device_types: { id: string; name: string }[]
@@ -14783,7 +14820,8 @@ export interface UpgradeFinding {
 
 /** One step of a device in an upgrade, as far as its runner tells. */
 export interface UpgradeDeviceStep {
-  key: "backup" | "before" | "copy" | "checksum" | "install" | "restart" | "after"
+  key:
+    "backup" | "before" | "copy" | "checksum" | "install" | "restart" | "after"
   label: string
   /** `skipped`: the file was there already. `unknown`: the runner didn't say. */
   state: "done" | "busy" | "failed" | "waiting" | "skipped" | "unknown"

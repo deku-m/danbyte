@@ -215,6 +215,8 @@ def _server(image) -> dict:
     clear no is bad: the devices may reach a server that Danbyte can't."""
     from core.ssrf import safe_request
 
+    if image.file and not image.source_url:
+        return finding("image", True, "The image is attached in Danbyte.")
     unknown = "Danbyte can't tell whether the image is on its server."
     if not image.source_url:
         return finding("image", None, "The software image has no source URL.")

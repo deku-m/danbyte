@@ -74,6 +74,10 @@ def dump_database(dest: str) -> None:
         raise EngineError(f"pg_dump failed: {(res.stderr or '').strip()[-500:] or 'empty dump'}")
 
 
+#: In the media tree, see ``api.software_files``.
+SOFTWARE_IMAGES = "software-images"
+
+
 def media_roots() -> list[tuple[str, str]]:
     """(archive prefix, directory) pairs the media component covers."""
     roots = [("media", str(settings.MEDIA_ROOT))]
@@ -85,7 +89,8 @@ def media_roots() -> list[tuple[str, str]]:
 
 def archive_media(dest: str) -> int:
     """Tar the media tree (and uploaded plugins) into ``dest``; returns the
-    file count. Partial uploads (``*.part``) and the backup work dir are
+    file count. The files of software images stay out: they are many times larger
+    than all the rest, and a vendor has them. Partial uploads (``*.part``) and the backup work dir are
     skipped."""
     count = 0
     with tarfile.open(dest, "w") as tar:
@@ -94,6 +99,8 @@ def archive_media(dest: str) -> int:
                 continue
             for dirpath, dirnames, filenames in os.walk(root):
                 dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                if prefix == "media" and dirpath == root:
+                    dirnames[:] = [d for d in dirnames if d != SOFTWARE_IMAGES]
                 for fn in filenames:
                     if fn.endswith(".part") or fn.startswith("."):
                         continue

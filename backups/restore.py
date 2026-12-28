@@ -29,6 +29,7 @@ from . import maintenance, pgswap
 from .archive import ArchiveError, KeyMismatch, Reader
 from .engine import (
     COMPONENTS,
+    SOFTWARE_IMAGES,
     adopt_orphans,
     create_backup,
     media_roots,
@@ -189,6 +190,13 @@ def swap_tree(new_dir: str, live_dir: str, keep_as: str) -> None:
     os.replace(new_dir, live_dir)
 
 
+def _link(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError:  # Another disk.
+        shutil.copy2(src, dst)
+
+
 def restore_media(media_tar: str, run_id: str) -> list[tuple[str, str]]:
     """Extract the media tar next to the live trees and swap them in.
     Returns the (kept old tree, live) pairs to delete on success."""
@@ -201,6 +209,12 @@ def restore_media(media_tar: str, run_id: str) -> list[tuple[str, str]]:
         if not os.path.isdir(src):
             os.makedirs(src, exist_ok=True)  # the archive had none: restore an empty tree
         keep_as = f"{live.rstrip('/')}.pre-restore-{run_id[:8]}"
+        images = os.path.join(live, SOFTWARE_IMAGES)
+        if prefix == "media" and os.path.isdir(images):
+            # Not in the archive. Linked, not copied: both trees have them until the
+            # caller knows which one stays.
+            shutil.copytree(images, os.path.join(src, SOFTWARE_IMAGES), copy_function=_link,
+                            dirs_exist_ok=True)
         swap_tree(src, live, keep_as)
         kept.append((keep_as, live))
     shutil.rmtree(staging, ignore_errors=True)

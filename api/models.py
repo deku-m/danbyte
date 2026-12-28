@@ -8198,10 +8198,16 @@ class SoftwareImageStatus(models.TextChoices):
     BLOCKED = "blocked", "Blocked"
 
 
+def _software_file_path(instance, filename):
+    from .software_files import path_for
+
+    return path_for(instance, filename)
+
+
 class SoftwareImage(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMixin):
     """One file of a platform's software: its version, checksum and where it is
-    kept. The file itself stays in the operator's own store; Danbyte never
-    downloads it. A version that comes as several files is several rows."""
+    kept: in the operator's own store, or attached here
+    (:mod:`api.software_files`). A version that comes as several files is several rows."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     tenant = models.ForeignKey(
@@ -8219,6 +8225,9 @@ class SoftwareImage(NumIdMixin, TimestampedModel, CustomFieldsMixin, TaggableMix
         max_length=500, blank=True, default="", db_default="",
         help_text="Where the file is kept: an http, https, scp, sftp, ftp or tftp address.",
     )
+    #: Attached by a person. Its size and checksum are measured then.
+    file = models.FileField(
+        upload_to=_software_file_path, max_length=100, blank=True, default="", db_default="")
     release_notes_url = models.URLField(
         max_length=500, blank=True, default="", db_default="")
     status = models.CharField(

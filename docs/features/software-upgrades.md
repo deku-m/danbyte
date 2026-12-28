@@ -6,13 +6,13 @@ icon: lucide/circle-arrow-up
 
 Bring devices to another software version, a few at a time. Danbyte plans it, asks for approval, starts each device in turn,
 checks it before and after, and stops when too many fail. The upgrade itself is done by your own [automation](automation-targets.md): an AWX job, a
-webhook or a script. Danbyte doesn't sign in to the device and doesn't send it the file.
+webhook or a script. Danbyte doesn't sign in to the device.
 
 This is off until an administrator turns on **Software upgrades** under **Settings → Integrations**.
 
 ## Before the first one {#prepare}
 
-1. Add the version as a [software image](software-images.md#images), with its file name, checksum and where it is kept. An
+1. Add the version as a [software image](software-images.md#images), with its file name, checksum, and the file itself or where it is kept. An
    image without a checksum can't be installed.
 2. Make a job in AWX, a webhook or a script that upgrades **one** device. It gets the device and the image, see
    [What your job gets](#payload).
@@ -254,7 +254,7 @@ upgrade works the same, and the steps say *Not reported*.
 
 ### The checksum {#checksum}
 
-Danbyte never has the file. Your job measures the checksum of the file it is going to install, and Danbyte compares that with the
+Your job measures the checksum of the file it is going to install, and Danbyte compares that with the
 software image. With another checksum the device is *Failed*, also when the job says it went well. *Not reported* means that your
 job didn't say it, or measured another kind, such as MD5 where the image has SHA-512.
 
@@ -333,6 +333,9 @@ The usual [fields of a deploy](../reference/api/automation.md#deploy), with `eve
 
 `config` has names of files on the device. Save the config as `save_as` before the install. When `restore` isn't empty, the
 device goes back: replace its config by that file once the old version runs. Do that too when it runs the old version already.
+
+`source_url` is where the image is kept. When the [file is attached](software-images.md#file) and that field is empty, it is a link to Danbyte
+that works without signing in, until some time after **Minutes per device**.
 
 When a version has several images, the device gets one for its own device type before one for every type, and then the one
 with the better status. In a playbook these are variables, such as `upgrade.image.file_name`. The host to work on is

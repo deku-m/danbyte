@@ -170,6 +170,7 @@ def why_not_device(device, platform_id, version, images, busy, stack, unsure=Fal
     """Why ``device`` can't go to ``version``, or "". ``device`` with its
     device type; ``busy`` from :func:`busy_devices`, ``stack`` from :func:`stacked`,
     ``unsure`` from :func:`version_unsure`."""
+    from api import software_files
     from api.software_target import image_for
 
     if (device.platform_id or device.device_type.platform_id) != platform_id:
@@ -187,7 +188,7 @@ def why_not_device(device, platform_id, version, images, busy, stack, unsure=Fal
     if image is not None and not image.checksum:
         return (f"The software image {image} has no checksum. Without it, nobody can tell "
                 "whether the file is the right one.")
-    return why
+    return why or software_files.why_no_link(image)
 
 
 # ── making and changing a job ────────────────────────────────────────────────
@@ -806,8 +807,13 @@ def _code(value) -> str:
 def payload(job, device, image) -> dict:
     """What the runner gets under ``upgrade``, after the target's extra vars, so
     that those can't change it."""
+    from api import software_files
     from api.software_target import CHECKSUMS
 
+    source = image.source_url
+    if not source and image.file:
+        # As long as the runner may take, and what it may wait in the queue.
+        source = software_files.link(image, (job.timeout_minutes + 60) * 60)
     ip = device.primary_ip
     return {
         "job_id": str(job.pk),
@@ -824,7 +830,7 @@ def payload(job, device, image) -> dict:
             "id": str(image.pk), "file_name": image.file_name, "size_bytes": image.size_bytes,
             "checksum": image.checksum,
             "checksum_type": CHECKSUMS.get(len(image.checksum), "").replace("-", "").lower(),
-            "source_url": image.source_url,
+            "source_url": source,
         },
     }
 
