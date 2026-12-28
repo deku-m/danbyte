@@ -1071,6 +1071,8 @@ def poll_awx() -> int:
             detail = f"AWX job {run.external_id}: {job['status']}."
             if why := str(job.get("job_explanation") or "").strip():
                 detail += f" {why}"
+            elif run.event == UPGRADE:
+                detail += " The log of the device says why."
         else:
             if t.pk not in answered:
                 answered.add(t.pk)

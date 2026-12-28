@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import {
   isUpgradeActive,
+  isUpgradeOver,
   upgradeStatusLabel,
 } from "@/components/cells/upgrade-status"
 import {
@@ -22,6 +23,9 @@ describe("software upgrades", () => {
     expect(
       isUpgradeActive({ status: "cancelled", counts: { running: 1 } })
     ).toBe(true)
+    expect(isUpgradeOver({ status: "waiting" })).toBe(false)
+    expect(isUpgradeOver({ status: "paused" })).toBe(false)
+    expect(isUpgradeOver({ status: "failed" })).toBe(true)
   })
 
   it("names a status as people do", () => {

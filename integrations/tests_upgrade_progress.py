@@ -128,11 +128,11 @@ class Webhook(_Base):
     kind = "webhook"
 
     def post(self, **body):
-        raw = json.dumps(body).encode()
-        sig = hmac.new(b"sek", raw, hashlib.sha512).hexdigest()
+        raw, run = json.dumps(body).encode(), DeployRun.objects.get()
+        sig = hmac.new(b"sek", f"{run.pk}.".encode() + raw, hashlib.sha512).hexdigest()
         with self.captureOnCommitCallbacks(execute=True):
             return Client().post(
-                f"/api/deploy-runs/{DeployRun.objects.get().pk}/result/", raw,
+                f"/api/deploy-runs/{run.pk}/result/", raw,
                 content_type="application/json", HTTP_X_DANBYTE_SIGNATURE=f"sha512={sig}")
 
     def test_told_to_stop_with_the_wrong_file(self):

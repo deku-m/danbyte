@@ -29,6 +29,7 @@ This is off until an administrator turns on **Software upgrades** under **Settin
 
     Give the target a secret, and let your program
     [report back](automation-targets.md#reporting-the-outcome-from-a-webhook-runner) when the device is done.
+    A target that still [accepts the old signature](automation-targets.md#new-signature) can't be used for upgrades.
 
 === "Script"
 

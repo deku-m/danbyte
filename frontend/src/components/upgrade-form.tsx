@@ -114,8 +114,7 @@ export function UpgradeForm({
   const seesChannels = canDo("notificationchannel", "view")
   const channelList = useQuery({
     queryKey: ["monitoring-channels"],
-    queryFn: () =>
-      apiAll<NotificationChannel>("/api/monitoring/notification-channels/"),
+    queryFn: () => apiAll<NotificationChannel>("/api/monitoring/channels/"),
     enabled: seesChannels,
   })
 
@@ -318,7 +317,11 @@ export function UpgradeForm({
               label="Wait for me after the first"
               checked={pause}
               onChange={setPause}
-              hint="Somebody presses Continue before the rest starts"
+              hint={
+                startAt || maintenanceId
+                  ? "The rest waits until somebody presses Continue, also at night"
+                  : "Somebody presses Continue before the rest starts"
+              }
             />
             <FormText
               label="Devices at the same time after that"

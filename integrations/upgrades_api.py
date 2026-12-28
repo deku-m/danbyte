@@ -490,10 +490,11 @@ class UpgradeJobViewSet(IntegrationToggleMixin, TenantScopedViewSet):
     def perform_destroy(self, instance):
         # Locked, so that it doesn't start in between.
         instance = upgrades._locked(instance.pk) or instance
-        if (instance.status in UpgradeJob.ACTIVE
-                or instance.devices.filter(
-                    Q(status="running") | Q(copy_state="running")).exists()):
+        if instance.status in UpgradeJob.ACTIVE:
             raise ValidationError({"detail": "This upgrade is still going. Cancel it first."})
+        if instance.devices.filter(Q(status="running") | Q(copy_state="running")).exists():
+            raise ValidationError({"detail": "A device of this upgrade is still busy. Delete it "
+                                             "when that is done."})
         # That one still needs to know what it goes back from.
         if instance.went_back.exclude(status__in=UpgradeJob.FINAL).exists():
             raise ValidationError({"detail": "Devices still go back from this upgrade. Finish or "

@@ -280,6 +280,20 @@ class Flow(_Base):
         self.assertEqual(self.rows(job), "sr")
         self.assertEqual(len(self.launch), 1)
 
+    def test_deleting_it(self):
+        job = self.go(self.devs[:2])
+        said = lambda: self.client.delete(f"{URL}{job.pk}/")  # noqa: E731
+        self.assertIn("Cancel it first", str(said().json()))
+        self.act(job, "cancel")
+        self.assertIn("still busy", str(said().json()))
+        self.end(job)
+        self.assertEqual(said().status_code, 204)
+
+    def test_a_failed_awx_job_points_to_its_log(self):
+        job = self.go(self.devs[:1], check_devices=False)
+        self.end(job, "failed")
+        self.assertIn("The log of the device says why.", job.devices.get().detail)
+
     def test_deleted_device_fails(self):
         job = self.make(self.devs[:2])
         self.act(job, "approve", self.boss)
@@ -572,7 +586,7 @@ class Callback(_Base):
         job = self.go()
         run = DeployRun.objects.get()
         raw = json.dumps({"status": "succeeded", "detail": "On 2."}).encode()
-        sig = hmac.new(b"sek", raw, hashlib.sha512).hexdigest()
+        sig = hmac.new(b"sek", f"{run.pk}.".encode() + raw, hashlib.sha512).hexdigest()
         with self.captureOnCommitCallbacks(execute=True):
             r = Client().post(f"/api/deploy-runs/{run.pk}/result/", raw,
                               content_type="application/json",
@@ -580,6 +594,17 @@ class Callback(_Base):
         self.assertEqual(r.status_code, 200, r.content)
         job.refresh_from_db()
         self.assertEqual((job.status, self.rows(job)), ("paused", "sppppp"))
+
+
+    def test_not_with_the_old_signature(self):
+        """It doesn't say which device a result is for."""
+        job = self.go()
+        AutomationTarget.objects.update(accept_old_signature=True)
+        self.as_(self.maker)
+        r = self.client.post(URL, self.body(self.devs[5:]), format="json")
+        self.assertIn("old signature", str(r.json()["target_id"]))
+        self.assertIn("old signature", U.why_not_target(AutomationTarget.objects.get()))
+        self.assertIn("old signature", U._why_stop(UpgradeJob.objects.get(pk=job.pk)))
 
 
 class Approval(_Base):

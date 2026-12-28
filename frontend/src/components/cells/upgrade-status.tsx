@@ -41,6 +41,11 @@ export function isUpgradeActive(j: {
   )
 }
 
+/** Only somebody who retries it can still change it. */
+export function isUpgradeOver(j: { status: UpgradeJobStatus }): boolean {
+  return ["succeeded", "failed", "cancelled"].includes(j.status)
+}
+
 export function UpgradeStatusBadge({ status }: { status: UpgradeJobStatus }) {
   return <Badge variant={JOB[status].variant}>{JOB[status].label}</Badge>
 }

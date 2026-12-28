@@ -16,6 +16,7 @@ import { TimeCell } from "@/components/cells/time-ago"
 import {
   UpgradeStatusBadge,
   isUpgradeActive,
+  isUpgradeOver,
 } from "@/components/cells/upgrade-status"
 import {
   UpgradeProgress,
@@ -45,8 +46,15 @@ function UpgradePage() {
   const q = useQuery({
     queryKey: ["upgrade", id],
     queryFn: () => api<UpgradeJobDetail>(`/api/upgrades/${id}/`),
+    // One that waits is approved, or started, by somebody else.
     refetchInterval: (s) =>
-      s.state.data && isUpgradeActive(s.state.data) ? 5000 : false,
+      !s.state.data
+        ? false
+        : isUpgradeActive(s.state.data)
+          ? 5000
+          : isUpgradeOver(s.state.data)
+            ? false
+            : 15_000,
   })
   if (q.isLoading) return <Loading />
   if (q.isError)
