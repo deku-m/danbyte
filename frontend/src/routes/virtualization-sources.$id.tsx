@@ -8,6 +8,7 @@ import { toast } from "sonner"
 import {
   api,
   type Device,
+  type DnsZone,
   type Paginated,
   type VirtPlacementRule,
   type VirtualMachine,
@@ -34,12 +35,17 @@ import { EditButton } from "@/components/action-ribbon"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { useUrlTab } from "@/lib/use-url-tab"
 import { VirtChangesPanel } from "@/components/integrations/virt-changes-dialog"
-import { AzureNetworks } from "@/components/integrations/azure-networks"
+import {
+  AzureNetworks,
+  azureNetworksQuery,
+} from "@/components/integrations/azure-networks"
+import { AzureDnsPanel } from "@/components/integrations/dns-panel"
 import { AzureSubscriptions } from "@/components/integrations/azure-subscriptions"
 import { DatalixServices } from "@/components/integrations/datalix-services"
 import { VirtPlaces } from "@/components/integrations/virt-places"
 import {
   ProviderSyncLine,
+  SyncChanges,
   syncStateText,
 } from "@/components/integrations/virt-sync-state"
 import { PatternField } from "@/components/integrations/pattern-field"
@@ -112,6 +118,7 @@ function SourceDetailPage() {
     | "overview"
     | "services"
     | "networks"
+    | "dns"
     | "review"
     | "vms"
     | "hosts"
@@ -146,6 +153,14 @@ function SourceDetailPage() {
       api<Paginated<Device>>(`/api/devices/?virt_source=${id}&page_size=1`),
   })
   const hostCount = hosts.data?.count ?? 0
+  const isAzure = query.data?.kind === "azure"
+  const networks = useQuery({ ...azureNetworksQuery(id), enabled: isAzure })
+  const zones = useQuery({
+    queryKey: ["dns-zones", "count", id],
+    queryFn: () =>
+      api<Paginated<DnsZone>>(`/api/dns-zones/?source=${id}&page_size=1`),
+    enabled: isAzure,
+  })
   const qc = useQueryClient()
   const { canDo } = useMe()
   const [editing, setEditing] = useState(false)
@@ -171,6 +186,10 @@ function SourceDetailPage() {
       "datalix-services",
       "azure-subscriptions",
       "azure-networks",
+      "dns-zones",
+      "dns-zone",
+      "dns-drifts",
+      "dns-records",
     ])
       void qc.invalidateQueries({ queryKey: [key] })
   }, [syncedAt, qc])
@@ -208,6 +227,19 @@ function SourceDetailPage() {
         else toast.success(base)
       }
       refresh()
+    },
+    onError: (e) => apiErrorToast(e),
+  })
+  const readDns = useMutation({
+    mutationFn: () =>
+      api(`/api/virtualization-sources/${id}/`, {
+        method: "PATCH",
+        body: JSON.stringify({ sync_dns: true }),
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["integrations-enabled"] })
+      refresh()
+      syncNow.mutate()
     },
     onError: (e) => apiErrorToast(e),
   })
@@ -259,7 +291,9 @@ function SourceDetailPage() {
   // person may be waiting on.
   const notice = (
     <>
-      {provider && <ProviderSyncLine source={source} />}
+      {provider && (
+        <ProviderSyncLine source={source} onLog={() => setTab("log")} />
+      )}
       <VirtPlaces source={source} />
     </>
   )
@@ -311,6 +345,9 @@ function SourceDetailPage() {
             skipped={skipped}
           />
           <TimeCell iso={source.last_sync_at} />
+          {!provider && source.last_sync_status !== "failed" && (
+            <SyncChanges source={source} onLog={() => setTab("log")} />
+          )}
         </span>
       ) : (
         dash
@@ -345,6 +382,7 @@ function SourceDetailPage() {
           label: "Public addresses",
           value: source.sync_nat ? "With NAT rules" : "Without NAT rules",
         },
+        { label: "DNS zones", value: source.sync_dns ? "Read" : "Not read" },
         { label: "Resource groups", value: "As VM groups" },
         { label: "Deleted in Azure", value: "Kept and flagged" },
         {
@@ -525,7 +563,8 @@ function SourceDetailPage() {
               {
                 value: "services",
                 label: "Services",
-                count: source.services_new || undefined,
+                count: source.services_chosen || undefined,
+                found: source.services_new,
               },
             ]
           : []),
@@ -534,9 +573,15 @@ function SourceDetailPage() {
               {
                 value: "services",
                 label: "Subscriptions",
-                count: source.services_new || undefined,
+                count: source.services_chosen || undefined,
+                found: source.services_new,
               },
-              { value: "networks", label: "Networks" },
+              {
+                value: "networks",
+                label: "Networks",
+                count: networks.data?.length,
+              },
+              { value: "dns", label: "DNS zones", count: zones.data?.count },
             ]
           : []),
         {
@@ -615,6 +660,24 @@ function SourceDetailPage() {
             <AzureNetworks
               sourceId={source.id}
               onReview={() => setTab("review")}
+            />
+          </div>
+        </DetailTab>
+      )}
+
+      {azure && (
+        <DetailTab value="dns">
+          <div className="space-y-4">
+            {notice}
+            <AzureDnsPanel
+              source={source}
+              onTurnOn={
+                canDo("virtualizationsource", "change")
+                  ? () => readDns.mutate()
+                  : undefined
+              }
+              writes="PATCH /api/virtualization-sources/{}/"
+              busy={readDns.isPending}
             />
           </div>
         </DetailTab>

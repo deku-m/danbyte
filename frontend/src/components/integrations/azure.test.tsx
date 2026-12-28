@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
-import type { VirtChange, VirtualizationSource } from "@/lib/api"
+import type { DnsRecord, VirtChange, VirtualizationSource } from "@/lib/api"
 import { powerDiffers } from "@/components/cells/power-badge"
 import { mountWithRouter } from "@/components/prtg/prtg-test-utils"
 import { SourceDialog } from "@/routes/virtualization-sources.index"
@@ -11,7 +11,9 @@ import { AzureSubscriptions } from "./azure-subscriptions"
 import { factRows } from "./provider-facts"
 import { VirtChangesPanel } from "./virt-changes-dialog"
 import { VirtPlaces } from "./virt-places"
-import { syncResult } from "./virt-sync-state"
+import { AzureDnsPanel, DnsPanel } from "./dns-panel"
+import { addable } from "./dns-records-table"
+import { SyncChanges, syncResult } from "./virt-sync-state"
 
 const { apiMock } = vi.hoisted(() => ({
   apiMock: vi.fn<(path: string, init?: RequestInit) => Promise<unknown>>(),
@@ -55,6 +57,7 @@ const subscription = (id: string, name: string, chosen: boolean | null) => ({
 
 let listed: unknown[]
 let results: unknown[]
+let places: unknown[]
 const sent = (path: string, method = "POST") =>
   apiMock.mock.calls
     .filter(([p, init]) => p.endsWith(path) && init?.method === method)
@@ -72,9 +75,7 @@ beforeEach(() => {
       return Promise.resolve({ results: listed })
     if (path.endsWith("/places/"))
       return Promise.resolve({
-        results: [
-          { scope: "datacenter", name: "westeurope", count: 3, similar: [] },
-        ],
+        results: places,
         may_answer: true,
         may_create: true,
       })
@@ -106,6 +107,18 @@ describe("the subscriptions", () => {
   })
 })
 
+it("doesn't say the state of a subscription without access", async () => {
+  listed = [
+    subscription("a", "Prod", true),
+    { ...subscription("b", "Lab", true), state: "", gone: true },
+  ]
+  mountWithRouter(() => <AzureSubscriptions source={SOURCE} onChosen={noop} />)
+  const row = (await screen.findByText("No access")).closest("tr")
+  expect(row?.textContent).toContain("Lab")
+  expect(row?.textContent).not.toContain("Enabled")
+  expect(screen.getByText("-").closest("tr")).toBe(row)
+})
+
 describe("a virtual network in the change list", () => {
   const change = (more: Partial<VirtChange>): Partial<VirtChange> => ({
     id: "x",
@@ -115,6 +128,7 @@ describe("a virtual network in the change list", () => {
     vmid: null,
     node: "",
     network: "n1",
+    network_known: false,
     guest_key: "sub/1",
     vm_name: "hub-vnet",
     candidates: [],
@@ -159,6 +173,33 @@ describe("a virtual network in the change list", () => {
     await waitFor(() => expect(sent("/accept/")).toEqual([{ vrf_id: null }]))
   })
 
+  it("adds prefixes to a network that is in Danbyte", async () => {
+    const more = { network_known: true }
+    results = [
+      change({ ...more, id: "1", detail: { prefixes, vrf } }),
+      change({ ...more, id: "2", detail: { prefixes: [prefixes[0]], vrf } }),
+      change({
+        ...more,
+        id: "3",
+        guest_key: "public",
+        detail: { prefixes: [{ cidr: "20.0.0.1/32" }], vrf },
+      }),
+      change({
+        ...more,
+        id: "4",
+        kind: "match_prefix",
+        detail: { prefixes: [prefixes[0]], vrf },
+      }),
+    ]
+    mountWithRouter(() => <VirtChangesPanel source={SOURCE} />)
+    for (const name of ["Add prefixes", "Add prefix", "Add address"])
+      expect(await screen.findByRole("button", { name })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Add network" })).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Choose…" }))
+    await screen.findByRole("dialog")
+    expect(screen.getByRole("button", { name: "Add prefix" })).toBeTruthy()
+  })
+
   it("is never offered as the same when another one has the range", async () => {
     results = [
       change({
@@ -186,23 +227,49 @@ it("lists the networks without the row of public addresses", async () => {
       vrf: null,
       prefixes: [{ id: "p", cidr: "10.0.0.0/16" }],
       facts: { region: "westeurope" },
+      region_name: "West Europe",
     },
     { id: "2", name: "Public addresses", ext_key: "public", state: "here" },
   ]
   mountWithRouter(() => <AzureNetworks sourceId="s1" onReview={noop} />)
   expect(await screen.findByText("10.0.0.0/16")).toBeTruthy()
   expect(screen.getByText("Global")).toBeTruthy()
+  expect(screen.getByText("West Europe")).toBeTruthy()
   expect(screen.queryByText("Public addresses")).toBeNull()
 })
 
-it("asks for a region without saying that anything waits", async () => {
-  const place = { scope: "datacenter", name: "westeurope", count: 3 }
+it.each([
+  [3, 2, "1 VM and 2 networks have no site yet."],
+  [3, 1, "2 VMs and 1 network have no site yet."],
+  [2, 2, "2 networks have no site yet."],
+  [1, 1, "1 network has no site yet."],
+  [1, 0, "1 VM has no site yet."],
+  [4, 0, "4 VMs have no site yet."],
+  [3, undefined, "VMs or networks there have no site yet."],
+])("says what has no site: %s, networks %s", async (count, networks, text) => {
+  const place = { scope: "datacenter", name: "westeurope", count, networks }
+  places = [{ ...place, label: "West Europe", similar: [] }]
   mountWithRouter(() => (
     <VirtPlaces source={{ ...SOURCE, unplaced: [place] }} />
   ))
-  expect(
-    await screen.findByText("3 VMs and networks have no site yet.")
-  ).toBeTruthy()
+  expect(await screen.findByText(text)).toBeTruthy()
+})
+
+it("asks for a region by its name and answers with its code", async () => {
+  const place = { scope: "datacenter", name: "westeurope", count: 1 }
+  places = [{ ...place, networks: 0, label: "West Europe", similar: [] }]
+  mountWithRouter(() => (
+    <VirtPlaces source={{ ...SOURCE, unplaced: [place] }} />
+  ))
+  expect(await screen.findByText("Where is West Europe?")).toBeTruthy()
+  fireEvent.click(
+    screen.getByRole("button", { name: "Create site “West Europe”" })
+  )
+  await waitFor(() => expect(sent("/places/")).toHaveLength(1))
+  expect(sent("/api/sites/")).toEqual([
+    { name: "West Europe", gateway_policy: "first" },
+  ])
+  expect(sent("/places/")[0]).toMatchObject({ name: "westeurope" })
 })
 
 it("asks for the secret again when the application changes", async () => {
@@ -227,7 +294,101 @@ it("asks for the secret again when the application changes", async () => {
     secret: "s",
     sync_nat: true,
     vrf_per_network: false,
+    sync_dns: false,
   })
+})
+
+describe("the DNS zones", () => {
+  const zone = {
+    id: "z1",
+    name: "danbyte.internal",
+    zone_type: "Private",
+    source: "s1",
+    source_name: "Azure",
+    connection: null,
+    connection_name: "",
+    state: "gone",
+    sync: true,
+    record_count: 4,
+    drift_count: 1,
+    networks: [],
+  }
+  const drift = {
+    id: "d1",
+    zone: "z1",
+    zone_name: "danbyte.internal",
+    kind: "mismatch",
+    kind_display: "Name differs",
+    record_type: "A",
+    ip: "10.77.1.4",
+    danbyte_name: "mine.example",
+    server_name: "vm-one.danbyte.internal",
+  }
+  beforeEach(() => {
+    apiMock.mockImplementation((path) =>
+      Promise.resolve(
+        path.includes("dns-drifts")
+          ? { results: [drift], count: 1 }
+          : { results: [zone], count: 1 }
+      )
+    )
+  })
+
+  it("are offered when they aren't read", async () => {
+    const on = vi.fn()
+    mountWithRouter(() => <AzureDnsPanel source={SOURCE} onTurnOn={on} />)
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Read DNS zones" })
+    )
+    expect(on).toHaveBeenCalled()
+    expect(apiMock).not.toHaveBeenCalled()
+  })
+
+  it("can only be accepted, never pushed", async () => {
+    mountWithRouter(() => (
+      <AzureDnsPanel source={{ ...SOURCE, sync_dns: true }} />
+    ))
+    expect(await screen.findByRole("button", { name: "Accept" })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Push ours" })).toBeNull()
+    expect(screen.getByText("No longer in Azure")).toBeTruthy()
+  })
+
+  it("keep the push for a Windows server", async () => {
+    mountWithRouter(() => (
+      <DnsPanel conn={{ id: "w1", dns_enabled: true } as never} />
+    ))
+    expect(
+      await screen.findByRole("button", { name: "Push ours" })
+    ).toBeTruthy()
+    expect(apiMock.mock.calls.map(([p]) => p)).toContain(
+      "/api/dns-drifts/?connection=w1&page_size=500"
+    )
+  })
+
+  it("don't offer to add an address whose VRF isn't sure", () => {
+    const record = { ip_address: null, unlinked: "" } as never as DnsRecord
+    expect(addable(record)).toBe(true)
+    expect(addable({ ...record, unlinked: "several" })).toBe(false)
+    expect(addable({ ...record, ip_address: "x" })).toBe(false)
+  })
+})
+
+it("says how much a sync changed, and links to the log", async () => {
+  const open = vi.fn()
+  const source = (changes?: number) => ({
+    ...SOURCE,
+    last_sync_counts: changes === undefined ? {} : { changes },
+  })
+  mountWithRouter(() => (
+    <>
+      <SyncChanges source={source()} onLog={open} />
+      <SyncChanges source={source(0)} onLog={open} />
+      <SyncChanges source={source(2)} onLog={open} />
+    </>
+  ))
+  expect(await screen.findByText("Nothing changed")).toBeTruthy()
+  fireEvent.click(screen.getByRole("button", { name: "2 changes" }))
+  expect(open).toHaveBeenCalled()
 })
 
 it("says what a sync read", () => {
@@ -244,12 +405,12 @@ it("says what a sync read", () => {
 
 it("shows what Azure says about a VM", () => {
   expect(
-    factRows({ size: "Standard_B1ls", region: "westeurope" }).map((r) => [
+    factRows({ size: "Standard_B1ls", region_name: "West Europe" }).map((r) => [
       r.label,
       r.value,
     ])
   ).toEqual([
-    ["Region", "westeurope"],
+    ["Region", "West Europe"],
     ["Size", "Standard_B1ls"],
   ])
   const active = { slug: "active", name: "Active" } as never

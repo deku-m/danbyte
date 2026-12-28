@@ -10,6 +10,7 @@ The endpoints behind [virtual machines](../../features/virtual-machines.md), [cl
 | Call | What it does |
 |---|---|
 | `/api/virtual-machines/` | VMs. Filters such as `cluster`, `intended`, `represents_device` and `vmid` |
+| `GET /api/virtual-machines/<id>/addresses/` | Where it can be reached, with the public address of a NAT rule |
 | `POST /api/virtual-machines/bulk-update/` | Changes several. `GET …/bulk-edit-fields/` lists the fields |
 | `POST /api/virtual-machines/bulk-delete/` | Deletes several. `"dry_run": true` only shows what goes |
 | `/api/vm-interfaces/` | Interfaces |
@@ -25,6 +26,8 @@ The endpoints behind [virtual machines](../../features/virtual-machines.md), [cl
 - An interface has `circuit_termination`, which can only be read and is `null` when you can't view the circuit.
 - `sdn_zone`, `sdn_alias` and `sdn_tag` of a network are from Proxmox SDN.
 - `facts`, `prefixes` and `state` of a network are for Azure. Its VRF is that of its prefixes, so `vrf_id` can't be set.
+- `region_name` is the name of the region whose code is in `facts`.
+- `network_known` of a change says that some of the Azure network is in Danbyte already.
 - To accept an Azure network, send `"own_vrf": true` for a new VRF or `"vrf_id"` for one you have, where `null` is Global. Without either it goes where the change proposes.
 
 ## Intended VMs

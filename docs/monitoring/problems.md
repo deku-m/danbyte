@@ -23,7 +23,7 @@ Press **I have this too** beside it and choose who is affected. The team then se
 
 ### Follow your report
 
-Open **Monitoring → Problems → My reports** and click the report. You can also report a new problem from there. The same list is on **Your page**, tab **Reports**.
+Open **Organization → Problems → My reports** and click the report. You can also report a new problem from there. The same list is on **Your page**, tab **Reports**.
 
 | To | Do this |
 |---|---|
@@ -36,7 +36,7 @@ You get a mail when the team takes your report, writes to you or solves it, and 
 
 ## Work on a problem
 
-**Monitoring → Problems** lists the problems of your teams, the open ones first. To get the mails about them you are [on call](on-call.md).
+**Organization → Problems** lists the problems of your teams, the open ones first. To get the mails about them you are [on call](on-call.md).
 
 The button in the mail opens a page with the problem, and **Take** on it. You don't have to sign in.
 
@@ -71,6 +71,21 @@ Under **Suspected** on the page of the problem press **Add part**. The list star
 
 When you press **Solve**, tick **What was at fault**. You can also do that later, on the solved problem.
 
+### Prepare the fix in a change set
+
+A [change set](../features/change-sets.md) collects your changes until they are ready. Under **Change sets** press **Make a change set**. It gets the name of the problem, and you work in it at once: the top bar says **Not live**. **Link** takes one that is there already, **Unlink** takes it off.
+
+A change set changes what is recorded in Danbyte. It doesn't configure the switch.
+
+| When you press **Solve** | |
+|---|---|
+| **Merge and solve** | The change set goes live and the problem is solved. If it can't be merged, the problem stays open and you read why |
+| **Solve without merging** | The change set stays as it is |
+
+With several open change sets, choose the one to merge. One that wasn't reviewed yet has **Review** beside it. If it needs [approval](../features/change-sets/approval.md), ask for it on the page of the change set.
+
+Merging on the page of the change set doesn't solve the problem. The page of the problem then asks **Solved?**. Undoing a merge doesn't reopen the problem. The timeline keeps all of it.
+
 ### Name parts and people in a note
 
 | In a note | |
@@ -99,7 +114,7 @@ A device also has the problems of its parts. For software, choose a version abov
 
 A rule says which [on-call team](on-call.md) gets the problems of which objects. Only objects with a rule have the button.
 
-1. Open **Monitoring → Problems → Rules** and press **Add rule**.
+1. Open **Organization → Problems → Rules** and press **Add rule**.
 2. Give it a name and choose the team under **Goes to**.
 3. Choose the kinds of objects, and limit them by site, role, device type, manufacturer or tag. An empty field means all.
 4. Add single objects under **Also these**, and leave some out under **Except**.
@@ -132,7 +147,7 @@ Until then its objects have no button.
 
 ## Decide who sees it
 
-Open **Monitoring → Problems → Settings**.
+Open **Organization → Problems → Settings**.
 
 | Setting | |
 |---|---|
@@ -149,6 +164,8 @@ Nobody but the team sees who reported a problem and what they wrote. Reporters s
 | The people of an on-call team | See and work on the problems of that team, without any other right |
 | **View** or **Change** on problems | See, or work on, the problems of all teams at the sites they have |
 | Rights on problem rules | See or change the rules |
+
+Working on a problem gives no right on change sets, and the other way round. You need [both](../features/change-sets.md#permissions) to merge and solve. Of a change set you can't open you only read that there is one more.
 
 The right on problems is not part of "everything". Choose it by name. Link the contact of each person in the team to their account under
 [Contacts](../features/contacts.md), else Danbyte doesn't know that they are in the team.

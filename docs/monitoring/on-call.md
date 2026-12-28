@@ -6,6 +6,18 @@ icon: lucide/phone-call
 
 See who is on call, plan who is next, and send alerts to that person by mail. You find it under **Organization → On-call**.
 
+## See what is open {#work}
+
+The tab **Work** has what is open for your teams. It comes first when you may see problems or alerts of a team.
+
+| | |
+|---|---|
+| **Open problems** | What users [reported](problems.md). Those nobody has taken come first, then the oldest. Press **Take** to work on one |
+| **Open alerts** | Alerts that went to the team, or that are on a device or virtual machine it is [responsible for](problems.md#decide-who-is-responsible). Those nobody has acknowledged come first, then the most severe. Press **Acknowledge** to stop the mails |
+
+At first you see the teams you are in. Choose another team, or **All teams**, at the top right.
+You see only the problems and alerts you may view. The page of a team has the same tab for that team alone.
+
 ## Make a team
 
 1. Open **Organization → On-call** and press **Add team**.
@@ -73,11 +85,29 @@ Mails about alerts and reported problems are always sent at once.
 1. Open **Monitoring → Alerts → Channels** and press **New channel**, or edit an email channel.
 2. Choose **Email** and add the team under **On-call teams**. Other **Recipients** are optional then.
 3. Under **Only for**, choose the sites, device roles or tags whose alerts this team gets. Empty is all.
-4. Open the team and press **Send test**. Point at the button to see who gets it. Outside the hours of a team that waits, nobody does.
+4. Open the team and [send a test](#test).
 
 With several teams, make a channel for each.
 
 A line on top of the on-call page says when no mails can go out, with a link to the place that fixes it.
+
+### Send a test mail {#test}
+
+1. Open the team and press **Send test**.
+2. Choose a person of the team. At first it is whoever gets the alerts now.
+3. Read what the form says about that person, and press **Send**.
+
+The mail looks like one about an alert, and says that it is a test. You can send one a minute to the same person.
+
+| The form says | Do this |
+|---|---|
+| **Fix this**: The contact has no email address | Add one to the contact |
+| **Fix this**: The Danbyte account is turned off | Turn it on, or take the person out of the team |
+| **Fix this**: The team is on no email channel | [Add the team to a channel](#mail). A test goes out anyway |
+| **Fix this**: Email is turned off in the settings | [Set up email](../features/email.md) |
+| **Info**: Not on call now, Away, Outside the hours of the team | Nothing. It only says why an alert would not go there at this moment |
+
+No setting under **Preferences** turns off the mails about alerts.
 
 ### In Microsoft Teams
 
@@ -151,6 +181,32 @@ Press **Give back** when the other person can go on. When the time is over, the 
 
 The others get a mail that says who is on call now, if the team is on an [email channel](#mail). The change log of the team has it too.
 
+## In your own calendar {#calendar}
+
+See the turns in Outlook, Google Calendar or Apple Calendar. The calendar program reads them from a link and keeps them up to date.
+
+1. For your own turns in all teams, press **Calendar link** on the on-call page, or open **Preferences → Profile → On-call calendar**. For everybody in a team, press **Calendar link** on the page of that team.
+2. Press **Make link**, then **Copy**. The link is shown only once.
+3. Add it to your calendar program:
+
+| Program | |
+|---|---|
+| **New Outlook** and Outlook on the web | **Calendar → Add calendar → Subscribe from web**. Paste the link |
+| **Classic Outlook** | **Calendar → Home → Add Calendar → From Internet**. Paste the link |
+| **Google Calendar** | On a computer, **Other calendars → + → From URL**. Paste the link |
+| **Apple Calendar** | On a Mac, **File → New Calendar Subscription**. Paste the link |
+
+- It shows the last month and the next six, with covers, take-overs, time away, standbys and holidays. Times are on the clock of your computer.
+- The calendar of a team also shows when nobody is on call.
+- The program decides how often it reads the link. With Google and Outlook that can take many hours, so look in Danbyte for who is on call right now.
+- Google Calendar, Outlook on the web and the new Outlook read the link from their own servers. They only get it when your Danbyte can be reached from the internet. If it can't, Outlook says **Couldn't import calendar**.
+- Your own calendar is empty? Then no team has the contact that is linked to your account, or that contact has no email address.
+
+**Danbyte is only on your own network?** Press **Download** beside the link and import the file, in Outlook with **Add calendar → Upload from file**. The file has the turns as they are now. It doesn't update by itself, so download it again when the plan changes. Classic Outlook, Apple Calendar and other programs that read the link from your own computer can use the link.
+
+Keep the link to yourself: anybody who has it can read the turns, with the names. Did somebody else get it? **Make a new link** ends the old one at once, and **Remove** ends it without a new one.
+It also ends when your account is turned off, or when you may no longer see on-call.
+
 ## Plan around the rotation
 
 | To | Do this |
@@ -183,7 +239,7 @@ Time away counts in every team the person is in.
 | **Nobody** | Nobody is on call, and at least one team should have somebody |
 | **Off hours** | All teams are outside their hours |
 
-Press it to see who is on call, call them or send a mail. An administrator can
+Press it to see who is on call, call them or send a mail. When something is open for your teams, a line such as **2 open problems** leads to [the work](#work). An administrator can
 [turn it off](../reference/app-settings.md#monitoring-oncall).
 
 ## Who can see and change it
@@ -192,4 +248,5 @@ Press it to see who is on call, call them or send a mail. An administrator can
 |---|---|
 | **View** on on-call teams | See the schedule, with the **name, phone and email** of the people in it, also without a right on contacts |
 | **Change** on on-call teams | Also rotations, shifts and covers |
+| **View** on problems, IP addresses and watched hosts | The problems and alerts on the tab [Work](#work). People of a team see and take its problems without a right; its alerts take the right |
 | On-call absences | Time away has rights of its own |

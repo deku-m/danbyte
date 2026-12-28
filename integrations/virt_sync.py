@@ -51,7 +51,7 @@ from django.utils.text import slugify
 from api import vrf_placement
 from core.storable import UNSTORABLE, storable
 
-from . import placement
+from . import placement, sync_changes
 from .virt_client import VirtAPIError, proxmox_get
 
 logger = logging.getLogger("danbyte.virt_sync")
@@ -737,6 +737,7 @@ def _run_pass(source, cluster_name, resources, details, now, counts,
         site_by_name = {}  # the source names the site itself
     warnings: list[str] = list(extra_warnings or [])
     nowhere: Counter = Counter()  # places nobody said the site of
+    nowhere_networks: Counter = Counter()  # how many of those are networks
     with transaction.atomic():
         # Clusters are containers - only materialise one when a guest actually
         # lands on it (so a review-mode source with nothing accepted stays
@@ -780,12 +781,17 @@ def _run_pass(source, cluster_name, resources, details, now, counts,
             seen.add(guest.pk)
             guest.kind = kind
             guest.node = r.get("node") or ""
-            guest.power_state = r.get("status") or ""
+            before, guest.power_state = guest.power_state, r.get("status") or ""
+            if guest.vm_id and guest.power_state != before:
+                sync_changes.say_power(guest.vm.name, guest.power_state, before)
             guest.last_seen_at = now
             # Back from the dead: a guest that reappears starts its grace
             # period over rather than resuming a part-spent one (#160).
             guest.missing_since = None
-            guest.facts = r.get("facts") or {}
+            facts = r.get("facts") or {}
+            if guest.vm_id and guest.facts:
+                sync_changes.say_facts(guest.vm.name, facts, guest.facts)
+            guest.facts = facts
             guest.save()
             # Skipped, not absent. `seen` already has this vmid, so a powered
             # off guest is never a candidate for pruning - it exists, we are
@@ -879,7 +885,7 @@ def _run_pass(source, cluster_name, resources, details, now, counts,
         for r in resources:
             clusters = set(cluster_cache)
             try:
-                with transaction.atomic():
+                with transaction.atomic(), sync_changes.if_kept():
                     one(r)
             except (DataError, ValueError) as exc:
                 # Left out and named: one odd guest doesn't end the pass (#609).
@@ -892,7 +898,8 @@ def _run_pass(source, cluster_name, resources, details, now, counts,
 
         if post_fn is not None:
             post_fn(cluster_for=cluster_for, warnings=warnings, counts=counts,
-                    seen=seen, fresh_changes=fresh_changes, unplaced=nowhere)
+                    seen=seen, fresh_changes=fresh_changes, unplaced=nowhere,
+                    unplaced_networks=nowhere_networks)
 
         # Guests gone from the hypervisor.
         grace = timedelta(days=source.auto_prune_after_days)
@@ -903,6 +910,8 @@ def _run_pass(source, cluster_name, resources, details, now, counts,
             if gone.missing_since is None:
                 gone.missing_since = now
                 gone.save(update_fields=["missing_since"])
+                if gone.vm_id:
+                    sync_changes.say(gone.vm.name, f"VM is no longer in {source.name}")
             if _intended(gone.vm):
                 # Danbyte holds the intent: the VM is never deleted or
                 # proposed for removal, whatever the mode or prune setting.
@@ -971,8 +980,10 @@ def _run_pass(source, cluster_name, resources, details, now, counts,
             f"this source's Address VRF."
         )
     source.record_skipped(warnings, summary=summary)
-    source.unplaced = [{"scope": scope, "name": name, "count": n}
-                       for (scope, name), n in sorted(nowhere.items())]
+    source.unplaced = [
+        {"scope": scope, "name": name, "count": n,
+         **({"networks": nowhere_networks[scope, name]} if source.kind == "azure" else {})}
+        for (scope, name), n in sorted(nowhere.items())]
     source.save(update_fields=["last_sync_at", "last_sync_status", "last_sync_error",
                                "last_sync_skipped", "unplaced"])
     for line in warnings:

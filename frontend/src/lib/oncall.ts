@@ -2,6 +2,7 @@ import type {
   AlertLifecycle,
   AlertSeverity,
   BusinessHours,
+  MonitoringAlert,
   Tag,
   UserAvatarInfo,
 } from "@/lib/api"
@@ -191,6 +192,40 @@ export interface OnCallNow {
   mail_ready?: boolean
   /** Why alerts reach nobody by mail; empty when they do. */
   mail_problem?: "" | "no_server" | "no_channel"
+  /** What is open for the teams the reader is in, up to 100 of each. Null when
+   * they are in none. */
+  open_work?: { problems: number; alerts: number } | null
+}
+
+/** What the tab Work has for the reader. */
+export interface OnCallWork {
+  sees: { problems: boolean; alerts: boolean }
+  teams: (OnCallTeamMini & { mine: boolean })[]
+  problems: number
+  alerts: number
+}
+
+/** An open alert, with its teams and what its address belongs to. */
+export type OnCallWorkAlert = MonitoringAlert & {
+  teams: OnCallTeamMini[]
+  /** Null for a loose address, and for an object the reader may not view. */
+  object: {
+    object_type: "device" | "virtualmachine"
+    id: string
+    name: string
+  } | null
+}
+
+/** "2 open problems, 1 open alert". Empty when there is nothing. */
+export function openWorkText(
+  work: { problems: number; alerts: number } | null | undefined
+): string {
+  const some = (n: number, one: string) =>
+    n === 0 ? [] : [`${n >= 100 ? "99+" : n} open ${one}${n === 1 ? "" : "s"}`]
+  return [
+    ...some(work?.problems ?? 0, "problem"),
+    ...some(work?.alerts ?? 0, "alert"),
+  ].join(", ")
 }
 
 /** One mail to somebody on call. */
@@ -256,6 +291,29 @@ export interface OnCallTestAnswer {
   error: string
 }
 
+/** Why an alert would not go to somebody now. One that `blocks` keeps every
+ * alert away until it is fixed. */
+export interface OnCallReachReason {
+  code:
+    | "no_server"
+    | "no_channel"
+    | "account_off"
+    | "no_email"
+    | "away"
+    | "off_hours"
+    | "not_now"
+  blocks: boolean
+  /** The end of the time away or of the closed hours, or the next turn. */
+  until: string | null
+}
+
+/** Somebody of a team, as its alerts see them. */
+export interface OnCallReach extends OnCallContact {
+  /** Their part in an alert that opens now; "first" gets it at once. */
+  role: "first" | "standby" | "second" | "fallback" | ""
+  reasons: OnCallReachReason[]
+}
+
 // ─── Words ──────────────────────────────────────────────────────────────
 
 const REASONS: Record<OnCallReason, string> = {
@@ -287,6 +345,44 @@ const MAIL_REASONS: Record<OnCallDelivery["reason"], string> = {
 /** Why this person got the mail. */
 export function mailReasonText(reason: OnCallDelivery["reason"]): string {
   return MAIL_REASONS[reason]
+}
+
+const ROLES: Record<OnCallReach["role"], string> = {
+  first: "",
+  standby: " On standby: gets an alert that nobody acknowledged.",
+  second: " Next in line: gets an alert that nobody acknowledged.",
+  fallback: " The fallback: gets an alert that nobody acknowledged.",
+  "": "",
+}
+
+export function reachText(
+  { code, until }: OnCallReachReason,
+  role: OnCallReach["role"],
+  when: (iso: string) => string
+): string {
+  switch (code) {
+    case "no_server":
+      return "Email is turned off in the settings."
+    case "no_channel":
+      return "The team is on no email channel."
+    case "account_off":
+      return "The Danbyte account is turned off."
+    case "no_email":
+      return "The contact has no email address."
+    case "away":
+      return until ? `Away until ${when(until)}.` : "Away."
+    case "off_hours":
+      return until
+        ? `Outside the hours of the team until ${when(until)}.`
+        : "Outside the hours of the team."
+    case "not_now":
+      return `Not on call now.${until ? ` Next turn: ${when(until)}.` : ""}${ROLES[role]}`
+  }
+}
+
+/** A test only needs an address and a mail server. */
+export function testCanGo({ reasons }: Pick<OnCallReach, "reasons">): boolean {
+  return !reasons.some((r) => r.blocks && r.code !== "no_channel")
 }
 
 /** Which mails about turns a team sends: "Day before, start". */

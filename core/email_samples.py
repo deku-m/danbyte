@@ -635,7 +635,7 @@ def _problem_news(kind, text=""):
 
         report = SimpleNamespace(code="P-123", object_name="kbh-srv4", team_name="Servers")
         words = reporter_words(SimpleNamespace(kind=kind, text=text, problem=_problem()), report)
-        return reporter_mail(words, report, "/monitoring/problems?tab=mine")
+        return reporter_mail(words, report, "/problems?tab=mine")
     return make
 
 
@@ -674,7 +674,8 @@ def _oncall_cause():
 def _oncall_test():
     from oncall.mail import compose_test
 
-    return compose_test(SimpleNamespace(name="Network"), SimpleNamespace(name="Anna Berg"))
+    return compose_test(SimpleNamespace(name="Network", tenant=None),
+                        SimpleNamespace(user=None), "Carla Rossi")
 
 
 _IN, _PL, _CS, _DE = "Sign-in", "Planning", "Change sets", "Deliveries"

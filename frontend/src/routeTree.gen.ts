@@ -91,6 +91,7 @@ import { Route as PreferencesRouteImport } from './routes/preferences'
 import { Route as PrefixListsRouteImport } from './routes/prefix-lists'
 import { Route as PrefixRolesRouteImport } from './routes/prefix-roles'
 import { Route as PrefixesRouteImport } from './routes/prefixes'
+import { Route as ProblemsRouteImport } from './routes/problems'
 import { Route as ProviderNetworksRouteImport } from './routes/provider-networks'
 import { Route as ProvidersRouteImport } from './routes/providers'
 import { Route as RackTypesRouteImport } from './routes/rack-types'
@@ -391,6 +392,8 @@ import { Route as PrefixesIndexRouteImport } from './routes/prefixes.index'
 import { Route as PrefixesIdRouteImport } from './routes/prefixes.$id'
 import { Route as PrefixesBulkEditRouteImport } from './routes/prefixes.bulk-edit'
 import { Route as PrefixesNewRouteImport } from './routes/prefixes.new'
+import { Route as ProblemsIndexRouteImport } from './routes/problems.index'
+import { Route as ProblemsIdRouteImport } from './routes/problems.$id'
 import { Route as ProgramsNameRouteImport } from './routes/programs.$name'
 import { Route as ProviderNetworksIndexRouteImport } from './routes/provider-networks.index'
 import { Route as ProviderNetworksIdRouteImport } from './routes/provider-networks.$id'
@@ -638,8 +641,7 @@ import { Route as ModuleTypesIdEditRouteImport } from './routes/module-types.$id
 import { Route as MonitoringChecksIndexRouteImport } from './routes/monitoring_.checks.index'
 import { Route as MonitoringChecksIdRouteImport } from './routes/monitoring_.checks.$id'
 import { Route as MonitoringOnCallSplatRouteImport } from './routes/monitoring_.on-call.$'
-import { Route as MonitoringProblemsIndexRouteImport } from './routes/monitoring_.problems.index'
-import { Route as MonitoringProblemsIdRouteImport } from './routes/monitoring_.problems.$id'
+import { Route as MonitoringProblemsSplatRouteImport } from './routes/monitoring_.problems.$'
 import { Route as MonitoringSlaIndexRouteImport } from './routes/monitoring_.sla.index'
 import { Route as MonitoringSlaIdRouteImport } from './routes/monitoring_.sla.$id'
 import { Route as MonitoringSlaNewRouteImport } from './routes/monitoring_.sla.new'
@@ -658,6 +660,7 @@ import { Route as PowerPanelsIdEditRouteImport } from './routes/power-panels.$id
 import { Route as PrefixListsIdEditRouteImport } from './routes/prefix-lists.$id_.edit'
 import { Route as PrefixRolesIdEditRouteImport } from './routes/prefix-roles.$id_.edit'
 import { Route as PrefixesIdEditRouteImport } from './routes/prefixes.$id_.edit'
+import { Route as ProblemsRulesNewRouteImport } from './routes/problems.rules.new'
 import { Route as ProviderNetworksIdEditRouteImport } from './routes/provider-networks.$id_.edit'
 import { Route as ProvidersIdEditRouteImport } from './routes/providers.$id_.edit'
 import { Route as RackRolesIdEditRouteImport } from './routes/rack-roles.$id_.edit'
@@ -702,13 +705,12 @@ import { Route as WirelessLanGroupsIdEditRouteImport } from './routes/wireless-l
 import { Route as WirelessLansIdEditRouteImport } from './routes/wireless-lans.$id_.edit'
 import { Route as ZonesIdEditRouteImport } from './routes/zones.$id_.edit'
 import { Route as LTenantTypeNumidRouteImport } from './routes/l.$tenant.$type.$numid'
-import { Route as MonitoringProblemsRulesNewRouteImport } from './routes/monitoring_.problems.rules.new'
 import { Route as MonitoringSlaIdEditRouteImport } from './routes/monitoring_.sla.$id_.edit'
 import { Route as MonitoringSlaTemplatesIdRouteImport } from './routes/monitoring_.sla.templates.$id'
 import { Route as MonitoringSlaTemplatesNewRouteImport } from './routes/monitoring_.sla.templates.new'
 import { Route as PlanningBoardIdTasksTaskIdRouteImport } from './routes/planning.$boardId_.tasks.$taskId'
+import { Route as ProblemsRulesIdEditRouteImport } from './routes/problems.rules.$id_.edit'
 import { Route as SettingsDeviceLibraryPacksIdRouteImport } from './routes/settings.device-library_.packs.$id'
-import { Route as MonitoringProblemsRulesIdEditRouteImport } from './routes/monitoring_.problems.rules.$id_.edit'
 import { Route as MonitoringSlaTemplatesIdEditRouteImport } from './routes/monitoring_.sla.templates.$id_.edit'
 
 const IndexRoute = IndexRouteImport.update({
@@ -1119,6 +1121,11 @@ const PrefixRolesRoute = PrefixRolesRouteImport.update({
 const PrefixesRoute = PrefixesRouteImport.update({
   id: '/prefixes',
   path: '/prefixes',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ProblemsRoute = ProblemsRouteImport.update({
+  id: '/problems',
+  path: '/problems',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ProviderNetworksRoute = ProviderNetworksRouteImport.update({
@@ -2623,6 +2630,16 @@ const PrefixesNewRoute = PrefixesNewRouteImport.update({
   path: '/new',
   getParentRoute: () => PrefixesRoute,
 } as any)
+const ProblemsIndexRoute = ProblemsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => ProblemsRoute,
+} as any)
+const ProblemsIdRoute = ProblemsIdRouteImport.update({
+  id: '/$id',
+  path: '/$id',
+  getParentRoute: () => ProblemsRoute,
+} as any)
 const ProgramsNameRoute = ProgramsNameRouteImport.update({
   id: '/programs/$name',
   path: '/programs/$name',
@@ -3860,14 +3877,9 @@ const MonitoringOnCallSplatRoute = MonitoringOnCallSplatRouteImport.update({
   path: '/monitoring/on-call/$',
   getParentRoute: () => rootRouteImport,
 } as any)
-const MonitoringProblemsIndexRoute = MonitoringProblemsIndexRouteImport.update({
-  id: '/monitoring_/problems/',
-  path: '/monitoring/problems/',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const MonitoringProblemsIdRoute = MonitoringProblemsIdRouteImport.update({
-  id: '/monitoring_/problems/$id',
-  path: '/monitoring/problems/$id',
+const MonitoringProblemsSplatRoute = MonitoringProblemsSplatRouteImport.update({
+  id: '/monitoring_/problems/$',
+  path: '/monitoring/problems/$',
   getParentRoute: () => rootRouteImport,
 } as any)
 const MonitoringSlaIndexRoute = MonitoringSlaIndexRouteImport.update({
@@ -3959,6 +3971,11 @@ const PrefixesIdEditRoute = PrefixesIdEditRouteImport.update({
   id: '/$id_/edit',
   path: '/$id/edit',
   getParentRoute: () => PrefixesRoute,
+} as any)
+const ProblemsRulesNewRoute = ProblemsRulesNewRouteImport.update({
+  id: '/rules/new',
+  path: '/rules/new',
+  getParentRoute: () => ProblemsRoute,
 } as any)
 const ProviderNetworksIdEditRoute = ProviderNetworksIdEditRouteImport.update({
   id: '/$id_/edit',
@@ -4183,12 +4200,6 @@ const LTenantTypeNumidRoute = LTenantTypeNumidRouteImport.update({
   path: '/l/$tenant/$type/$numid',
   getParentRoute: () => rootRouteImport,
 } as any)
-const MonitoringProblemsRulesNewRoute =
-  MonitoringProblemsRulesNewRouteImport.update({
-    id: '/monitoring_/problems/rules/new',
-    path: '/monitoring/problems/rules/new',
-    getParentRoute: () => rootRouteImport,
-  } as any)
 const MonitoringSlaIdEditRoute = MonitoringSlaIdEditRouteImport.update({
   id: '/monitoring_/sla/$id_/edit',
   path: '/monitoring/sla/$id/edit',
@@ -4212,17 +4223,16 @@ const PlanningBoardIdTasksTaskIdRoute =
     path: '/planning/$boardId/tasks/$taskId',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ProblemsRulesIdEditRoute = ProblemsRulesIdEditRouteImport.update({
+  id: '/rules/$id_/edit',
+  path: '/rules/$id/edit',
+  getParentRoute: () => ProblemsRoute,
+} as any)
 const SettingsDeviceLibraryPacksIdRoute =
   SettingsDeviceLibraryPacksIdRouteImport.update({
     id: '/device-library_/packs/$id',
     path: '/device-library/packs/$id',
     getParentRoute: () => SettingsRoute,
-  } as any)
-const MonitoringProblemsRulesIdEditRoute =
-  MonitoringProblemsRulesIdEditRouteImport.update({
-    id: '/monitoring_/problems/rules/$id_/edit',
-    path: '/monitoring/problems/rules/$id/edit',
-    getParentRoute: () => rootRouteImport,
   } as any)
 const MonitoringSlaTemplatesIdEditRoute =
   MonitoringSlaTemplatesIdEditRouteImport.update({
@@ -4314,6 +4324,7 @@ export interface FileRoutesByFullPath {
   '/prefix-lists': typeof PrefixListsRouteWithChildren
   '/prefix-roles': typeof PrefixRolesRouteWithChildren
   '/prefixes': typeof PrefixesRouteWithChildren
+  '/problems': typeof ProblemsRouteWithChildren
   '/provider-networks': typeof ProviderNetworksRouteWithChildren
   '/providers': typeof ProvidersRouteWithChildren
   '/rack-types': typeof RackTypesRouteWithChildren
@@ -4520,6 +4531,7 @@ export interface FileRoutesByFullPath {
   '/prefixes/$id': typeof PrefixesIdRoute
   '/prefixes/bulk-edit': typeof PrefixesBulkEditRoute
   '/prefixes/new': typeof PrefixesNewRoute
+  '/problems/$id': typeof ProblemsIdRoute
   '/programs/$name': typeof ProgramsNameRoute
   '/provider-networks/$id': typeof ProviderNetworksIdRoute
   '/provider-networks/new': typeof ProviderNetworksNewRoute
@@ -4743,6 +4755,7 @@ export interface FileRoutesByFullPath {
   '/prefix-lists/': typeof PrefixListsIndexRoute
   '/prefix-roles/': typeof PrefixRolesIndexRoute
   '/prefixes/': typeof PrefixesIndexRoute
+  '/problems/': typeof ProblemsIndexRoute
   '/provider-networks/': typeof ProviderNetworksIndexRoute
   '/providers/': typeof ProvidersIndexRoute
   '/prtg/': typeof PrtgIndexRoute
@@ -4860,7 +4873,7 @@ export interface FileRoutesByFullPath {
   '/module-types/$id/edit': typeof ModuleTypesIdEditRoute
   '/monitoring/checks/$id': typeof MonitoringChecksIdRoute
   '/monitoring/on-call/$': typeof MonitoringOnCallSplatRoute
-  '/monitoring/problems/$id': typeof MonitoringProblemsIdRoute
+  '/monitoring/problems/$': typeof MonitoringProblemsSplatRoute
   '/monitoring/sla/$id': typeof MonitoringSlaIdRoute
   '/monitoring/sla/new': typeof MonitoringSlaNewRoute
   '/on-call/$id/edit': typeof OnCallIdEditRoute
@@ -4878,6 +4891,7 @@ export interface FileRoutesByFullPath {
   '/prefix-lists/$id/edit': typeof PrefixListsIdEditRoute
   '/prefix-roles/$id/edit': typeof PrefixRolesIdEditRoute
   '/prefixes/$id/edit': typeof PrefixesIdEditRoute
+  '/problems/rules/new': typeof ProblemsRulesNewRoute
   '/provider-networks/$id/edit': typeof ProviderNetworksIdEditRoute
   '/providers/$id/edit': typeof ProvidersIdEditRoute
   '/rack-roles/$id/edit': typeof RackRolesIdEditRoute
@@ -4922,16 +4936,14 @@ export interface FileRoutesByFullPath {
   '/wireless-lans/$id/edit': typeof WirelessLansIdEditRoute
   '/zones/$id/edit': typeof ZonesIdEditRoute
   '/monitoring/checks/': typeof MonitoringChecksIndexRoute
-  '/monitoring/problems/': typeof MonitoringProblemsIndexRoute
   '/monitoring/sla/': typeof MonitoringSlaIndexRoute
   '/l/$tenant/$type/$numid': typeof LTenantTypeNumidRoute
-  '/monitoring/problems/rules/new': typeof MonitoringProblemsRulesNewRoute
   '/monitoring/sla/$id/edit': typeof MonitoringSlaIdEditRoute
   '/monitoring/sla/templates/$id': typeof MonitoringSlaTemplatesIdRoute
   '/monitoring/sla/templates/new': typeof MonitoringSlaTemplatesNewRoute
   '/planning/$boardId/tasks/$taskId': typeof PlanningBoardIdTasksTaskIdRoute
+  '/problems/rules/$id/edit': typeof ProblemsRulesIdEditRoute
   '/settings/device-library/packs/$id': typeof SettingsDeviceLibraryPacksIdRoute
-  '/monitoring/problems/rules/$id/edit': typeof MonitoringProblemsRulesIdEditRoute
   '/monitoring/sla/templates/$id/edit': typeof MonitoringSlaTemplatesIdEditRoute
 }
 export interface FileRoutesByTo {
@@ -5137,6 +5149,7 @@ export interface FileRoutesByTo {
   '/prefixes/$id': typeof PrefixesIdRoute
   '/prefixes/bulk-edit': typeof PrefixesBulkEditRoute
   '/prefixes/new': typeof PrefixesNewRoute
+  '/problems/$id': typeof ProblemsIdRoute
   '/programs/$name': typeof ProgramsNameRoute
   '/provider-networks/$id': typeof ProviderNetworksIdRoute
   '/provider-networks/new': typeof ProviderNetworksNewRoute
@@ -5360,6 +5373,7 @@ export interface FileRoutesByTo {
   '/prefix-lists': typeof PrefixListsIndexRoute
   '/prefix-roles': typeof PrefixRolesIndexRoute
   '/prefixes': typeof PrefixesIndexRoute
+  '/problems': typeof ProblemsIndexRoute
   '/provider-networks': typeof ProviderNetworksIndexRoute
   '/providers': typeof ProvidersIndexRoute
   '/prtg': typeof PrtgIndexRoute
@@ -5477,7 +5491,7 @@ export interface FileRoutesByTo {
   '/module-types/$id/edit': typeof ModuleTypesIdEditRoute
   '/monitoring/checks/$id': typeof MonitoringChecksIdRoute
   '/monitoring/on-call/$': typeof MonitoringOnCallSplatRoute
-  '/monitoring/problems/$id': typeof MonitoringProblemsIdRoute
+  '/monitoring/problems/$': typeof MonitoringProblemsSplatRoute
   '/monitoring/sla/$id': typeof MonitoringSlaIdRoute
   '/monitoring/sla/new': typeof MonitoringSlaNewRoute
   '/on-call/$id/edit': typeof OnCallIdEditRoute
@@ -5495,6 +5509,7 @@ export interface FileRoutesByTo {
   '/prefix-lists/$id/edit': typeof PrefixListsIdEditRoute
   '/prefix-roles/$id/edit': typeof PrefixRolesIdEditRoute
   '/prefixes/$id/edit': typeof PrefixesIdEditRoute
+  '/problems/rules/new': typeof ProblemsRulesNewRoute
   '/provider-networks/$id/edit': typeof ProviderNetworksIdEditRoute
   '/providers/$id/edit': typeof ProvidersIdEditRoute
   '/rack-roles/$id/edit': typeof RackRolesIdEditRoute
@@ -5539,16 +5554,14 @@ export interface FileRoutesByTo {
   '/wireless-lans/$id/edit': typeof WirelessLansIdEditRoute
   '/zones/$id/edit': typeof ZonesIdEditRoute
   '/monitoring/checks': typeof MonitoringChecksIndexRoute
-  '/monitoring/problems': typeof MonitoringProblemsIndexRoute
   '/monitoring/sla': typeof MonitoringSlaIndexRoute
   '/l/$tenant/$type/$numid': typeof LTenantTypeNumidRoute
-  '/monitoring/problems/rules/new': typeof MonitoringProblemsRulesNewRoute
   '/monitoring/sla/$id/edit': typeof MonitoringSlaIdEditRoute
   '/monitoring/sla/templates/$id': typeof MonitoringSlaTemplatesIdRoute
   '/monitoring/sla/templates/new': typeof MonitoringSlaTemplatesNewRoute
   '/planning/$boardId/tasks/$taskId': typeof PlanningBoardIdTasksTaskIdRoute
+  '/problems/rules/$id/edit': typeof ProblemsRulesIdEditRoute
   '/settings/device-library/packs/$id': typeof SettingsDeviceLibraryPacksIdRoute
-  '/monitoring/problems/rules/$id/edit': typeof MonitoringProblemsRulesIdEditRoute
   '/monitoring/sla/templates/$id/edit': typeof MonitoringSlaTemplatesIdEditRoute
 }
 export interface FileRoutesById {
@@ -5635,6 +5648,7 @@ export interface FileRoutesById {
   '/prefix-lists': typeof PrefixListsRouteWithChildren
   '/prefix-roles': typeof PrefixRolesRouteWithChildren
   '/prefixes': typeof PrefixesRouteWithChildren
+  '/problems': typeof ProblemsRouteWithChildren
   '/provider-networks': typeof ProviderNetworksRouteWithChildren
   '/providers': typeof ProvidersRouteWithChildren
   '/rack-types': typeof RackTypesRouteWithChildren
@@ -5841,6 +5855,7 @@ export interface FileRoutesById {
   '/prefixes/$id': typeof PrefixesIdRoute
   '/prefixes/bulk-edit': typeof PrefixesBulkEditRoute
   '/prefixes/new': typeof PrefixesNewRoute
+  '/problems/$id': typeof ProblemsIdRoute
   '/programs/$name': typeof ProgramsNameRoute
   '/provider-networks/$id': typeof ProviderNetworksIdRoute
   '/provider-networks/new': typeof ProviderNetworksNewRoute
@@ -6064,6 +6079,7 @@ export interface FileRoutesById {
   '/prefix-lists/': typeof PrefixListsIndexRoute
   '/prefix-roles/': typeof PrefixRolesIndexRoute
   '/prefixes/': typeof PrefixesIndexRoute
+  '/problems/': typeof ProblemsIndexRoute
   '/provider-networks/': typeof ProviderNetworksIndexRoute
   '/providers/': typeof ProvidersIndexRoute
   '/prtg/': typeof PrtgIndexRoute
@@ -6181,7 +6197,7 @@ export interface FileRoutesById {
   '/module-types/$id_/edit': typeof ModuleTypesIdEditRoute
   '/monitoring_/checks/$id': typeof MonitoringChecksIdRoute
   '/monitoring_/on-call/$': typeof MonitoringOnCallSplatRoute
-  '/monitoring_/problems/$id': typeof MonitoringProblemsIdRoute
+  '/monitoring_/problems/$': typeof MonitoringProblemsSplatRoute
   '/monitoring_/sla/$id': typeof MonitoringSlaIdRoute
   '/monitoring_/sla/new': typeof MonitoringSlaNewRoute
   '/on-call/$id_/edit': typeof OnCallIdEditRoute
@@ -6199,6 +6215,7 @@ export interface FileRoutesById {
   '/prefix-lists/$id_/edit': typeof PrefixListsIdEditRoute
   '/prefix-roles/$id_/edit': typeof PrefixRolesIdEditRoute
   '/prefixes/$id_/edit': typeof PrefixesIdEditRoute
+  '/problems/rules/new': typeof ProblemsRulesNewRoute
   '/provider-networks/$id_/edit': typeof ProviderNetworksIdEditRoute
   '/providers/$id_/edit': typeof ProvidersIdEditRoute
   '/rack-roles/$id_/edit': typeof RackRolesIdEditRoute
@@ -6243,16 +6260,14 @@ export interface FileRoutesById {
   '/wireless-lans/$id_/edit': typeof WirelessLansIdEditRoute
   '/zones/$id_/edit': typeof ZonesIdEditRoute
   '/monitoring_/checks/': typeof MonitoringChecksIndexRoute
-  '/monitoring_/problems/': typeof MonitoringProblemsIndexRoute
   '/monitoring_/sla/': typeof MonitoringSlaIndexRoute
   '/l/$tenant/$type/$numid': typeof LTenantTypeNumidRoute
-  '/monitoring_/problems/rules/new': typeof MonitoringProblemsRulesNewRoute
   '/monitoring_/sla/$id_/edit': typeof MonitoringSlaIdEditRoute
   '/monitoring_/sla/templates/$id': typeof MonitoringSlaTemplatesIdRoute
   '/monitoring_/sla/templates/new': typeof MonitoringSlaTemplatesNewRoute
   '/planning/$boardId_/tasks/$taskId': typeof PlanningBoardIdTasksTaskIdRoute
+  '/problems/rules/$id_/edit': typeof ProblemsRulesIdEditRoute
   '/settings/device-library_/packs/$id': typeof SettingsDeviceLibraryPacksIdRoute
-  '/monitoring_/problems/rules/$id_/edit': typeof MonitoringProblemsRulesIdEditRoute
   '/monitoring_/sla/templates/$id_/edit': typeof MonitoringSlaTemplatesIdEditRoute
 }
 export interface FileRouteTypes {
@@ -6340,6 +6355,7 @@ export interface FileRouteTypes {
     | '/prefix-lists'
     | '/prefix-roles'
     | '/prefixes'
+    | '/problems'
     | '/provider-networks'
     | '/providers'
     | '/rack-types'
@@ -6546,6 +6562,7 @@ export interface FileRouteTypes {
     | '/prefixes/$id'
     | '/prefixes/bulk-edit'
     | '/prefixes/new'
+    | '/problems/$id'
     | '/programs/$name'
     | '/provider-networks/$id'
     | '/provider-networks/new'
@@ -6769,6 +6786,7 @@ export interface FileRouteTypes {
     | '/prefix-lists/'
     | '/prefix-roles/'
     | '/prefixes/'
+    | '/problems/'
     | '/provider-networks/'
     | '/providers/'
     | '/prtg/'
@@ -6886,7 +6904,7 @@ export interface FileRouteTypes {
     | '/module-types/$id/edit'
     | '/monitoring/checks/$id'
     | '/monitoring/on-call/$'
-    | '/monitoring/problems/$id'
+    | '/monitoring/problems/$'
     | '/monitoring/sla/$id'
     | '/monitoring/sla/new'
     | '/on-call/$id/edit'
@@ -6904,6 +6922,7 @@ export interface FileRouteTypes {
     | '/prefix-lists/$id/edit'
     | '/prefix-roles/$id/edit'
     | '/prefixes/$id/edit'
+    | '/problems/rules/new'
     | '/provider-networks/$id/edit'
     | '/providers/$id/edit'
     | '/rack-roles/$id/edit'
@@ -6948,16 +6967,14 @@ export interface FileRouteTypes {
     | '/wireless-lans/$id/edit'
     | '/zones/$id/edit'
     | '/monitoring/checks/'
-    | '/monitoring/problems/'
     | '/monitoring/sla/'
     | '/l/$tenant/$type/$numid'
-    | '/monitoring/problems/rules/new'
     | '/monitoring/sla/$id/edit'
     | '/monitoring/sla/templates/$id'
     | '/monitoring/sla/templates/new'
     | '/planning/$boardId/tasks/$taskId'
+    | '/problems/rules/$id/edit'
     | '/settings/device-library/packs/$id'
-    | '/monitoring/problems/rules/$id/edit'
     | '/monitoring/sla/templates/$id/edit'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -7163,6 +7180,7 @@ export interface FileRouteTypes {
     | '/prefixes/$id'
     | '/prefixes/bulk-edit'
     | '/prefixes/new'
+    | '/problems/$id'
     | '/programs/$name'
     | '/provider-networks/$id'
     | '/provider-networks/new'
@@ -7386,6 +7404,7 @@ export interface FileRouteTypes {
     | '/prefix-lists'
     | '/prefix-roles'
     | '/prefixes'
+    | '/problems'
     | '/provider-networks'
     | '/providers'
     | '/prtg'
@@ -7503,7 +7522,7 @@ export interface FileRouteTypes {
     | '/module-types/$id/edit'
     | '/monitoring/checks/$id'
     | '/monitoring/on-call/$'
-    | '/monitoring/problems/$id'
+    | '/monitoring/problems/$'
     | '/monitoring/sla/$id'
     | '/monitoring/sla/new'
     | '/on-call/$id/edit'
@@ -7521,6 +7540,7 @@ export interface FileRouteTypes {
     | '/prefix-lists/$id/edit'
     | '/prefix-roles/$id/edit'
     | '/prefixes/$id/edit'
+    | '/problems/rules/new'
     | '/provider-networks/$id/edit'
     | '/providers/$id/edit'
     | '/rack-roles/$id/edit'
@@ -7565,16 +7585,14 @@ export interface FileRouteTypes {
     | '/wireless-lans/$id/edit'
     | '/zones/$id/edit'
     | '/monitoring/checks'
-    | '/monitoring/problems'
     | '/monitoring/sla'
     | '/l/$tenant/$type/$numid'
-    | '/monitoring/problems/rules/new'
     | '/monitoring/sla/$id/edit'
     | '/monitoring/sla/templates/$id'
     | '/monitoring/sla/templates/new'
     | '/planning/$boardId/tasks/$taskId'
+    | '/problems/rules/$id/edit'
     | '/settings/device-library/packs/$id'
-    | '/monitoring/problems/rules/$id/edit'
     | '/monitoring/sla/templates/$id/edit'
   id:
     | '__root__'
@@ -7660,6 +7678,7 @@ export interface FileRouteTypes {
     | '/prefix-lists'
     | '/prefix-roles'
     | '/prefixes'
+    | '/problems'
     | '/provider-networks'
     | '/providers'
     | '/rack-types'
@@ -7866,6 +7885,7 @@ export interface FileRouteTypes {
     | '/prefixes/$id'
     | '/prefixes/bulk-edit'
     | '/prefixes/new'
+    | '/problems/$id'
     | '/programs/$name'
     | '/provider-networks/$id'
     | '/provider-networks/new'
@@ -8089,6 +8109,7 @@ export interface FileRouteTypes {
     | '/prefix-lists/'
     | '/prefix-roles/'
     | '/prefixes/'
+    | '/problems/'
     | '/provider-networks/'
     | '/providers/'
     | '/prtg/'
@@ -8206,7 +8227,7 @@ export interface FileRouteTypes {
     | '/module-types/$id_/edit'
     | '/monitoring_/checks/$id'
     | '/monitoring_/on-call/$'
-    | '/monitoring_/problems/$id'
+    | '/monitoring_/problems/$'
     | '/monitoring_/sla/$id'
     | '/monitoring_/sla/new'
     | '/on-call/$id_/edit'
@@ -8224,6 +8245,7 @@ export interface FileRouteTypes {
     | '/prefix-lists/$id_/edit'
     | '/prefix-roles/$id_/edit'
     | '/prefixes/$id_/edit'
+    | '/problems/rules/new'
     | '/provider-networks/$id_/edit'
     | '/providers/$id_/edit'
     | '/rack-roles/$id_/edit'
@@ -8268,16 +8290,14 @@ export interface FileRouteTypes {
     | '/wireless-lans/$id_/edit'
     | '/zones/$id_/edit'
     | '/monitoring_/checks/'
-    | '/monitoring_/problems/'
     | '/monitoring_/sla/'
     | '/l/$tenant/$type/$numid'
-    | '/monitoring_/problems/rules/new'
     | '/monitoring_/sla/$id_/edit'
     | '/monitoring_/sla/templates/$id'
     | '/monitoring_/sla/templates/new'
     | '/planning/$boardId_/tasks/$taskId'
+    | '/problems/rules/$id_/edit'
     | '/settings/device-library_/packs/$id'
-    | '/monitoring_/problems/rules/$id_/edit'
     | '/monitoring_/sla/templates/$id_/edit'
   fileRoutesById: FileRoutesById
 }
@@ -8364,6 +8384,7 @@ export interface RootRouteChildren {
   PrefixListsRoute: typeof PrefixListsRouteWithChildren
   PrefixRolesRoute: typeof PrefixRolesRouteWithChildren
   PrefixesRoute: typeof PrefixesRouteWithChildren
+  ProblemsRoute: typeof ProblemsRouteWithChildren
   ProviderNetworksRoute: typeof ProviderNetworksRouteWithChildren
   ProvidersRoute: typeof ProvidersRouteWithChildren
   RackTypesRoute: typeof RackTypesRouteWithChildren
@@ -8573,7 +8594,7 @@ export interface RootRouteChildren {
   MaintenanceIdEditRoute: typeof MaintenanceIdEditRoute
   MonitoringChecksIdRoute: typeof MonitoringChecksIdRoute
   MonitoringOnCallSplatRoute: typeof MonitoringOnCallSplatRoute
-  MonitoringProblemsIdRoute: typeof MonitoringProblemsIdRoute
+  MonitoringProblemsSplatRoute: typeof MonitoringProblemsSplatRoute
   MonitoringSlaIdRoute: typeof MonitoringSlaIdRoute
   MonitoringSlaNewRoute: typeof MonitoringSlaNewRoute
   PSlugSplatRoute: typeof PSlugSplatRoute
@@ -8592,15 +8613,12 @@ export interface RootRouteChildren {
   VmGroupsIdEditRoute: typeof VmGroupsIdEditRoute
   VulnerabilitiesExceptionsIdRoute: typeof VulnerabilitiesExceptionsIdRoute
   MonitoringChecksIndexRoute: typeof MonitoringChecksIndexRoute
-  MonitoringProblemsIndexRoute: typeof MonitoringProblemsIndexRoute
   MonitoringSlaIndexRoute: typeof MonitoringSlaIndexRoute
   LTenantTypeNumidRoute: typeof LTenantTypeNumidRoute
-  MonitoringProblemsRulesNewRoute: typeof MonitoringProblemsRulesNewRoute
   MonitoringSlaIdEditRoute: typeof MonitoringSlaIdEditRoute
   MonitoringSlaTemplatesIdRoute: typeof MonitoringSlaTemplatesIdRoute
   MonitoringSlaTemplatesNewRoute: typeof MonitoringSlaTemplatesNewRoute
   PlanningBoardIdTasksTaskIdRoute: typeof PlanningBoardIdTasksTaskIdRoute
-  MonitoringProblemsRulesIdEditRoute: typeof MonitoringProblemsRulesIdEditRoute
   MonitoringSlaTemplatesIdEditRoute: typeof MonitoringSlaTemplatesIdEditRoute
 }
 
@@ -9178,6 +9196,13 @@ declare module '@tanstack/react-router' {
       path: '/prefixes'
       fullPath: '/prefixes'
       preLoaderRoute: typeof PrefixesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/problems': {
+      id: '/problems'
+      path: '/problems'
+      fullPath: '/problems'
+      preLoaderRoute: typeof ProblemsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/provider-networks': {
@@ -11280,6 +11305,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PrefixesNewRouteImport
       parentRoute: typeof PrefixesRoute
     }
+    '/problems/': {
+      id: '/problems/'
+      path: '/'
+      fullPath: '/problems/'
+      preLoaderRoute: typeof ProblemsIndexRouteImport
+      parentRoute: typeof ProblemsRoute
+    }
+    '/problems/$id': {
+      id: '/problems/$id'
+      path: '/$id'
+      fullPath: '/problems/$id'
+      preLoaderRoute: typeof ProblemsIdRouteImport
+      parentRoute: typeof ProblemsRoute
+    }
     '/programs/$name': {
       id: '/programs/$name'
       path: '/programs/$name'
@@ -13009,18 +13048,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof MonitoringOnCallSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/monitoring_/problems/': {
-      id: '/monitoring_/problems/'
-      path: '/monitoring/problems'
-      fullPath: '/monitoring/problems/'
-      preLoaderRoute: typeof MonitoringProblemsIndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/monitoring_/problems/$id': {
-      id: '/monitoring_/problems/$id'
-      path: '/monitoring/problems/$id'
-      fullPath: '/monitoring/problems/$id'
-      preLoaderRoute: typeof MonitoringProblemsIdRouteImport
+    '/monitoring_/problems/$': {
+      id: '/monitoring_/problems/$'
+      path: '/monitoring/problems/$'
+      fullPath: '/monitoring/problems/$'
+      preLoaderRoute: typeof MonitoringProblemsSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/monitoring_/sla/': {
@@ -13148,6 +13180,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/prefixes/$id/edit'
       preLoaderRoute: typeof PrefixesIdEditRouteImport
       parentRoute: typeof PrefixesRoute
+    }
+    '/problems/rules/new': {
+      id: '/problems/rules/new'
+      path: '/rules/new'
+      fullPath: '/problems/rules/new'
+      preLoaderRoute: typeof ProblemsRulesNewRouteImport
+      parentRoute: typeof ProblemsRoute
     }
     '/provider-networks/$id_/edit': {
       id: '/provider-networks/$id_/edit'
@@ -13457,13 +13496,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof LTenantTypeNumidRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/monitoring_/problems/rules/new': {
-      id: '/monitoring_/problems/rules/new'
-      path: '/monitoring/problems/rules/new'
-      fullPath: '/monitoring/problems/rules/new'
-      preLoaderRoute: typeof MonitoringProblemsRulesNewRouteImport
-      parentRoute: typeof rootRouteImport
-    }
     '/monitoring_/sla/$id_/edit': {
       id: '/monitoring_/sla/$id_/edit'
       path: '/monitoring/sla/$id/edit'
@@ -13492,19 +13524,19 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PlanningBoardIdTasksTaskIdRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/problems/rules/$id_/edit': {
+      id: '/problems/rules/$id_/edit'
+      path: '/rules/$id/edit'
+      fullPath: '/problems/rules/$id/edit'
+      preLoaderRoute: typeof ProblemsRulesIdEditRouteImport
+      parentRoute: typeof ProblemsRoute
+    }
     '/settings/device-library_/packs/$id': {
       id: '/settings/device-library_/packs/$id'
       path: '/device-library/packs/$id'
       fullPath: '/settings/device-library/packs/$id'
       preLoaderRoute: typeof SettingsDeviceLibraryPacksIdRouteImport
       parentRoute: typeof SettingsRoute
-    }
-    '/monitoring_/problems/rules/$id_/edit': {
-      id: '/monitoring_/problems/rules/$id_/edit'
-      path: '/monitoring/problems/rules/$id/edit'
-      fullPath: '/monitoring/problems/rules/$id/edit'
-      preLoaderRoute: typeof MonitoringProblemsRulesIdEditRouteImport
-      parentRoute: typeof rootRouteImport
     }
     '/monitoring_/sla/templates/$id_/edit': {
       id: '/monitoring_/sla/templates/$id_/edit'
@@ -14502,6 +14534,24 @@ const PrefixesRouteWithChildren = PrefixesRoute._addFileChildren(
   PrefixesRouteChildren,
 )
 
+interface ProblemsRouteChildren {
+  ProblemsIdRoute: typeof ProblemsIdRoute
+  ProblemsIndexRoute: typeof ProblemsIndexRoute
+  ProblemsRulesNewRoute: typeof ProblemsRulesNewRoute
+  ProblemsRulesIdEditRoute: typeof ProblemsRulesIdEditRoute
+}
+
+const ProblemsRouteChildren: ProblemsRouteChildren = {
+  ProblemsIdRoute: ProblemsIdRoute,
+  ProblemsIndexRoute: ProblemsIndexRoute,
+  ProblemsRulesNewRoute: ProblemsRulesNewRoute,
+  ProblemsRulesIdEditRoute: ProblemsRulesIdEditRoute,
+}
+
+const ProblemsRouteWithChildren = ProblemsRoute._addFileChildren(
+  ProblemsRouteChildren,
+)
+
 interface ProviderNetworksRouteChildren {
   ProviderNetworksIdRoute: typeof ProviderNetworksIdRoute
   ProviderNetworksNewRoute: typeof ProviderNetworksNewRoute
@@ -15193,6 +15243,7 @@ const rootRouteChildren: RootRouteChildren = {
   PrefixListsRoute: PrefixListsRouteWithChildren,
   PrefixRolesRoute: PrefixRolesRouteWithChildren,
   PrefixesRoute: PrefixesRouteWithChildren,
+  ProblemsRoute: ProblemsRouteWithChildren,
   ProviderNetworksRoute: ProviderNetworksRouteWithChildren,
   ProvidersRoute: ProvidersRouteWithChildren,
   RackTypesRoute: RackTypesRouteWithChildren,
@@ -15402,7 +15453,7 @@ const rootRouteChildren: RootRouteChildren = {
   MaintenanceIdEditRoute: MaintenanceIdEditRoute,
   MonitoringChecksIdRoute: MonitoringChecksIdRoute,
   MonitoringOnCallSplatRoute: MonitoringOnCallSplatRoute,
-  MonitoringProblemsIdRoute: MonitoringProblemsIdRoute,
+  MonitoringProblemsSplatRoute: MonitoringProblemsSplatRoute,
   MonitoringSlaIdRoute: MonitoringSlaIdRoute,
   MonitoringSlaNewRoute: MonitoringSlaNewRoute,
   PSlugSplatRoute: PSlugSplatRoute,
@@ -15421,15 +15472,12 @@ const rootRouteChildren: RootRouteChildren = {
   VmGroupsIdEditRoute: VmGroupsIdEditRoute,
   VulnerabilitiesExceptionsIdRoute: VulnerabilitiesExceptionsIdRoute,
   MonitoringChecksIndexRoute: MonitoringChecksIndexRoute,
-  MonitoringProblemsIndexRoute: MonitoringProblemsIndexRoute,
   MonitoringSlaIndexRoute: MonitoringSlaIndexRoute,
   LTenantTypeNumidRoute: LTenantTypeNumidRoute,
-  MonitoringProblemsRulesNewRoute: MonitoringProblemsRulesNewRoute,
   MonitoringSlaIdEditRoute: MonitoringSlaIdEditRoute,
   MonitoringSlaTemplatesIdRoute: MonitoringSlaTemplatesIdRoute,
   MonitoringSlaTemplatesNewRoute: MonitoringSlaTemplatesNewRoute,
   PlanningBoardIdTasksTaskIdRoute: PlanningBoardIdTasksTaskIdRoute,
-  MonitoringProblemsRulesIdEditRoute: MonitoringProblemsRulesIdEditRoute,
   MonitoringSlaTemplatesIdEditRoute: MonitoringSlaTemplatesIdEditRoute,
 }
 export const routeTree = rootRouteImport

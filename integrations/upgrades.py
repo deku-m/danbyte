@@ -76,6 +76,9 @@ def why_not_target(target) -> str:
         return f"The target {target.name} can't tell how an upgrade went."
     if target.kind == "webhook" and not target.token:
         return f"The target {target.name} needs a secret to report back with."
+    if target.kind == "webhook" and target.accept_old_signature:
+        return (f"The target {target.name} still accepts the old signature, which doesn't say "
+                "which device a result is for. Turn that off first.")
     return ""
 
 

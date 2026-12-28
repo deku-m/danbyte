@@ -131,6 +131,15 @@ class AutomationTarget(TimestampedModel):
         blank=True, default="",
         help_text="AWX bearer token / webhook signing secret. Write-only.",
     )
+    #: Results signed over the body alone are taken too (script_targets.verify).
+    #: The upgrade turned it on for the runners there were; a new target can't.
+    accept_old_signature = models.BooleanField(
+        default=False, db_default=False,
+        help_text="Accept results signed without the run id, from a webhook runner "
+                  "that isn't changed yet. Can't be set on a new target.",
+    )
+    #: When a result last came with the old signature.
+    old_signature_at = models.DateTimeField(null=True, blank=True, editable=False)
     ssl_verify = models.BooleanField(default=True)
     extra_vars = models.JSONField(
         default=dict, blank=True,
@@ -1121,6 +1130,8 @@ class VirtualizationSource(AddressPlacementMixin, TimestampedModel):
     #: Azure: give every virtual network a VRF of its own. Off puts them in
     #: the source's VRF, as long as their ranges don't meet there.
     vrf_per_network = models.BooleanField(default=False, db_default=False)
+    #: Azure: list the DNS zones of the chosen subscriptions.
+    sync_dns = models.BooleanField(default=False, db_default=False)
     #: Mirror the hypervisor's own VM grouping (a vApp) as a
     #: :class:`api.VirtualMachineGroup`. On by default - it writes into a
     #: catalog only the sync owns, and Cloud Director has no structure at all
@@ -1412,13 +1423,20 @@ class DhcpLease(TimestampedModel):
         return f"{self.ip} lease → {self.mac}"
 
 
-# ─── Windows DNS sync state ───────────────────────────────────────────────────
+# ─── DNS: zones of Windows servers and Azure, and Danbyte's own ───────────────
 
 
 class DnsZone(TimestampedModel):
-    """One zone on a Windows DNS server. Zones are always *listed*; record
+    """One DNS zone: of a Windows server (``connection``), of an Azure source
+    (``source``), or Danbyte's own (neither). Zones are always *listed*; record
     reconciliation is opt-in per zone via ``sync`` (AD deployments carry
-    system zones nobody wants reconciled)."""
+    system zones nobody wants reconciled).
+
+    An Azure zone carries its tenant like a local one, so whatever scopes a
+    zone by tenant is right for it. Ask :attr:`is_local`, never "has it no
+    connection", for whether Danbyte owns what is in it."""
+
+    PUBLIC, PRIVATE = "Public", "Private"  # ``zone_type`` of an Azure zone
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     # Null connection = a **local** zone: authored and owned by Danbyte with
@@ -1434,6 +1452,18 @@ class DnsZone(TimestampedModel):
         "core.Tenant", on_delete=models.CASCADE, related_name="local_dns_zones",
         null=True, blank=True,
     )
+    source = models.ForeignKey(
+        VirtualizationSource, on_delete=models.CASCADE,
+        related_name="dns_zones", null=True, blank=True,
+    )
+    #: Azure: the zone's resource id, in lowercase. Two resource groups can
+    #: each have a private zone of the same name.
+    ext_id = models.CharField(max_length=1024, blank=True, default="", db_default="")
+    #: Azure, private zones: the virtual networks it is linked to, as
+    #: ``[{key, name, registration}]``; ``key`` is ``VirtNetwork.ext_key``.
+    links = models.JSONField(default=list, blank=True, db_default=[])
+    #: Azure: the first pass that did not see it. Empty again when it is back.
+    missing_since = models.DateTimeField(null=True, blank=True)
     name = models.CharField(max_length=255)
     zone_type = models.CharField(max_length=32, blank=True, default="")
     is_reverse = models.BooleanField(default=False)
@@ -1453,11 +1483,37 @@ class DnsZone(TimestampedModel):
         constraints = [
             models.UniqueConstraint(
                 fields=["connection", "name"], name="uniq_dnszone_conn_name"
-            )
+            ),
+            models.UniqueConstraint(
+                fields=["source", "ext_id"], name="uniq_dnszone_source_ext_id",
+                condition=models.Q(source__isnull=False),
+            ),
+            models.CheckConstraint(
+                condition=models.Q(source__isnull=True)
+                | models.Q(connection__isnull=True, tenant__isnull=False),
+                name="dnszone_azure_has_tenant",
+            ),
         ]
 
     def __str__(self) -> str:
         return self.name
+
+    @property
+    def is_local(self) -> bool:
+        """Danbyte's own: no server and no Azure behind it."""
+        return self.connection_id is None and self.source_id is None
+
+    @property
+    def azure_state(self) -> str:
+        """``read``, ``gone`` from Azure, or ``off``: no longer read. "" for a
+        zone that isn't Azure's."""
+        if self.source_id is None:
+            return ""
+        source, subscription = self.source, self.ext_id.split("/")[2:3]
+        chosen = {s["id"] for s in source.services if s.get("chosen")}
+        if not (source.enabled and source.sync_dns and chosen.issuperset(subscription)):
+            return "off"
+        return "gone" if self.missing_since else "read"
 
 
 class DnsDrift(TimestampedModel):
@@ -1491,7 +1547,9 @@ class DnsDrift(TimestampedModel):
         ordering = ["ip"]
         constraints = [
             models.UniqueConstraint(
-                fields=["zone", "ip", "record_type"], name="uniq_dnsdrift_zone_ip_type"
+                # One address can be in two VRFs, each with its own row.
+                fields=["zone", "ip", "record_type", "ip_address"],
+                name="uniq_dnsdrift_zone_ip_type_row",
             )
         ]
 
@@ -1694,6 +1752,9 @@ class VirtNetwork(TimestampedModel):
     #: Azure: where the virtual network is and what it is peered with, as last
     #: read: ``{region, subscription, subscription_name, group, spaces, peers}``.
     facts = models.JSONField(default=dict, blank=True, db_default={})
+    #: Azure, the row of the public addresses only: the DNS name the sync set
+    #: last on each address, ``{address id: name}``. Says whose a name is.
+    dns_names = models.JSONField(default=dict, blank=True, db_default={}, editable=False)
     #: Azure: the first pass that did not see it. Empty again when it is back.
     missing_since = models.DateTimeField(null=True, blank=True)
     last_seen_at = models.DateTimeField(null=True, blank=True)
@@ -1881,6 +1942,18 @@ class DnsRecord(TimestampedModel):
         "api.IPAddress", on_delete=models.SET_NULL, null=True, blank=True,
         related_name="dns_records",
     )
+    #: Azure: why ``ip_address`` is empty, when it isn't just that the address
+    #: is not in Danbyte.
+    UNLINKED_CHOICES = [
+        ("several", "In several VRFs"),
+        ("waiting", "Its virtual network isn't in Danbyte yet"),
+        ("no_vrf", "VRF not known"),
+    ]
+    unlinked = models.CharField(
+        max_length=8, choices=UNLINKED_CHOICES, blank=True, default="", db_default="")
+    #: Azure: the virtual network that registered the record by itself, as
+    #: ``dns_key`` in ``VirtNetwork.facts``. It says in which VRF the address is.
+    network = models.CharField(max_length=255, blank=True, default="", db_default="")
     ttl = models.CharField(max_length=32, blank=True, default="")
     # Authored in Danbyte (the source of truth) rather than mirrored from a
     # Windows server. Managed records are user-editable and are NEVER pruned by

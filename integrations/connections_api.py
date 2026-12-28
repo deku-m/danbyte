@@ -88,7 +88,13 @@ def integrations_enabled(request):
     # hypervisor sync is on - the sidebar - did not have to learn about the
     # split.
     keys = [*KEYS, *ANY_OF]
-    return Response({k: integration_enabled(tenant, k) for k in keys})
+    return Response({
+        **{k: integration_enabled(tenant, k) for k in keys},
+        # Whether an Azure source reads DNS zones: the pages of prefixes and
+        # addresses show their records then, also without a Windows server.
+        "azure_dns": integration_enabled(tenant, "virt_azure")
+        and VirtualizationSource.objects.filter(
+            tenant=tenant, kind="azure", sync_dns=True).exists()})
 
 
 @api_view(["GET", "PUT"])
@@ -517,7 +523,7 @@ class VirtualizationSourceSerializer(
         model = VirtualizationSource
         fields = ["id", "name", "kind", "kind_display", "host", "port",
                   "verify_ssl", "token_id", "secret", "username", "password",
-                  "directory_id", "client_id", "vrf_per_network",
+                  "directory_id", "client_id", "vrf_per_network", "sync_dns",
                   "credentials_set", "sync_mode", "poll_interval_minutes",
                   "sync_disks", "sync_networks", "match_existing_vlans", "sync_hosts",
                   "sync_host_hardware", "sync_platforms",
@@ -729,6 +735,7 @@ class VirtualizationSourceViewSet(BulkEditMixin, IntegrationToggleMixin, TenantS
         from auth_api import rbac
 
         from . import placement
+        from .azure_regions import region_name
         from .models import VirtPlacementRule
         from .sync_tasks import ask_for_virt_sync
         from .virt_api import VirtPlacementRuleSerializer
@@ -760,8 +767,13 @@ class VirtualizationSourceViewSet(BulkEditMixin, IntegrationToggleMixin, TenantS
         sites = list(rbac.restrict_queryset(
             Site.objects.filter(tenant=tenant), request.user, tenant, "site", "view",
         ).only("id", "name", "code"))
+
+        def label(place) -> str:
+            region = source.kind == "azure" and place["scope"] == "datacenter"
+            return region_name(place["name"]) if region else place["name"]
+
         return Response({
-            "results": [{**u, "similar": [
+            "results": [{**u, "label": label(u), "similar": [
                 {"id": str(s.pk), "name": s.name}
                 for s in placement.similar_sites(u["name"], sites)[:3]]}
                 for u in source.unplaced if u.get("name")],

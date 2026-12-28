@@ -32,7 +32,8 @@ import { CustomFieldValues } from "@/components/custom-field-display"
 import { DetailHero, DetailShell, DetailTab } from "@/components/detail-shell"
 import { KvCard, dash } from "@/components/kv-card"
 import { Loading } from "@/components/loading"
-import { TeamMails } from "@/components/oncall/alert-mails"
+import { TeamMails, useTeamMailCount } from "@/components/oncall/alert-mails"
+import { CalendarLinkButton } from "@/components/oncall/calendar-link"
 import {
   OnCallNowPerson,
   OnCallMembers,
@@ -44,11 +45,14 @@ import { EditShiftDialog } from "@/components/oncall/shift-dialog"
 import { OnCallTeamDeleteDialog } from "@/components/oncall/team-delete-dialog"
 import {
   onCallKey,
+  useOnCallWork,
   useRefreshOnCall,
   useWhen,
 } from "@/components/oncall/use-oncall"
 import { TakeOverButtons } from "@/components/oncall/take-over"
+import { OnCallWorkView, workCount } from "@/components/oncall/work"
 import { TeamRules } from "@/components/problems/problems-page"
+import { useProblemRules } from "@/components/problems/use-problems"
 import { QueryError } from "@/components/query-error"
 import { RowActions } from "@/components/row-actions"
 import { Badge } from "@/components/ui/badge"
@@ -84,7 +88,7 @@ function OnCallTeamPage() {
 
 function Body({ team: t }: { team: OnCallTeam }) {
   const [tab, setTab] = useUrlTab<
-    "overview" | "shifts" | "rules" | "mails" | "journal" | "history"
+    "overview" | "work" | "shifts" | "rules" | "mails" | "journal" | "history"
   >("overview")
   const nav = useNavigate()
   const { canDo } = useMe()
@@ -94,6 +98,11 @@ function Body({ team: t }: { team: OnCallTeam }) {
   const [deleting, setDeleting] = useState(false)
   const [dropping, setDropping] = useState<OnCallRotation | null>(null)
   const canChange = canDo("oncallteam", "change")
+  const work = useOnCallWork(t.id)
+  const sees = work.data?.sees
+  const shifts = useQuery(shiftsQuery(t.id, today))
+  const rules = useProblemRules(t.id, canDo("problemrule", "view"))
+  const mails = useTeamMailCount(t.id)
   const drop = useMutation({
     mutationFn: (id: string) =>
       api<void>(`/api/oncall/rotations/${id}/`, { method: "DELETE" }),
@@ -125,10 +134,14 @@ function Body({ team: t }: { team: OnCallTeam }) {
       actions={
         <>
           <Button size="sm" variant="outline" asChild>
-            <Link to="/on-call" search={{ team: t.id } as never}>
+            <Link
+              to="/on-call"
+              search={{ tab: "schedule", team: t.id } as never}
+            >
               <CalendarDays className="h-3.5 w-3.5" /> Schedule
             </Link>
           </Button>
+          <CalendarLinkButton team={t} />
           {canChange && <SendTestButton team={t} />}
         </>
       }
@@ -147,11 +160,20 @@ function Body({ team: t }: { team: OnCallTeam }) {
       }
       tabs={[
         { value: "overview", label: "Overview" },
-        { value: "shifts", label: "Shifts" },
-        ...(canDo("problemrule", "view")
-          ? [{ value: "rules", label: "Responsible for" }]
+        ...(sees && (sees.problems || sees.alerts)
+          ? [{ value: "work", label: "Work", count: workCount(work.data) }]
           : []),
-        { value: "mails", label: "Mails" },
+        { value: "shifts", label: "Shifts", count: shifts.data?.count },
+        ...(canDo("problemrule", "view")
+          ? [
+              {
+                value: "rules",
+                label: "Responsible for",
+                count: rules.data?.count,
+              },
+            ]
+          : []),
+        { value: "mails", label: "Mails", count: mails },
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },
       ]}
@@ -328,6 +350,9 @@ function Body({ team: t }: { team: OnCallTeam }) {
           </Section>
         </div>
       </DetailTab>
+      <DetailTab value="work">
+        {work.data && <OnCallWorkView work={work.data} team={t.id} single />}
+      </DetailTab>
       <DetailTab value="shifts">
         <Shifts team={t} canChange={canChange} />
       </DetailTab>
@@ -370,6 +395,12 @@ function Body({ team: t }: { team: OnCallTeam }) {
   )
 }
 
+const shiftsQuery = (teamId: string, today: string) => ({
+  queryKey: onCallKey("shifts", teamId, today),
+  queryFn: () =>
+    apiAll<OnCallShift>(`/api/oncall/shifts/?team=${teamId}&from=${today}`),
+})
+
 /** The shifts planned by hand, from today on. */
 function Shifts({ team, canChange }: { team: OnCallTeam; canChange: boolean }) {
   const when = useWhen()
@@ -377,11 +408,7 @@ function Shifts({ team, canChange }: { team: OnCallTeam; canChange: boolean }) {
   const refresh = useRefreshOnCall()
   const [editing, setEditing] = useState<string | null>(null)
   const [removing, setRemoving] = useState<OnCallShift | null>(null)
-  const q = useQuery({
-    queryKey: onCallKey("shifts", team.id, today),
-    queryFn: () =>
-      apiAll<OnCallShift>(`/api/oncall/shifts/?team=${team.id}&from=${today}`),
-  })
+  const q = useQuery(shiftsQuery(team.id, today))
   const remove = useMutation({
     mutationFn: (id: string) =>
       api<void>(`/api/oncall/shifts/${id}/`, { method: "DELETE" }),

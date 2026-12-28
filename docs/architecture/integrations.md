@@ -70,7 +70,7 @@ The client can only send `GET`, to five addresses. The answer about a server has
 
 For users: [Microsoft Azure](../features/virt-azure.md). It was written from Microsoft's documentation, read on 2026-12-26, and not yet tried on a real subscription.
 
-**Only reading.** `CALLS` lists the three calls: a query to Resource Graph, the list of subscriptions, and Resource SKUs for the CPUs and memory of a size, kept for a day. `allowed()` refuses any other method, path or body, and a query that isn't one of `QUERIES`. The sign-in is `core/entra.py` with the scope `https://management.azure.com/.default`. The address is fixed, so only the directory and the application can change, and then the secret must be typed again.
+**Only reading.** `CALLS` lists the calls: a query to Resource Graph, the list of subscriptions, Resource SKUs for the CPUs and memory of a size, kept for a day, and two for [public DNS zones](#azure-dns). `allowed()` refuses any other method, path or body, and a query that isn't one of `QUERIES` or `zone_query()`. The sign-in is `core/entra.py` with the scope `https://management.azure.com/.default`. The address is fixed, so only the directory and the application can change, and then the secret must be typed again.
 
 **A part never looks like the whole.**
 
@@ -93,11 +93,46 @@ The check is done again when somebody accepts. A new VRF never takes the name of
 
 **Public addresses** are linked to a `VirtNetwork` with the key `public`. One that no prefix contains gets a prefix of its own, `/32` or `/128`: Azure gave the address, so it is no mistake of a guest.
 
+**DNS names of public addresses.** `VirtNetwork.dns_names` on the row `public` keeps the name that the sync set last on each address, by the id of the address. It isn't on the link, because an address that somebody had already has no link: a link would let *No longer in Azure* mark it deprecated.
+
+| The name in Danbyte | Then |
+|---|---|
+| Empty, and Azure has a name that the sync hasn't set yet | It is filled in |
+| The one the sync set last | It follows Azure, also to empty |
+| Emptied since the sync set it | It stays empty until Azure has another name. A DNS check can clear names, and the two would undo each other at every run |
+| Any other | It stays, and the sync forgets its own |
+
+An address that 0.23.0-dev1 synced has nothing kept, so only an empty name is filled in. The kept name goes when the address is deleted.
+
+**Regions.** Azure's answers only have the code, such as `denmarkeast`. It is the key in `facts`, in the questions and in placement rules. The names come from a fixed list, `azure_regions.py`. Azure's own list would be one more call in `CALLS`, once for each subscription, for names that hardly ever change. A region that isn't in the list is shown by its code.
+
+A cluster is found by its name. The first version used the code in it. So `_clusters` looks for that name first and only makes a cluster with the region's name if there is none. The same holds for a region that is added to the list later. A placement rule may have either name, and so may a site.
+
+**Operating system.** `instanceView.osName` and `osVersion` are only there while a VM runs. Without both, the last ones are kept as long as the image, the type of the system and the name of the system disk are the same. Otherwise the VM was rebuilt.
+
 **Scale sets.** VMs in flexible mode are in the list of VMs and left out by their `virtualMachineScaleSet`. Those in uniform mode aren't in it at all, so only the scale sets are counted.
 
 **Power** comes from `properties.extended.instanceView`, which Microsoft calls a preview. When it is missing, the power is unknown.
 
 The documentation doesn't say whether pages are one snapshot, whether a role on a resource group shows the subscription, and whether `vmId` survives a move. The checks above don't rely on it.
+
+### Azure DNS {#azure-dns}
+
+`azure_dns.py` reads the zones and says which address a record means. The comparing itself is `dns_compare.py`, the same as for Windows. Written from Microsoft's documentation, read on 2026-12-27.
+
+**Two ways of reading.** Private zones, their links and their records are in Resource Graph, the records in the table `dnsresources`. Records of public zones are not there, so each public zone is asked by itself, 500 record sets a page. The names of a group and a zone in the address are checked and encoded: a reverse zone for part of a /24 has a `/` in its name. Records are only read for zones with **Reconcile** on. The page of a zone asks Azure directly for all types.
+
+**A zone** is known by its Azure id, since two private zones can have one name. It has a `source` and its tenant, and no `connection`. `is_local` is only true for a zone with neither, and `azure_state` says whether it is still read. The record sets that Azure counts are of every type.
+
+**The VRF.** A record that a virtual network registered by itself means an address in that network. The record has the network's `resourceGuid`, not its resource ID as Microsoft's documentation shows, so the sync keeps a key of both. For another record, the linked networks whose ranges hold the address decide. An address in none of them, such as one at the other end of a VPN, is matched when exactly one VRF of the linked networks has a prefix for it, and not when a linked network isn't known here. In a public zone only a public address counts, in the VRF of the source, and not when a virtual network there has it in its range. More than one VRF means that nothing is matched.
+
+**Not read is not gone.** A zone is marked as gone only when the whole list was read and the application can still see each subscription. A zone that says it has record sets but gives none is left as it is. DNS has ten minutes, gives up after three zones in a row that fail, and an error in it never stops the networks and VMs.
+
+**Two sources for one name.** The label of a public address is set first and follows Azure. The zones are compared after that and only fill in an empty name, so the two never undo each other. A name taken with **Accept** is no longer the one the sync set, so the label leaves it alone.
+
+### What a sync changed {#sync-changes}
+
+`sync_changes.py` puts each change of a run in the sync log of a virtualization source, for all kinds. It listens to the change log (`audit.context.listening`), so a new write is covered by itself, secrets are masked, and what was rolled back isn't told. What isn't in the change log, the power of a VM and DNS records, is told with `say()`. The log gets 50 lines for a run, and `last_sync_counts["changes"]` the full number.
 
 ## Windows {#windows}
 

@@ -29,7 +29,10 @@ import {
   useCatalogScope,
 } from "@/components/local-catalog"
 import { VulnerabilityMappingCard } from "@/components/vulnerabilities/mapping-card"
-import { VulnerabilitiesTab } from "@/components/vulnerabilities/vulnerabilities-tab"
+import {
+  VulnerabilitiesTab,
+  useOpenMatchCount,
+} from "@/components/vulnerabilities/vulnerabilities-tab"
 import { useVulnSettings } from "@/components/vulnerabilities/use-vuln-settings"
 
 export const Route = createFileRoute("/platforms/$id")({
@@ -71,6 +74,7 @@ function Body({ platform: p }: { platform: Platform }) {
     canDo("softwareimage", "view") || canDo("softwaretarget", "view")
   const scope = useCatalogScope(p, "platform")
   const vuln = useVulnSettings()
+  const openMatches = useOpenMatchCount("platform", p.id, vuln.enabled)
 
   const rows: KvRow[] = [
     ...(humanIds && p.numid != null
@@ -185,7 +189,13 @@ function Body({ platform: p }: { platform: Platform }) {
         { value: "devices", label: "Devices", count: p.device_count },
         { value: "vms", label: "Virtual machines", count: p.vm_count },
         ...(vuln.enabled
-          ? [{ value: "vulnerabilities", label: "Vulnerabilities" }]
+          ? [
+              {
+                value: "vulnerabilities",
+                label: "Vulnerabilities",
+                count: openMatches,
+              },
+            ]
           : []),
         { value: "journal", label: "Journal" },
         { value: "history", label: "Change log" },

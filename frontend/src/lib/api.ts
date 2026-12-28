@@ -8495,6 +8495,8 @@ export interface VirtNetwork {
     spaces?: string[]
     peers?: string[]
   }
+  /** The name of the region whose code is in `facts`. */
+  region_name?: string
   prefixes?: { id: string; cidr: string }[]
   state?: "" | "here" | "review" | "ignored" | "gone"
   last_seen_at: string | null
@@ -14122,6 +14124,11 @@ export interface ChangeSetChanges {
   plainly: string[]
   /** The sites it changes something at; `shared`: also what is at no site. */
   sites: { names: string[]; shared: boolean }
+  /** The reported problems it is linked to; `hidden`: how many more. */
+  problems?: {
+    seen: { id: string; number: string; status: string; name: string }[]
+    hidden: number
+  }
   /** Of an undo or merging again: what it does to which objects. */
   in_words: string[]
   /** A large undo is reviewed and approved in the background: the reader's
@@ -16073,6 +16080,10 @@ export interface AutomationTarget {
   script_name: string | null
   job_template_id: string
   token_set: boolean
+  /** Takes results signed over the body alone, from before 0.23. */
+  accept_old_signature: boolean
+  /** When a result last came with that signature. */
+  old_signature_at: string | null
   ssl_verify: boolean
   extra_vars: Record<string, unknown>
   auto_on_change: boolean
@@ -16093,6 +16104,7 @@ export interface AutomationTargetWritePayload {
   script?: string | null
   job_template_id?: string
   token?: string
+  accept_old_signature?: boolean
   ssl_verify?: boolean
   extra_vars?: Record<string, unknown>
   auto_on_change?: boolean
@@ -19122,8 +19134,25 @@ export interface DhcpLease {
 
 export interface DnsZone {
   id: string
-  connection: string
+  /** The Windows server it is on. Null for Azure's and Danbyte's own. */
+  connection: string | null
   connection_name: string
+  /** The Azure source it is read from. Danbyte never writes to it. */
+  source: string | null
+  source_name: string
+  /** Of an Azure zone: still read, gone from Azure, or no longer read. */
+  state: "" | "read" | "gone" | "off"
+  /** Of an Azure zone: two groups can each have a zone of the same name. */
+  resource_group: string
+  /** The virtual networks a private zone is linked to. Only for one zone. */
+  networks: {
+    name: string
+    /** VMs in it get a record by themselves. */
+    registration: boolean
+    known: boolean
+    vrfs: string[]
+  }[]
+  missing_since: string | null
   name: string
   zone_type: string
   is_reverse: boolean
@@ -19244,7 +19273,8 @@ export interface VirtualizationSource {
       | "public_ips"
       | "scale_sets"
       | "scale_set_vms"
-      | "address_blocks",
+      | "address_blocks"
+      | "changes",
       number
     >
   >
@@ -19253,6 +19283,8 @@ export interface VirtualizationSource {
   client_id: string
   /** Azure: every virtual network gets a VRF of its own. */
   vrf_per_network: boolean
+  /** Azure: list the DNS zones too. */
+  sync_dns: boolean
   /** Datalix: services brought in, and servers nobody decided on yet.
    * Azure: subscriptions. */
   services_chosen: number
@@ -19295,7 +19327,7 @@ export interface DatalixService {
 export interface AzureSubscription {
   id: string
   name: string
-  /** As Azure writes it: Enabled, Disabled, Warned. */
+  /** As Azure writes it: Enabled, Disabled, Warned. "" without access. */
   state: string
   gone: boolean
   /** Null until somebody decides. */
@@ -19309,7 +19341,11 @@ export interface AzureSubscription {
 export interface VirtPlaceQuestion {
   scope: string
   name: string
+  /** What people call it: Azure's region "denmarkeast" is Denmark East. */
+  label: string
   count: number
+  /** Azure: how many of them are networks. The others are VMs. */
+  networks?: number
   similar: { id: string; name: string }[]
 }
 
@@ -19350,6 +19386,8 @@ export interface VirtChange {
   node: string
   /** Azure: the virtual network it is about. */
   network: string | null
+  /** Some of that network is in Danbyte already. */
+  network_known: boolean
   vm: string | null
   device: string | null
   /** The VM's or the device's name. */
@@ -19365,8 +19403,12 @@ export interface DnsRecord {
   id: string
   zone: string
   zone_name: string
-  connection: string
+  connection: string | null
   connection_name: string
+  source: string | null
+  source_name: string
+  /** Azure: why the address isn't matched. "" when no prefix holds it. */
+  unlinked: "" | "several" | "waiting" | "no_vrf"
   name: string
   record_type: DnsRecordType
   data: string
@@ -23107,6 +23149,9 @@ export interface InventoryProfile {
   /** Neighbours may be followed into its ranges (#581); switching it on
    * clears the authorisation unless a new statement comes with it. */
   follow_neighbours: boolean
+  /** Reads a host at the address outside of a static 1:1 NAT rule for its
+   * primary one. On the server only. */
+  use_public_address: boolean
   /** Its own setting; "" = the tenant's. */
   auto_accept: AutoAccept | ""
   /** What the next run accepts: never more than was authorised. */
@@ -23262,6 +23307,8 @@ export interface InventoryHostResult {
   device: { id: string; name: string } | null
   virtual_machine: { id: string; name: string } | null
   address: string
+  /** The host's own address, when `address` is its public one. */
+  inside_address?: string
   status: InventoryHostStatus
   transport: InventoryTransport | ""
   /** Each transport considered, in order: skipped (and why) or what it
@@ -23489,6 +23536,8 @@ export interface InventoryScopeHost {
   id: string
   name: string
   address: string
+  /** The host's own address, when `address` is its public one. */
+  inside_address?: string
   status: InventoryHostStatus | "ready"
   message: string
   credential: { id: string; name: string } | null
@@ -23513,6 +23562,8 @@ export interface PendingHostKey {
   device: { id: string; name: string } | null
   virtual_machine: { id: string; name: string } | null
   address: string
+  /** The host's own address, when `address` is its public one. */
+  inside_address?: string
   key_type: string
   fingerprint: string
   first_seen: string | null

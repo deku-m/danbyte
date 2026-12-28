@@ -12,6 +12,7 @@ import { apiErrorToast } from "@/lib/api-toast"
 import { dayIn, useDateFormat } from "@/lib/datetime"
 import type {
   Affected,
+  Mini,
   MyReport,
   OpenProblems,
   Problem,
@@ -23,7 +24,7 @@ import type {
   ProblemsFor,
   ReportAnswer,
 } from "@/lib/problems"
-import { useWhen } from "@/components/oncall/use-oncall"
+import { onCallKey, useWhen } from "@/components/oncall/use-oncall"
 
 /** Every query about problems starts with this. */
 const KEY = "problems"
@@ -31,7 +32,12 @@ export const problemKey = (...rest: string[]) => [KEY, ...rest]
 
 export function useRefreshProblems() {
   const qc = useQueryClient()
-  return () => qc.invalidateQueries({ queryKey: [KEY] })
+  return () => {
+    // The counts of the on-call page and its badge.
+    void qc.invalidateQueries({ queryKey: onCallKey("work") })
+    void qc.invalidateQueries({ queryKey: onCallKey("current") })
+    return qc.invalidateQueries({ queryKey: [KEY] })
+  }
 }
 
 /** What one object's page asks: may the user report, and what is known. The
@@ -69,13 +75,13 @@ export function useProblemAccess() {
   })
 }
 
-export function useProblems(params: string, enabled = true) {
+export function useProblems(params: string, enabled = true, every = 60_000) {
   return useQuery({
     enabled,
     queryKey: problemKey("list", params),
     queryFn: () => api<Paginated<Problem>>(`/api/problems/?${params}`),
     placeholderData: keepPreviousData,
-    refetchInterval: 60_000,
+    refetchInterval: every,
   })
 }
 
@@ -170,6 +176,9 @@ const PATHS: Record<ProblemAction, string> = {
   suspect: "suspect",
   not_suspected: "not-suspected",
   at_fault: "at-fault",
+  make_set: "make-change-set",
+  link_set: "link-change-set",
+  unlink_set: "unlink-change-set",
 }
 
 /** The problem after it. That is another one after a merge, and `gone` when
@@ -177,6 +186,8 @@ const PATHS: Record<ProblemAction, string> = {
 interface ActionAnswer {
   id?: string
   gone?: boolean
+  /** The change set that was made. */
+  made?: Mini
 }
 
 /** One of the team's actions. The page is asked again afterwards. `quiet`: a
